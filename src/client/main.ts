@@ -822,7 +822,7 @@ function readStateFromHash(): HashState {
 function updateUrlHash(mode: 'push' | 'replace' = 'replace') {
   let next = currentFilePath ? `#file=${encodePathForHash(currentFilePath)}` : ''
   if (location.hash === next) return
-  let url = next || location.pathname + location.search
+  let url = location.pathname + location.search + next
   if (mode === 'push') history.pushState(null, '', url)
   else history.replaceState(null, '', url)
 }
@@ -2065,8 +2065,7 @@ async function boot() {
   }
   await fetchConfig()
 
-  let requested =
-    readStateFromHash().file ?? new URLSearchParams(location.search).get('file')
+  let requested = readStateFromHash().file
   let last = localStorage.getItem('md-live-viewer:last')
   let initial = requested ?? (last && allFiles.includes(last) ? last : null)
   if (!initial && allFiles.length > 0) {
