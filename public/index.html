@@ -100,6 +100,7 @@
         font-size: 0.85rem;
         max-width: 18rem;
         overflow: hidden;
+        text-decoration: none;
       }
       #openBtn:hover,
       #indexBtn:hover {
@@ -938,7 +939,7 @@
       <button id="openBtn" title="Open a file (Ctrl/Cmd + P)">
         Open file <kbd>Ctrl</kbd><kbd>P</kbd>
       </button>
-      <button id="indexBtn" title="All documents, grouped by folder">Index</button>
+      <a id="indexBtn" href="#index" title="All documents, grouped by folder">Index</a>
       <span id="currentPath"></span>
       <button id="copyRawBtn" title="Copy raw Markdown" disabled>📄</button>
       <button id="copyPathBtn" title="Copy absolute path" disabled>📁</button>

@@ -26,7 +26,7 @@ let content = document.querySelector<HTMLElement>('#content')!
 let currentPath = document.querySelector<HTMLElement>('#currentPath')!
 let statusNode = document.querySelector<HTMLElement>('#status')!
 let openBtn = document.querySelector<HTMLButtonElement>('#openBtn')!
-let indexBtn = document.querySelector<HTMLButtonElement>('#indexBtn')!
+let indexBtn = document.querySelector<HTMLAnchorElement>('#indexBtn')!
 let toast = document.querySelector<HTMLElement>('#toast')!
 
 let palette = document.querySelector<HTMLDialogElement>('#palette')!
@@ -794,10 +794,20 @@ function rootLabel() {
   return name ?? 'index'
 }
 
-/** Reflect the current view on the Index button: active while indexing, and a
- *  title that says what the click will do. */
+/** Where the Index button points: a file's folder, or the scope's parent. */
+function indexTarget() {
+  let path = currentFilePath ?? currentIndex
+  if (!path) return ''
+  let slash = path.lastIndexOf('/')
+  return slash === -1 ? '' : path.slice(0, slash)
+}
+
+/** Reflect the current view on the Index button: its href (so middle-click and
+ *  Ctrl/Cmd-click work natively), active tint, and what the click will do. */
 function updateIndexButton() {
+  let target = indexTarget()
   indexBtn.classList.toggle('active', currentIndex !== null)
+  indexBtn.href = target ? `#index=${encodePathForHash(target)}` : '#index'
   indexBtn.title = currentFilePath
     ? "Index of this file's folder"
     : currentIndex
@@ -1848,12 +1858,13 @@ function expandPathTo(file: string) {
 }
 
 openBtn.onclick = openPalette
-// From a file: its folder. From a folder index: one level up. At the root: stay.
-indexBtn.onclick = () => {
-  let path = currentFilePath ?? currentIndex
-  if (!path) return showIndex('', 'push')
-  let slash = path.lastIndexOf('/')
-  showIndex(slash === -1 ? '' : path.slice(0, slash), 'push')
+// Left click opens the target in place; middle / Ctrl / Cmd click follow `href`.
+indexBtn.onclick = event => {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey) {
+    return
+  }
+  event.preventDefault()
+  showIndex(indexTarget(), 'push')
 }
 
 /** Close a modal <dialog> when its backdrop is clicked (a click on the
