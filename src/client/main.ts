@@ -825,7 +825,8 @@ function showIndex(scope: string, mode: 'push' | 'replace' = 'push') {
   document.title = scope ? `${scope}/ - md-live-viewer` : 'md-live-viewer'
   copyPathBtn.disabled = false
   copyPathBtn.title = `Copy folder path: ${scope ? absolutePathFor(scope) : serverRoot}`
-  copyRawBtn.disabled = true
+  copyRawBtn.disabled = false
+  copyRawBtn.title = 'Copy file list (relative paths)'
   printBtn.disabled = false
   printBtn.title = 'Save this index as PDF (opens the print dialog)'
   renderIndex(scope)
@@ -1155,6 +1156,7 @@ function setCurrentFilePath(path: string, historyMode: 'push' | 'replace' = 'pus
   updateUrlHash(historyMode)
   copyPathBtn.disabled = false
   printBtn.disabled = false
+  copyRawBtn.title = 'Copy raw Markdown'
   copyPathBtn.title = `Copy path: ${currentAbsolutePath() ?? path}`
 }
 
@@ -2039,11 +2041,29 @@ const COPY_RAW_ICON = copyRawBtn.textContent ?? ''
 const COPY_PATH_ICON = copyPathBtn.textContent ?? ''
 
 copyRawBtn.onclick = async () => {
-  if (!currentRaw) return
+  // In the index: `dir:` + `N files:` + one relative path per line. In a file:
+  // its Markdown source.
+  let text = currentRaw
+  let message = 'Copied raw Markdown'
+  if (currentIndex !== null) {
+    let prefix = currentIndex ? `${currentIndex}/` : ''
+    let files = allFiles.filter(file => file.startsWith(prefix))
+    let base = currentIndex ? absolutePathFor(currentIndex) : serverRoot
+    let count = files.length
+    let label = `${count} file${count === 1 ? '' : 's'}`
+    text = [
+      `dir: ${base ?? ''}`,
+      '',
+      `${label}:`,
+      ...files.map(file => file.slice(prefix.length)),
+    ].join('\n')
+    message = `Copied ${label}`
+  }
+  if (!text) return
   try {
-    await navigator.clipboard.writeText(currentRaw)
+    await navigator.clipboard.writeText(text)
     copyRawBtn.textContent = '✓'
-    showToast('Copied raw Markdown')
+    showToast(message)
     setTimeout(() => (copyRawBtn.textContent = COPY_RAW_ICON), 1500)
   } catch {
     showToast('Clipboard blocked')
