@@ -823,9 +823,11 @@ function showIndex(scope: string, mode: 'push' | 'replace' = 'push') {
   currentRaw = ''
   currentPath.textContent = scope ? `${scope}/` : ''
   document.title = scope ? `${scope}/ - md-live-viewer` : 'md-live-viewer'
-  copyPathBtn.disabled = true
+  copyPathBtn.disabled = false
+  copyPathBtn.title = `Copy folder path: ${scope ? absolutePathFor(scope) : serverRoot}`
   copyRawBtn.disabled = true
-  printBtn.disabled = true
+  printBtn.disabled = false
+  printBtn.title = 'Save this index as PDF (opens the print dialog)'
   renderIndex(scope)
   updateUrlHash(mode)
 }
@@ -2016,9 +2018,12 @@ function connectEvents() {
 // Copy the absolute path of the open file
 // ---------------------------------------------------------------------------
 
+/** Absolute path of the current file, or of the current index folder. */
 function currentAbsolutePath(): string | null {
-  if (!currentFilePath || !serverRoot) return null
-  return absolutePathFor(currentFilePath)
+  if (!serverRoot) return null
+  if (currentFilePath) return absolutePathFor(currentFilePath)
+  if (currentIndex === null) return null
+  return currentIndex ? absolutePathFor(currentIndex) : serverRoot
 }
 
 /** Absolute path of any file (relative to the served root). */
@@ -2051,7 +2056,7 @@ copyPathBtn.onclick = async () => {
   try {
     await navigator.clipboard.writeText(path)
     copyPathBtn.textContent = '✓'
-    showToast('Copied absolute path')
+    showToast(currentFilePath ? 'Copied absolute path' : 'Copied folder path')
     setTimeout(() => (copyPathBtn.textContent = COPY_PATH_ICON), 1500)
   } catch {
     showToast('Clipboard blocked — path is in the title')
@@ -2068,10 +2073,14 @@ currentPath.addEventListener('click', () => {
 // title from `document.title`, so set it to the file name while printing.
 printBtn.onclick = () => {
   let previousTitle = document.title
-  if (currentFilePath) {
-    let name = currentFilePath.slice(currentFilePath.lastIndexOf('/') + 1)
-    document.title = name.replace(/\.(md|markdown|mdx|mdown|mkd)$/i, '')
-  }
+  // The PDF's metadata title comes from document.title.
+  document.title = currentFilePath
+    ? currentFilePath
+        .slice(currentFilePath.lastIndexOf('/') + 1)
+        .replace(/\.(md|markdown|mdx|mdown|mkd)$/i, '')
+    : currentIndex
+      ? currentIndex.slice(currentIndex.lastIndexOf('/') + 1)
+      : 'index'
   let restore = () => {
     document.title = previousTitle
     window.removeEventListener('afterprint', restore)
