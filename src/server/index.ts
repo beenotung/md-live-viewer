@@ -2,7 +2,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import fs, { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
-import { execSync, spawn } from 'node:child_process'
+import { execSync, spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   brotliCompressSync,
@@ -548,6 +548,34 @@ export function deepLink(instance: Instance, file: string): string {
   return url.toString()
 }
 
+/** `.gitignore` matches for `root`, plus whether it is a git work tree at all.
+ *  `git check-ignore` exits 0 (matches), 1 (none) and 128 (not a repo), so one
+ *  spawn answers both questions. */
+function gitInfo(
+  root: string,
+  files: string[],
+): { ignored: string[]; isRepo: boolean } {
+  if (files.length === 0) return { ignored: [], isRepo: false }
+  try {
+    let result = spawnSync('git', ['-C', root, 'check-ignore', '--stdin'], {
+      input: files.join('\n') + '\n',
+      encoding: 'utf-8',
+      maxBuffer: 32 * 1024 * 1024,
+    })
+    if (result.status === 128) return { ignored: [], isRepo: false }
+    if (result.status !== 0 && result.status !== 1) {
+      return { ignored: [], isRepo: false }
+    }
+    let ignored =
+      result.status === 0 && result.stdout
+        ? result.stdout.split('\n').filter(Boolean)
+        : []
+    return { ignored, isRepo: true }
+  } catch {
+    return { ignored: [], isRepo: false }
+  }
+}
+
 export async function start(argv = process.argv.slice(2)): Promise<void> {
   let options: CliOptions
   try {
@@ -649,13 +677,32 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     return
   }
 
-  let fileCache: { at: number; files: string[] } = { at: 0, files: [] }
+  let fileCache: {
+    at: number
+    files: string[]
+    entries: { path: string; mtimeMs: number; size: number }[]
+    ignored: string[]
+    isRepo: boolean
+  } = { at: 0, files: [], entries: [], ignored: [], isRepo: false }
   function getFiles(force = false): string[] {
     let now = Date.now()
     if (force || now - fileCache.at > 5000) {
+      let files = listFiles(root, { includeAllFiles: options.includeAllFiles })
+      let entries = files.map(file => {
+        try {
+          let stats = statSync(path.join(root, file))
+          return { path: file, mtimeMs: stats.mtimeMs, size: stats.size }
+        } catch {
+          return { path: file, mtimeMs: 0, size: 0 }
+        }
+      })
+      let git = gitInfo(root, files)
       fileCache = {
         at: now,
-        files: listFiles(root, { includeAllFiles: options.includeAllFiles }),
+        files,
+        entries,
+        ignored: git.ignored,
+        isRepo: git.isRepo,
       }
     }
     return fileCache.files
@@ -698,7 +745,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     }
 
     if (url.pathname === '/api/files') {
-      sendJson(response, 200, { root, files: getFiles(true) })
+      let files = getFiles(true)
+      sendJson(response, 200, {
+        root,
+        files,
+        entries: fileCache.entries,
+        ignored: fileCache.ignored,
+        isRepo: fileCache.isRepo,
+      })
       return
     }
 

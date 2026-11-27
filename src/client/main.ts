@@ -26,6 +26,7 @@ let content = document.querySelector<HTMLElement>('#content')!
 let currentPath = document.querySelector<HTMLElement>('#currentPath')!
 let statusNode = document.querySelector<HTMLElement>('#status')!
 let openBtn = document.querySelector<HTMLButtonElement>('#openBtn')!
+let indexBtn = document.querySelector<HTMLButtonElement>('#indexBtn')!
 let toast = document.querySelector<HTMLElement>('#toast')!
 
 let palette = document.querySelector<HTMLDialogElement>('#palette')!
@@ -44,6 +45,12 @@ let printBtn = document.querySelector<HTMLButtonElement>('#printBtn')!
 let wrapBtn = document.querySelector<HTMLButtonElement>('#wrapBtn')!
 
 let allFiles: string[] = []
+/** `path → mtime/size`, from `/api/files`; used by the index table. */
+let fileEntries = new Map<string, { path: string; mtimeMs: number; size: number }>()
+/** Paths matched by `.gitignore` in the served root (empty outside a repo). */
+let ignoredFiles = new Set<string>()
+/** Whether the served root is a git work tree (decides the `flag` column). */
+let isGitRepo = false
 let paletteResults: string[] = []
 let paletteActiveIndex = 0
 let paletteItems: HTMLLIElement[] = []
@@ -52,6 +59,8 @@ let paletteMode: 'list' | 'tree' = 'list'
 const expandedDirs = new Set<string>()
 
 let currentFilePath: string | null = null
+/** Index scope when the page shows the document index; null = not index mode. */
+let currentIndex: string | null = null
 let currentRaw = ''
 let serverRoot = ''
 let renderToken = 0
@@ -763,11 +772,187 @@ function resolveRelative(baseDir: string, value: string): string | null {
 }
 
 function updateEmptyState() {
-  if (currentFilePath) return
+  if (currentFilePath || currentIndex !== null) return
   content.innerHTML = /* html */ `<div class="empty">
     <p>No file open.</p>
-    <p>Press <kbd>Ctrl</kbd> + <kbd>P</kbd> to search markdown files.</p>
+    <p><a href="#index">Browse all documents</a>, or press <kbd>Ctrl</kbd> + <kbd>P</kbd> to search.</p>
   </div>`
+}
+
+/** `<a>` to the index of `scope`, so middle-click / Ctrl+click work. */
+function indexLink(scope: string, label: string) {
+  let link = document.createElement('a')
+  link.className = 'index-link'
+  link.href = scope ? `#index=${encodePathForHash(scope)}` : '#index'
+  link.textContent = label
+  return link
+}
+
+/** The served root's folder name, for the first breadcrumb crumb. */
+function rootLabel() {
+  let name = serverRoot.split('/').filter(Boolean).pop()
+  return name ?? 'index'
+}
+
+/** Reflect the current view on the Index button: active while indexing, and a
+ *  title that says what the click will do. */
+function updateIndexButton() {
+  indexBtn.classList.toggle('active', currentIndex !== null)
+  indexBtn.title = currentFilePath
+    ? "Index of this file's folder"
+    : currentIndex
+      ? 'Up one folder'
+      : 'All documents, grouped by folder'
+}
+
+/** Show the document index for `scope` ('' = the whole root). */
+function showIndex(scope: string, mode: 'push' | 'replace' = 'push') {
+  currentFilePath = null
+  currentIndex = scope
+  updateIndexButton()
+  currentRaw = ''
+  currentPath.textContent = scope ? `${scope}/` : ''
+  document.title = scope ? `${scope}/ - md-live-viewer` : 'md-live-viewer'
+  copyPathBtn.disabled = true
+  copyRawBtn.disabled = true
+  printBtn.disabled = true
+  renderIndex(scope)
+  updateUrlHash(mode)
+}
+
+/** Every document under `scope`, grouped by the next folder below it. */
+function renderIndex(scope: string) {
+  content.textContent = ''
+  content.scrollTop = 0
+  let prefix = scope ? `${scope}/` : ''
+  let files = allFiles.filter(file => file.startsWith(prefix))
+
+  let page = document.createElement('div')
+  page.className = 'index-page'
+
+  let crumbs = document.createElement('nav')
+  crumbs.className = 'index-crumbs'
+  crumbs.appendChild(indexLink('', rootLabel()))
+  let walked = ''
+  for (let segment of scope ? scope.split('/') : []) {
+    walked = walked ? `${walked}/${segment}` : segment
+    crumbs.appendChild(document.createTextNode(' / '))
+    crumbs.appendChild(indexLink(walked, segment))
+  }
+  page.appendChild(crumbs)
+
+  let count = document.createElement('p')
+  count.className = 'index-count'
+  count.textContent = `${files.length} document${files.length === 1 ? '' : 's'}`
+  page.appendChild(count)
+
+  if (files.length === 0) {
+    let empty = document.createElement('p')
+    empty.className = 'index-empty'
+    empty.textContent = scope
+      ? `No documents under ${scope}/`
+      : 'No documents in this folder'
+    page.appendChild(empty)
+    content.appendChild(page)
+    return
+  }
+
+  // Group by the next folder below `scope`; '' = files directly inside it.
+  let groups = new Map<string, string[]>()
+  for (let file of files) {
+    let rest = file.slice(prefix.length)
+    let slash = rest.indexOf('/')
+    let group = slash === -1 ? '' : rest.slice(0, slash)
+    let list = groups.get(group)
+    if (list) list.push(rest)
+    else groups.set(group, [rest])
+  }
+  let names = [...groups.keys()].sort((a, b) =>
+    a === b ? 0 : a === '' ? -1 : b === '' ? 1 : a < b ? -1 : 1,
+  )
+
+  // The flag column only makes sense when the root is a git work tree.
+  let columns = isGitRepo
+    ? ['Path', 'Modified', 'Size', 'Flag']
+    : ['Path', 'Modified', 'Size']
+
+  // One table per folder, each with its own header row (like the reference).
+  let addTable = (name: string, items: string[]) => {
+    let head = document.createElement('h2')
+    head.className = 'index-folder'
+    if (name) {
+      head.appendChild(indexLink(scope ? `${scope}/${name}` : name, `${name}/`))
+    } else {
+      head.textContent = scope ? 'files here' : 'root files'
+    }
+    let badge = document.createElement('span')
+    badge.className = 'index-folder-count'
+    badge.textContent = String(items.length)
+    head.appendChild(badge)
+    page.appendChild(head)
+
+    let table = document.createElement('table')
+    table.className = 'index-table'
+    let thead = document.createElement('thead')
+    let headRow = document.createElement('tr')
+    for (let label of columns) {
+      let th = document.createElement('th')
+      th.textContent = label
+      headRow.appendChild(th)
+    }
+    thead.appendChild(headRow)
+    table.appendChild(thead)
+
+    let tbody = document.createElement('tbody')
+    for (let item of items.sort()) {
+      let full = scope ? `${scope}/${item}` : item
+      let entry = fileEntries.get(full)
+      let row = document.createElement('tr')
+
+      let pathCell = document.createElement('td')
+      let link = document.createElement('a')
+      link.href = `#file=${encodePathForHash(full)}`
+      link.textContent = full
+      pathCell.appendChild(link)
+      row.appendChild(pathCell)
+
+      let timeCell = document.createElement('td')
+      timeCell.className = 'index-time'
+      timeCell.textContent = entry ? formatModified(entry.mtimeMs) : ''
+      row.appendChild(timeCell)
+
+      let sizeCell = document.createElement('td')
+      sizeCell.className = 'index-size'
+      sizeCell.textContent = entry ? formatBytes(entry.size) : ''
+      row.appendChild(sizeCell)
+
+      if (isGitRepo) {
+        let flagCell = document.createElement('td')
+        if (ignoredFiles.has(full)) {
+          let flag = document.createElement('span')
+          flag.className = 'index-flag'
+          flag.textContent = 'gitignored'
+          flagCell.appendChild(flag)
+        }
+        row.appendChild(flagCell)
+      }
+
+      tbody.appendChild(row)
+    }
+    table.appendChild(tbody)
+    page.appendChild(table)
+  }
+
+  for (let name of names) addTable(name, groups.get(name)!)
+  content.appendChild(page)
+}
+
+/** `2026-11-17 23:37` in local time; empty when the stat failed. */
+function formatModified(mtimeMs: number) {
+  if (!mtimeMs) return ''
+  let date = new Date(mtimeMs)
+  let pad = (value: number) => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 // ---------------------------------------------------------------------------
@@ -791,11 +976,12 @@ function decodeHashPart(value: string): string {
   }
 }
 
-type HashState = { file: string | null }
+type HashState = { file: string | null; index: string | null }
 
 /**
- * Read the file path from the URL: `#file=<path>` or the legacy bare
- * `#<path>`. The served root is fixed by the CLI, so only the file is encoded.
+ * Read the target from the URL: `#file=<path>`, `#index` / `#index=<folder>`,
+ * or the legacy bare `#<path>`. The served root is fixed by the CLI, so only
+ * the path is encoded.
  */
 function readStateFromHash(): HashState {
   let hash = location.hash.replace(/^#/, '')
@@ -803,24 +989,41 @@ function readStateFromHash(): HashState {
   // not part of the path. A literal '?' in a filename has to be percent-encoded.
   let queryStart = hash.indexOf('?')
   if (queryStart !== -1) hash = hash.slice(0, queryStart)
-  if (!hash) return { file: null }
-  if (!hash.includes('=')) {
-    // Legacy: bare path.
-    return { file: decodeHashPart(hash) }
-  }
+  if (!hash) return { file: null, index: null }
+
   let file: string | null = null
+  let index: string | null = null
   for (let part of hash.split('&')) {
     let separator = part.indexOf('=')
-    if (separator === -1) continue
-    if (part.slice(0, separator) === 'file') {
-      file = decodeHashPart(part.slice(separator + 1))
-    }
+    let key = separator === -1 ? part : part.slice(0, separator)
+    let value =
+      separator === -1 ? '' : decodeHashPart(part.slice(separator + 1))
+    if (key === 'file') file = value
+    else if (key === 'index') index = normalizeScope(value)
   }
-  return { file }
+  if (index !== null) return { file: null, index }
+  if (file !== null) return { file, index: null }
+  if (!hash.includes('=')) {
+    // Legacy: bare path.
+    return { file: decodeHashPart(hash), index: null }
+  }
+  return { file: null, index: null }
+}
+
+/** `#index=/memory/` and `#index=memory` both mean `memory`. */
+function normalizeScope(scope: string): string {
+  return scope.replace(/^\/+/, '').replace(/\/+$/, '')
 }
 
 function updateUrlHash(mode: 'push' | 'replace' = 'replace') {
-  let next = currentFilePath ? `#file=${encodePathForHash(currentFilePath)}` : ''
+  let next =
+    currentIndex !== null
+      ? currentIndex
+        ? `#index=${encodePathForHash(currentIndex)}`
+        : '#index'
+      : currentFilePath
+        ? `#file=${encodePathForHash(currentFilePath)}`
+        : ''
   if (location.hash === next) return
   let url = location.pathname + location.search + next
   if (mode === 'push') history.pushState(null, '', url)
@@ -931,6 +1134,8 @@ function renderMedia(kind: MediaKind, relativePath: string) {
 /** Point the UI at `path` (title, hash, recents, buttons) without rendering. */
 function setCurrentFilePath(path: string, historyMode: 'push' | 'replace' = 'push') {
   currentFilePath = path
+  currentIndex = null
+  updateIndexButton()
   currentPath.textContent = path
   document.title = `${path} - md-live-viewer`
   localStorage.setItem('md-live-viewer:last', path)
@@ -1643,6 +1848,13 @@ function expandPathTo(file: string) {
 }
 
 openBtn.onclick = openPalette
+// From a file: its folder. From a folder index: one level up. At the root: stay.
+indexBtn.onclick = () => {
+  let path = currentFilePath ?? currentIndex
+  if (!path) return showIndex('', 'push')
+  let slash = path.lastIndexOf('/')
+  showIndex(slash === -1 ? '' : path.slice(0, slash), 'push')
+}
 
 /** Close a modal <dialog> when its backdrop is clicked (a click on the
  *  dialog element itself, outside its content box). */
@@ -1938,8 +2150,17 @@ applyWrap()
 
 async function fetchFiles(): Promise<string[]> {
   let response = await fetch('/api/files')
-  let data = (await response.json()) as { root: string; files: string[] }
+  let data = (await response.json()) as {
+    root: string
+    files: string[]
+    entries?: { path: string; mtimeMs: number; size: number }[]
+    ignored?: string[]
+    isRepo?: boolean
+  }
   serverRoot = data.root
+  fileEntries = new Map((data.entries ?? []).map(entry => [entry.path, entry]))
+  ignoredFiles = new Set(data.ignored ?? [])
+  isGitRepo = data.isRepo === true
   return data.files
 }
 
@@ -2065,33 +2286,42 @@ async function boot() {
   }
   await fetchConfig()
 
-  let requested = readStateFromHash().file
+  let state = readStateFromHash()
+  let requested = state.file
   let last = localStorage.getItem('md-live-viewer:last')
   let initial = requested ?? (last && allFiles.includes(last) ? last : null)
   if (!initial && allFiles.length > 0) {
     // Prefer a README; otherwise, if the folder has a single Markdown file,
-    // open it (whatever its name) instead of showing the empty state.
+    // open it (whatever its name) instead of showing the index.
     let markdown = allFiles.filter(isMarkdownPath)
     initial =
       markdown.find(file => /readme\.md$/i.test(file)) ??
       (markdown.length === 1 ? markdown[0] : null)
   }
 
-  if (initial) {
+  if (state.index !== null) {
+    showIndex(state.index, 'replace')
+  } else if (initial) {
     await loadFile(initial, { history: 'replace' })
   } else {
-    updateEmptyState()
+    showIndex('', 'replace')
   }
 
   // Follow in-page navigation: browser back/forward, a manual hash edit, or a
   // pasted link in the same tab. These must not add another history entry.
   let navigationTarget: string | null = null
   let followUrl = () => {
-    let path = readStateFromHash().file
+    let state = readStateFromHash()
+    if (state.index !== null) {
+      if (state.index !== currentIndex) showIndex(state.index, 'replace')
+      return
+    }
+    let path = state.file
     if (path === currentFilePath || path === navigationTarget) return
     if (!path) {
-      if (!currentFilePath) return
+      if (!currentFilePath && currentIndex === null) return
       currentFilePath = null
+      currentIndex = null
       currentRaw = ''
       currentPath.textContent = ''
       document.title = 'md-live-viewer'
