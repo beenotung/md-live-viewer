@@ -17,6 +17,8 @@ const IGNORED_DIRS = new Set([
   'venv',
   '__pycache__',
   '.venv',
+  'python_modules',
+  'site-packages',
   '.next',
   '.nuxt',
   '.cache',
