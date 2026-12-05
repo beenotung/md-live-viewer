@@ -4,11 +4,17 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createShareServer, parseShareArgs } from '../../src/share/server.ts'
+import { openStore } from '../../src/share/store.ts'
 
-test('share server serves the docs shell, config and demo document', async () => {
+test('share server serves the admin shell and file page', async () => {
   let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
   let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Test Docs'])
-  let server = createShareServer(options)
+  let secrets = {
+    adminKey: 'a_test_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
@@ -25,33 +31,526 @@ test('share server serves the docs shell, config and demo document', async () =>
       mode: string
       brand: string
     }
-    assert.equal(config.mode, 'docs')
+    assert.equal(config.mode, 'files')
     assert.equal(config.brand, 'Test Docs')
 
-    let docResponse = await fetch(`${base}/api/docs/demo`)
-    assert.equal(docResponse.status, 200)
-    let doc = (await docResponse.json()) as {
-      id: string
-      kind: string
-      content: string
-    }
-    assert.equal(doc.id, 'demo')
-    assert.equal(doc.kind, 'markdown')
-    assert.match(doc.content, /md-share/)
-
-    let missing = await fetch(`${base}/api/docs/nope`)
+    // no store wired yet: the API 404s, but the page shell is still served
+    let missing = await fetch(`${base}/api/files/nope`)
     assert.equal(missing.status, 404)
 
-    let page = await fetch(`${base}/d/demo`)
+    let page = await fetch(`${base}/f/nope`)
     assert.equal(page.status, 200)
     let html = await page.text()
-    assert.match(html, /data-mode="docs"/)
-    assert.match(html, /<span class="brand">Test Docs<\/span>/)
+    assert.match(html, /data-mode="files"/)
+    assert.match(html, /<a class="brand" href="\/admin"[^>]*>Test Docs<\/a>/)
 
-    let app = await fetch(`${base}/app.js`)
+    // unauthenticated: /admin redirects to /, where the key form lives
+    let admin = await fetch(`${base}/admin`, { redirect: 'manual' })
+    assert.equal(admin.status, 302)
+    assert.equal(admin.headers.get('location'), '/')
+
+    let root = await fetch(`${base}/`)
+    assert.equal(root.status, 200)
+    assert.match(await root.text(), /name="key"/)
+
+    let denied = await fetch(`${base}/api/admin/files`)
+    assert.equal(denied.status, 401)
+
+    let wrong = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'key=nope',
+      redirect: 'manual',
+    })
+    assert.equal(wrong.status, 401)
+
+    // correct key → signed HttpOnly cookie
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    assert.equal(login.status, 302)
+    assert.equal(login.headers.get('location'), '/admin')
+    let setCookie = login.headers.get('set-cookie') ?? ''
+    assert.match(setCookie, /ms_admin=/)
+    assert.match(setCookie, /HttpOnly/)
+    let cookie = setCookie.split(';')[0]
+
+    let app = await fetch(`${base}/admin`, { headers: { cookie } })
     assert.equal(app.status, 200)
-    assert.match(app.headers.get('content-type') ?? '', /javascript/)
+    assert.match(await app.text(), /Drop a file here/)
+
+    let files = await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+    assert.equal(files.status, 200)
+    assert.deepEqual(await files.json(), [])
+
+    // upload a markdown file through the admin API
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('note.md'),
+      },
+      body: '# hello',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as {
+      id: number
+      slug: string
+      view_key: string
+      edit_key: string
+      viewer: string
+    }
+    assert.match(created.slug, /^[A-Za-z0-9_-]+$/)
+    assert.match(created.view_key, /^v_/)
+    assert.match(created.edit_key, /^e_/)
+    assert.equal(created.viewer, 'markdown')
+
+    let list = (await (
+      await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+    ).json()) as { id: number; title: string; filename: string; viewer: string }[]
+    assert.equal(list.length, 1)
+    assert.equal(list[0].id, created.id)
+    // the Markdown H1 names the document, so it beats the filename stem
+    assert.equal(list[0].title, 'hello')
+    assert.equal(list[0].filename, 'note.md')
+    assert.equal(list[0].viewer, 'markdown')
+
+    // admin can read it; anonymous cannot
+    let content = (await (
+      await fetch(`${base}/api/files/${created.slug}`, { headers: { cookie } })
+    ).json()) as { viewer: string; content: string }
+    assert.equal(content.viewer, 'markdown')
+    assert.equal(content.content, '# hello')
+
+    let anonymous = await fetch(`${base}/api/files/${created.slug}`)
+    assert.equal(anonymous.status, 401)
+
+    // the admin key is readable only from an authenticated admin session
+    let keyAnonymous = await fetch(`${base}/api/admin/key`)
+    assert.equal(keyAnonymous.status, 401)
+    let keyAuthed = await fetch(`${base}/api/admin/key`, {
+      headers: { cookie },
+    })
+    assert.equal(keyAuthed.status, 200)
+    assert.equal(keyAuthed.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await keyAuthed.json(), { key: secrets.adminKey })
+
+    // /f/<slug>?key= sets a per-file view cookie and serves the share shell
+    let redeem = await fetch(
+      `${base}/f/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
+      { redirect: 'manual' },
+    )
+    assert.equal(redeem.status, 200)
+    let redeemHtml = await redeem.text()
+    assert.match(redeemHtml, /<meta name="share-slug" content="[^"]+">/)
+    assert.match(redeemHtml, /property="og:title"/)
+    assert.match(redeemHtml, /property="og:url"/)
+    let viewCookie = (redeem.headers.get('set-cookie') ?? '').split(';')[0]
+    assert.match(viewCookie, /(^|; )v_|^v_\d+=/)
+
+    let viaView = await fetch(`${base}/api/files/${created.slug}`, {
+      headers: { cookie: viewCookie },
+    })
+    assert.equal(viaView.status, 200)
+
+    // a bare /f/<slug> carries no title, so the slug alone leaks nothing
+    let bare = await fetch(`${base}/f/${created.slug}`)
+    assert.equal(bare.status, 200)
+    let bareHtml = await bare.text()
+    assert.doesNotMatch(bareHtml, /og:title/)
+
+    // ?key= on the page redeems the same way
+    let direct = await fetch(
+      `${base}/f/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
+      { redirect: 'manual' },
+    )
+    assert.equal(direct.status, 200)
+    assert.match(await direct.text(), /og:title/)
+    assert.match(direct.headers.get('set-cookie') ?? '', /(^|; )v_|^v_\d+=/)
+
+    // POST /api/view-key also sets the cookie (used by the in-page prompt)
+    let keyLogin = await fetch(`${base}/api/view-key`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(created.view_key)}`,
+    })
+    assert.equal(keyLogin.status, 200)
+    let keyData = (await keyLogin.json()) as { slug: string }
+    assert.equal(keyData.slug, created.slug)
+    let keyCookie = (keyLogin.headers.get('set-cookie') ?? '').split(';')[0]
+    let viaKey = await fetch(`${base}/api/files/${created.slug}`, {
+      headers: { cookie: keyCookie },
+    })
+    assert.equal(viaKey.status, 200)
+
+    let wrongKey = await fetch(`${base}/api/view-key`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'key=nope',
+    })
+    assert.equal(wrongKey.status, 404)
+
+    // rotating the view key revokes the cookie minted from the old key
+    let oldShare = await fetch(
+      `${base}/f/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
+      { redirect: 'manual' },
+    )
+    let oldShareCookie = (oldShare.headers.get('set-cookie') ?? '').split(';')[0]
+    assert.equal(
+      (await fetch(`${base}/raw/${created.slug}`, {
+        headers: { cookie: oldShareCookie },
+      })).status,
+      200,
+    )
+    let rotate = await fetch(
+      `${base}/api/admin/files/${created.id}/rotate-view`,
+      { method: 'POST', headers: { cookie } },
+    )
+    assert.equal(rotate.status, 200)
+    let rotated = (await rotate.json()) as { view_key: string }
+    assert.notEqual(rotated.view_key, created.view_key)
+
+    assert.equal(
+      (await fetch(`${base}/raw/${created.slug}`, {
+        headers: { cookie: oldShareCookie },
+      })).status,
+      401,
+      'the old cookie must stop working once the key is rotated',
+    )
+    assert.equal(
+      (
+        await fetch(
+          `${base}/f/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
+        )
+      ).status,
+      404,
+      'the old key must stop redeeming',
+    )
+    let newShare = await fetch(
+      `${base}/f/${created.slug}?key=${encodeURIComponent(rotated.view_key)}`,
+      { redirect: 'manual' },
+    )
+    assert.equal(newShare.status, 200)
+    let newShareCookie = (newShare.headers.get('set-cookie') ?? '').split(';')[0]
+    assert.equal(
+      (await fetch(`${base}/raw/${created.slug}`, {
+        headers: { cookie: newShareCookie },
+      })).status,
+      200,
+    )
+
+    // the edit key can add a version and retitle — but a view key cannot write
+    let versionUpload = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${created.edit_key}`,
+          'Content-Type': 'text/markdown',
+          'X-Filename': encodeURIComponent('note.md'),
+          'X-Expected-Version': '1',
+        },
+        body: '# second version\n',
+      },
+    )
+    assert.equal(versionUpload.status, 200)
+    let versioned = (await versionUpload.json()) as {
+      version: number
+      title: string
+    }
+    assert.equal(versioned.version, 2)
+    assert.equal(versioned.title, 'second version')
+
+    let stale = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${created.edit_key}`,
+          'Content-Type': 'text/markdown',
+          'X-Filename': encodeURIComponent('note.md'),
+          'X-Expected-Version': '1',
+        },
+        body: '# stale\n',
+      },
+    )
+    assert.equal(stale.status, 409)
+    assert.equal(
+      ((await stale.json()) as { current_version: number }).current_version,
+      2,
+    )
+
+    let retitle = await fetch(`${base}/api/admin/files/${created.id}`, {
+      method: 'PATCH',
+      headers: {
+        authorization: `Bearer ${created.edit_key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Renamed' }),
+    })
+    assert.equal(retitle.status, 200)
+    let renamed = (await (
+      await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+    ).json()) as { id: number; title: string }[]
+    assert.equal(renamed.find(item => item.id === created.id)?.title, 'Renamed')
+
+    let viewCannotWrite = await fetch(`${base}/api/admin/files/${created.id}`, {
+      method: 'PATCH',
+      headers: {
+        authorization: `Bearer ${rotated.view_key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'nope' }),
+    })
+    assert.equal(viewCannotWrite.status, 401)
+
+    let rotateEdit = await fetch(
+      `${base}/api/admin/files/${created.id}/rotate-edit`,
+      { method: 'POST', headers: { authorization: `Bearer ${created.edit_key}` } },
+    )
+    assert.equal(rotateEdit.status, 200)
+    let newEditKey = ((await rotateEdit.json()) as { edit_key: string }).edit_key
+    assert.match(newEditKey, /^e_/)
+
+    let oldEditKey = await fetch(`${base}/api/admin/files/${created.id}`, {
+      method: 'PATCH',
+      headers: {
+        authorization: `Bearer ${created.edit_key}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'still nope' }),
+    })
+    assert.equal(oldEditKey.status, 401)
+
+    let removed = await fetch(`${base}/api/admin/files/${created.id}`, {
+      method: 'DELETE',
+      headers: { cookie },
+    })
+    assert.equal(removed.status, 204)
+
+    // text-ish payloads preview as plain code; binaries get a card
+    let jsonUpload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'application/json',
+        'X-Filename': encodeURIComponent('notes.json'),
+        'X-Slug': 'notes-json',
+      },
+      body: '{"a":1}',
+    })
+    assert.equal(jsonUpload.status, 201)
+    let jsonCreated = (await jsonUpload.json()) as { id: number; slug: string }
+    let jsonFile = (await (
+      await fetch(`${base}/api/files/${jsonCreated.slug}`, {
+        headers: { cookie },
+      })
+    ).json()) as { viewer: string; content?: string; filename: string }
+    assert.equal(jsonFile.viewer, 'text')
+    assert.equal(jsonFile.content, '{"a":1}')
+    assert.equal(jsonFile.filename, 'notes.json')
+
+    let zipUpload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'application/zip',
+        'X-Filename': encodeURIComponent('bundle.zip'),
+        'X-Slug': 'bundle-zip',
+      },
+      body: Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff]),
+    })
+    assert.equal(zipUpload.status, 201)
+    let zipCreated = (await zipUpload.json()) as { id: number; slug: string }
+    let zipFile = (await (
+      await fetch(`${base}/api/files/${zipCreated.slug}`, {
+        headers: { cookie },
+      })
+    ).json()) as { viewer: string; content?: string; size: number }
+    assert.equal(zipFile.viewer, 'download')
+    assert.equal(zipFile.content, undefined)
+    assert.equal(zipFile.size, 6)
+
+    // an untouched slug is inferred from the filename and disambiguated
+    let firstDuplicate = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('report.md'),
+      },
+      body: '# report one\n',
+    })
+    assert.equal(firstDuplicate.status, 201)
+    assert.equal(
+      ((await firstDuplicate.json()) as { slug: string }).slug,
+      'report',
+    )
+    let secondDuplicate = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('report.md'),
+      },
+      body: '# report two\n',
+    })
+    assert.equal(secondDuplicate.status, 201)
+    let secondSlug = ((await secondDuplicate.json()) as { slug: string }).slug
+    assert.equal(secondSlug, 'report-2')
+
+    // an explicitly typed slug still collides loudly
+    let explicitCollision = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('other.md'),
+        'X-Slug': 'report',
+      },
+      body: '# other\n',
+    })
+    assert.equal(explicitCollision.status, 409)
+
+    for (let slug of ['report', 'report-2']) {
+      let listNow = (await (
+        await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+      ).json()) as { id: number; slug: string }[]
+      let id = listNow.find(item => item.slug === slug)?.id
+      if (id) {
+        await fetch(`${base}/api/admin/files/${id}`, {
+          method: 'DELETE',
+          headers: { cookie },
+        })
+      }
+    }
+
+    // a dotfile keeps its name instead of losing it to the extension strip
+    let dotfileUpload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('.env.example'),
+        'X-Slug': 'dotfile',
+      },
+      body: 'A=1',
+    })
+    assert.equal(dotfileUpload.status, 201)
+    let dotfile = (await dotfileUpload.json()) as { id: number; slug: string }
+    let dotfileList = (await (
+      await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+    ).json()) as { slug: string; title: string }[]
+    assert.equal(
+      dotfileList.find(item => item.slug === 'dotfile')?.title,
+      '.env',
+    )
+
+    for (let id of [jsonCreated.id, zipCreated.id, dotfile.id]) {
+      await fetch(`${base}/api/admin/files/${id}`, {
+        method: 'DELETE',
+        headers: { cookie },
+      })
+    }
+
+    let emptyList = await (
+      await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+    ).json()
+    assert.deepEqual(emptyList, [])
+
+    let rootAuthed = await fetch(`${base}/`, {
+      headers: { cookie },
+      redirect: 'manual',
+    })
+    assert.equal(rootAuthed.status, 302)
+    assert.equal(rootAuthed.headers.get('location'), '/admin')
+
+    let appJs = await fetch(`${base}/app.js`)
+    assert.equal(appJs.status, 200)
+    assert.match(appJs.headers.get('content-type') ?? '', /javascript/)
   } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('--max-upload caps the body and leaves no temp file behind', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--max-upload', '1kb'])
+  let secrets = {
+    adminKey: 'a_test_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    // known size: rejected from Content-Length before a temp file is created
+    let sized = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('big.txt'),
+      },
+      body: 'x'.repeat(2048),
+    })
+    assert.equal(sized.status, 413)
+
+    // chunked body carries no Content-Length: the streaming counter must catch it
+    let stream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1536))
+        controller.close()
+      },
+    })
+    let chunked = await fetch(
+      `${base}/api/admin/files`,
+      {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent('big.txt'),
+        },
+        body: stream,
+        duplex: 'half',
+      } as RequestInit & { duplex: 'half' },
+    )
+    assert.equal(chunked.status, 413)
+
+    assert.deepEqual(fs.readdirSync(path.join(dataDir, 'uploads', '.tmp')), [])
+    let list = await (
+      await fetch(`${base}/api/admin/files`, { headers: { cookie } })
+    ).json()
+    assert.deepEqual(list, [])
+  } finally {
+    store.close()
     await new Promise<void>(resolve => {
       server.close(() => resolve())
       server.closeAllConnections()

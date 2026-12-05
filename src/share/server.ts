@@ -1,74 +1,52 @@
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { blobPath } from './blob.ts'
+import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
+import { openStore } from './store.ts'
+import type { FileRow, FileVersionRow, Store } from './store.ts'
 
 /**
- * md-share: a key-gated document host.
+ * md-share: a key-gated file host.
  *
- * Skeleton stage: serves the shared page in `docs` mode and one in-memory
- * demo document. No store and no auth yet.
+ * Skeleton stage: serves the shared page in `files` mode and one in-memory
+ * demo file. No store and no auth yet.
  *
  * The layout this is being built towards:
  *
  *   <data>/db.sqlite3                  metadata + markdown content
- *   <data>/uploads/<ab>/<uuid>.<ext>   pdf/image payloads, 2-char sharded
+ *   <data>/uploads/<id digits>/<last>.<ext>  payloads, orar-app style sharding
  *   <data>/uploads/.tmp/               in-progress uploads (same fs, atomic rename)
  *
- * The shard keeps each directory small as the document count grows; the DB is
+ * The shard keeps each directory small as the file count grows; the DB is
  * the index, so serving never scans `uploads/`.
  */
 
 const DEFAULT_PORT = 8138
-const DEFAULT_HOST = 'localhost'
 const DEFAULT_BRAND = 'md-share'
-const DEMO_ID = 'demo'
+const DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
-const DEMO_CONTENT = [
-  '# md-share',
-  '',
-  'A key-gated markdown host. This page is the **skeleton**: it renders the',
-  'same pipeline as `md-live-viewer` (KaTeX, Mermaid, Prism, click-to-copy),',
-  'with the folder picker and index hidden.',
-  '',
-  '## Inline math',
-  '',
-  'Euler: $e^{i\\pi} + 1 = 0$',
-  '',
-  '## Code',
-  '',
-  '```ts',
-  'export function hello(name: string) {',
-  '  return `hello ${name}`',
-  '}',
-  '```',
-  '',
-  '## Diagram',
-  '',
-  '```mermaid',
-  'flowchart LR',
-  '  upload --> store --> share',
-  '```',
-  '',
-  '## Status',
-  '',
-  '| stage | state |',
-  '| --- | --- |',
-  '| docs shell | done |',
-  '| store (`db.sqlite3`) | next |',
-  '| `uploads/` payloads | next |',
-  '| key-gated access | next |',
-].join('\n')
 
 export type CliOptions = {
   port: number
   /** True when the port was passed explicitly (no silent fallback). */
   portExplicit: boolean
-  host: string
+  /** null = all interfaces (Node binds `::` with dual-stack). */
+  host: string | null
   dataDir: string
   /** Site name shown in the header and sent to the client as `brand`. */
   brand: string
+  /** Largest accepted upload, in bytes (`--max-upload`). */
+  maxUploadBytes: number
   flags: {
     show_version: boolean
     show_help: boolean
@@ -108,6 +86,25 @@ function normalizePath(path: string): string {
   return path
 }
 
+/** `50mb`, `2GB`, `1048576` → bytes. Suffixes are powers of 1024. */
+function parseSize(value: string): number {
+  let match = /^(\d+)\s*(kb|mb|gb)?$/i.exec(value.trim())
+  if (!match) throw new Error(`Invalid size: ${value}`)
+  let scale = { kb: 1 << 10, mb: 1 << 20, gb: 1 << 30 }[
+    (match[2] ?? '').toLowerCase() as 'kb' | 'mb' | 'gb'
+  ] ?? 1
+  let bytes = Number(match[1]) * scale
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+    throw new Error(`Invalid size: ${value}`)
+  }
+  return bytes
+}
+
+export type ShareSecrets = {
+  adminKey: string
+  cookieSecret: string
+}
+
 export function parseShareArgs(
   argv: string[],
   cwd = process.cwd(),
@@ -115,9 +112,10 @@ export function parseShareArgs(
   let options: CliOptions = {
     port: DEFAULT_PORT,
     portExplicit: false,
-    host: DEFAULT_HOST,
+    host: null,
     dataDir: path.resolve(cwd, 'data'),
     brand: DEFAULT_BRAND,
+    maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES,
     flags: {
       show_version: false,
       show_help: false,
@@ -160,6 +158,8 @@ export function parseShareArgs(
       options.dataDir = path.resolve(cwd, normalizePath(takeValue()))
     } else if (arg === '--brand') {
       options.brand = takeValue()
+    } else if (arg === '--max-upload') {
+      options.maxUploadBytes = parseSize(takeValue())
     } else if (arg === '--version' || arg === '-v') {
       options.flags.show_version = true
     } else if (arg === '--help' || arg === '-h') {
@@ -181,9 +181,10 @@ Usage:
 
 Options:
   -p, --port <n>    Port to listen on (default ${DEFAULT_PORT}, 0 = any free port)
-  -H, --host <h>    Host to bind (default localhost; 0.0.0.0 to expose)
+  -H, --host <h>    Host to bind (default: all interfaces; localhost = this machine only)
       --data-dir <dir>  Data directory for db.sqlite3 and uploads/ (default <cwd>/data)
       --brand <name>  Site name shown in the header (default md-share)
+      --max-upload <size>  Largest accepted upload (default 50mb; kb/mb/gb or bytes)
   -v, --version     Show the version
   -h, --help        Show this help
 
@@ -218,22 +219,47 @@ function inject(html: string, from: string, to: string): string {
 }
 
 /**
- * Serve the same page as the viewer, branded and pre-set to docs mode, so the
+ * Serve the same page as the viewer, branded and pre-set to files mode, so the
  * folder UI never flashes before the client boots.
  */
-function readPage(publicDir: string, brand: string): string {
+type PageMeta = {
+  title: string
+  description: string
+  url: string
+  slug: string
+}
+
+function readPage(
+  publicDir: string,
+  brand: string,
+  brandHref?: string,
+  meta?: PageMeta,
+  pageTitle = brand,
+): string {
   let html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8')
-  html = inject(html, '<html lang="en">', '<html lang="en" data-mode="docs">')
+  html = inject(html, '<html lang="en">', '<html lang="en" data-mode="files">')
   html = inject(
     html,
     '<title>md-live-viewer</title>',
-    `<title>${escapeHtml(brand)}</title>`,
+    `<title>${escapeHtml(pageTitle)}</title>`,
   )
-  html = inject(
-    html,
-    '<span class="brand">md-live-viewer</span>',
-    `<span class="brand">${escapeHtml(brand)}</span>`,
-  )
+  let brandHtml = brandHref
+    ? `<a class="brand" href="${brandHref}" title="Back to admin">${escapeHtml(brand)}</a>`
+    : `<span class="brand">${escapeHtml(brand)}</span>`
+  html = inject(html, '<span class="brand">md-live-viewer</span>', brandHtml)
+  if (meta) {
+    let tags = [
+      `<meta property="og:title" content="${escapeHtml(meta.title)}">`,
+      `<meta property="og:description" content="${escapeHtml(meta.description)}">`,
+      '<meta property="og:type" content="article">',
+      `<meta property="og:url" content="${escapeHtml(meta.url)}">`,
+      `<meta property="og:site_name" content="${escapeHtml(brand)}">`,
+      '<meta name="twitter:card" content="summary">',
+      `<meta name="share-slug" content="${escapeHtml(meta.slug)}">`,
+      `<link rel="canonical" href="/f/${escapeHtml(encodeURIComponent(meta.slug))}">`,
+    ].join('\n')
+    html = inject(html, '</head>', `${tags}\n</head>`)
+  }
   return html
 }
 
@@ -288,73 +314,1786 @@ function servePublic(
   fs.createReadStream(absolute).pipe(response)
 }
 
-export function createShareServer(options: CliOptions): http.Server {
-  let publicDir = path.join(packageRoot, 'public')
-  let pageHtml = readPage(publicDir, options.brand)
-  let demoUpdatedAt = new Date().toISOString()
+const ADMIN_COOKIE = 'ms_admin'
+const ADMIN_DAYS = 7
+const VIEW_KEY_PREFIX = 'v_'
+const EDIT_KEY_PREFIX = 'e_'
 
-  return http.createServer((request, response) => {
+function sha256(value: string): string {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+function randomKey(prefix: string): string {
+  return prefix + randomBytes(15).toString('base64url')
+}
+
+function validKey(value: string): boolean {
+  return /^[A-Za-z0-9_-]{20,128}$/.test(value)
+}
+
+function validSlug(value: string): boolean {
+  return /^[A-Za-z0-9_-]{1,64}$/.test(value)
+}
+
+/** Which built-in viewer fits this payload; `other` means "let the bytes decide". */
+function viewerForMime(mime: string, filename: string): string {
+  let type = mime.toLowerCase()
+  let ext = fileExtensionOf(filename)
+  if (type === 'text/markdown' || ext === 'md' || ext === 'markdown') {
+    return 'markdown'
+  }
+  if (type === 'application/pdf' || ext === 'pdf') return 'pdf'
+  if (type.startsWith('image/') && type !== 'image/svg+xml') return 'image'
+  if (type.startsWith('audio/')) return 'audio'
+  if (type.startsWith('video/')) return 'video'
+  return 'other'
+}
+
+/** Lower-case extension without the dot, or '' when there is none. */
+function fileExtensionOf(filename: string): string {
+  let dot = filename.lastIndexOf('.')
+  return dot === -1 ? '' : filename.slice(dot + 1).toLowerCase()
+}
+
+/** Final viewer for a stored version: MIME/extension first, bytes as fallback. */
+function resolveViewer(uploadsDir: string, version: FileVersionRow): string {
+  let viewer = viewerForMime(version.mime_type, version.filename)
+  if (viewer !== 'other') return viewer
+  if (version.size > MAX_TEXT_FILE_BYTES) return 'download'
+  let head: Buffer
+  try {
+    head = readHead(blobPath(uploadsDir, version.id, version.filename))
+  } catch {
+    return 'download'
+  }
+  return isBinary(head) ? 'download' : 'text'
+}
+
+/** Types a browser would execute (script/HTML) if it rendered them inline. */
+function isActiveContent(mime: string, filename: string): boolean {
+  let type = mime.toLowerCase()
+  if (type.includes('html') || type.includes('svg') || type.includes('xml')) {
+    return true
+  }
+  return /\.(x?html?|svg|xht)$/i.test(filename)
+}
+
+/** Read the beginning of a file without loading the whole payload. */
+function readHead(file: string, maxBytes = 64 * 1024): Buffer {
+  let fd = fs.openSync(file, 'r')
+  try {
+    let buffer = Buffer.alloc(maxBytes)
+    let read = fs.readSync(fd, buffer, 0, maxBytes, 0)
+    return buffer.subarray(0, read)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+const TITLE_MAX = 120
+
+/** Strip inline Markdown so a heading reads as plain text in a page title. */
+function cleanTitle(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[`*_~]/g, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/^["']|["']$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, TITLE_MAX)
+}
+
+/**
+ * Title a Markdown document gives itself: front matter `title:` first (exact
+ * author intent), else the first level-1 heading outside a code fence.
+ */
+function deriveMarkdownTitle(head: string): string | null {
+  let lines = head.split(/\r?\n/)
+
+  if (lines[0]?.trim() === '---') {
+    let end = lines.findIndex(
+      (line, index) =>
+        index > 0 && (line.trim() === '---' || line.trim() === '...'),
+    )
+    if (end > 1) {
+      for (let line of lines.slice(1, end)) {
+        let match = /^title:\s*(.+)$/i.exec(line)
+        if (match) {
+          let title = cleanTitle(match[1])
+          if (title) return title
+        }
+      }
+    }
+  }
+
+  let fenced = false
+  for (let line of lines) {
+    if (/^\s*(```|~~~)/.test(line)) {
+      fenced = !fenced
+      continue
+    }
+    if (fenced) continue
+    let match = /^#\s+(.+?)\s*#*\s*$/.exec(line)
+    if (match) {
+      let title = cleanTitle(match[1])
+      if (title) return title
+    }
+  }
+
+  return null
+}
+
+/** Filename without its last extension; a dotfile like `.gitignore` keeps its name. */
+function titleFromFilename(filename: string): string {
+  let stem = filename.replace(/\.[^.]+$/, '').trim()
+  return stem || filename
+}
+
+/** Slug-safe form of a filename: lower-case, dashes, no extension. */
+function inferSlug(filename: string): string {
+  let slug = filename
+    .replace(/\.[^.]+$/, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+  return slug || 'file'
+}
+
+/** `report`, `report-2`, `report-3`, … — the first free slug. */
+function nextFreeSlug(store: Store, base: string): string {
+  if (!store.getFileBySlug(base)) return base
+  for (let i = 2; i <= 50; i++) {
+    let suffix = `-${i}`
+    let candidate = base.slice(0, 64 - suffix.length) + suffix
+    if (!store.getFileBySlug(candidate)) return candidate
+  }
+  return `${base.slice(0, 52)}-${randomBytes(6).toString('base64url')}`
+}
+
+type ReceivedUpload = {
+  tmpFile: string
+  size: number
+  filename: string
+  mime: string
+  title: string
+}
+
+/**
+ * Stream one raw-body upload into `.tmp` and resolve its metadata. On failure
+ * the error response is already sent and this returns null.
+ *
+ * Title precedence: `X-Title` → Markdown front matter `title:` → first H1 →
+ * filename without its extension → filename.
+ */
+async function receiveUpload(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  uploadsDir: string,
+  maxBytes: number,
+): Promise<ReceivedUpload | null> {
+  let mime =
+    String(request.headers['content-type'] ?? 'application/octet-stream')
+      .split(';')[0]
+      .trim()
+      .toLowerCase() || 'application/octet-stream'
+  let filename = decodeHeader(request.headers['x-filename']) || 'upload'
+  let givenTitle = decodeHeader(request.headers['x-title']).trim()
+
+  let declared = Number(request.headers['content-length'] ?? 0)
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    sendJson(response, 413, { error: 'Upload too large' })
+    return null
+  }
+
+  let tmpFile = path.join(uploadsDir, '.tmp', randomUUID())
+  let size: number
+  try {
+    size = await saveUpload(request, tmpFile, maxBytes)
+  } catch (error) {
+    let message = (error as Error).message
+    if (/upload too large/.test(message)) {
+      sendJson(response, 413, { error: 'Upload too large' })
+      return null
+    }
+    sendJson(response, 500, { error: message })
+    return null
+  }
+  if (size === 0) {
+    fs.rmSync(tmpFile, { force: true })
+    sendJson(response, 400, { error: 'Empty upload' })
+    return null
+  }
+
+  let derived =
+    viewerForMime(mime, filename) === 'markdown'
+      ? deriveMarkdownTitle(readHead(tmpFile).toString('utf8'))
+      : null
+  let title = givenTitle || derived || titleFromFilename(filename)
+
+  return { tmpFile, size, filename, mime, title }
+}
+
+async function saveUpload(
+  request: http.IncomingMessage,
+  file: string,
+  limit: number,
+): Promise<number> {
+  let size = 0
+  let stream = fs.createWriteStream(file, { mode: 0o600 })
+  try {
+    for await (let chunk of request) {
+      let buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      size += buffer.length
+      if (size > limit) throw new Error('upload too large')
+      if (!stream.write(buffer)) {
+        await new Promise<void>((resolve, reject) => {
+          stream.once('drain', resolve)
+          stream.once('error', reject)
+        })
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      stream.once('finish', resolve)
+      stream.once('error', reject)
+      stream.end()
+    })
+    return size
+  } catch (error) {
+    // The write stream may still be opening, so the file can appear *after* a
+    // naive unlink; wait for it to close before removing.
+    await new Promise<void>(resolve => {
+      if (stream.closed) return resolve()
+      stream.once('close', () => resolve())
+      stream.destroy()
+    })
+    fs.rmSync(file, { force: true })
+    throw error
+  }
+}
+
+function decodeHeader(value: string | string[] | undefined): string {
+  let raw = Array.isArray(value) ? value[0] : value
+  if (!raw) return ''
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return raw
+  }
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  let cookies: Record<string, string> = {}
+  if (!header) return cookies
+  for (let part of header.split(';')) {
+    let index = part.indexOf('=')
+    if (index === -1) continue
+    cookies[part.slice(0, index).trim()] = part.slice(index + 1).trim()
+  }
+  return cookies
+}
+
+function signValue(payload: Record<string, unknown>, secret: string): string {
+  let body = Buffer.from(JSON.stringify(payload)).toString('base64url')
+  let signature = createHmac('sha256', secret).update(body).digest('base64url')
+  return `${body}.${signature}`
+}
+
+function verifyValue(
+  value: string | undefined,
+  secret: string,
+): Record<string, unknown> | null {
+  if (!value) return null
+  let dot = value.lastIndexOf('.')
+  if (dot <= 0) return null
+  let body = value.slice(0, dot)
+  let signature = value.slice(dot + 1)
+  let expected = createHmac('sha256', secret).update(body).digest('base64url')
+  let given = Buffer.from(signature)
+  let wanted = Buffer.from(expected)
+  if (given.length !== wanted.length) return null
+  if (!timingSafeEqual(given, wanted)) return null
+  try {
+    let payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
+    if (typeof payload.exp === 'number' && payload.exp < Date.now()) return null
+    return payload
+  } catch {
+    return null
+  }
+}
+
+function isAdmin(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+): boolean {
+  let cookies = parseCookies(request.headers.cookie)
+  let payload = verifyValue(cookies[ADMIN_COOKIE], secrets.cookieSecret)
+  return payload?.role === 'admin'
+}
+
+function isSecure(request: http.IncomingMessage): boolean {
+  if (request.headers['x-forwarded-proto'] === 'https') return true
+  return Boolean((request.socket as { encrypted?: boolean }).encrypted)
+}
+
+function readBody(
+  request: http.IncomingMessage,
+  limit = 4096,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let chunks: Buffer[] = []
+    let size = 0
+    request.on('data', chunk => {
+      size += chunk.length
+      if (size > limit) {
+        reject(new Error('request body too large'))
+        request.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    request.on('error', reject)
+  })
+}
+
+function adminPage(brand: string, body: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(brand)} - admin</title>
+<script>
+  (function () {
+    try {
+      var theme = localStorage.getItem('md-live-viewer:theme') || 'system'
+      if (theme === 'light' || theme === 'dark') {
+        document.documentElement.dataset.theme = theme
+      }
+    } catch (error) {}
+  })()
+</script>
+<style>
+  :root {
+    --bg: #fbfbfa; --panel: #ffffff; --fg: #1f2328; --muted: #6b7280;
+    --border: rgba(0,0,0,.12); --input-border: rgba(0,0,0,.2);
+    --accent: #2563eb; --accent-fg: #ffffff; --accent-soft: rgba(37,99,235,.12);
+    --danger: #dc2626; --danger-fg: #ffffff; --danger-soft: rgba(220,38,38,.12);
+    --neutral: #4b5563; --neutral-fg: #ffffff; --neutral-soft: rgba(75,85,99,.12);
+    --warning: #b45309; --warning-fg: #ffffff; --warning-soft: rgba(180,83,9,.12);
+    color-scheme: light;
+  }
+  :root[data-theme='dark'] {
+    --bg: #0d0e10; --panel: #17181b; --fg: #e8eaed; --muted: #9aa0a6;
+    --border: rgba(255,255,255,.16); --input-border: rgba(255,255,255,.24);
+    --accent: #8ab4f8; --accent-fg: #0d0e10; --accent-soft: rgba(138,180,248,.16);
+    --danger: #f87171; --danger-fg: #0d0e10; --danger-soft: rgba(248,113,113,.16);
+    --neutral: #9aa0a6; --neutral-fg: #0d0e10; --neutral-soft: rgba(154,160,166,.16);
+    --warning: #fbbf24; --warning-fg: #0d0e10; --warning-soft: rgba(251,191,36,.16);
+    color-scheme: dark;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme]) {
+      --bg: #0d0e10; --panel: #17181b; --fg: #e8eaed; --muted: #9aa0a6;
+      --border: rgba(255,255,255,.16); --input-border: rgba(255,255,255,.24);
+      --accent: #8ab4f8; --accent-fg: #0d0e10; --accent-soft: rgba(138,180,248,.16);
+      --danger: #f87171; --danger-fg: #0d0e10; --danger-soft: rgba(248,113,113,.16);
+    --neutral: #9aa0a6; --neutral-fg: #0d0e10; --neutral-soft: rgba(154,160,166,.16);
+    --warning: #fbbf24; --warning-fg: #0d0e10; --warning-soft: rgba(251,191,36,.16);
+      color-scheme: dark;
+    }
+  }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; background: var(--bg); color: var(--fg); }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .brand { font-weight: 600; }
+  .header-actions { display: flex; align-items: center; gap: .5rem; }
+  main { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
+  .card { max-width: 24rem; margin: 4rem auto; padding: 1.5rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+  .card-head h1 { margin: 0; font-size: 1.25rem; }
+  label { display: block; font-size: .85rem; margin-bottom: .4rem; }
+  input { width: 100%; box-sizing: border-box; padding: .5rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); }
+  button { margin-top: .8rem; padding: .5rem .9rem; border: 1px solid var(--accent); border-radius: .4rem; background: var(--accent); color: var(--accent-fg); cursor: pointer; }
+  .error { color: var(--danger); font-size: .85rem; margin-top: .6rem; }
+  .drop { padding: 2rem; border: 2px dashed var(--border); border-radius: .6rem; text-align: center; color: var(--muted); }
+  .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  .drop label u { cursor: pointer; color: var(--accent); }
+  .upload-panel { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
+  .upload-file { margin-bottom: .6rem; }
+  .upload-actions { display: flex; gap: .5rem; margin-top: .4rem; }
+  .upload-actions button { margin-top: 0; }
+  .progress { margin-top: .6rem; font-size: .85rem; color: var(--accent); }
+  .links { margin: 1rem 0; font-size: .9rem; }
+  .links code { word-break: break-all; }
+  .key-box { margin: 1rem 0; padding: .6rem .8rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
+  .key-box summary { cursor: pointer; font-size: .9rem; color: var(--muted); }
+  .key-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-top: .6rem; }
+  .key-row code { flex: 1 1 18rem; word-break: break-all; font-size: .85rem; }
+  .key-row button { margin-top: 0; padding: .25rem .55rem; font-size: .8rem; }
+  .filter-row { display: flex; align-items: center; gap: .6rem; margin-top: 1rem; }
+  .filter-row input {
+    flex: 1 1 16rem;
+    padding: .45rem .6rem;
+    border: 1px solid var(--input-border);
+    border-radius: .4rem;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+  }
+  .filter-row #filterCount { white-space: nowrap; }
+  table { width: 100%; border-collapse: collapse; margin-top: .6rem; }
+  thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--panel);
+  }
+  th, td { text-align: left; padding: .5rem; border-bottom: 1px solid var(--border); font-size: .9rem; }
+  td button { margin-top: 0; padding: .25rem .5rem; font-size: .8rem; }
+  a.button, button.button { display: inline-block; margin: 0; padding: .25rem .55rem; font-size: .8rem; border: 1px solid var(--accent); border-radius: .4rem; text-decoration: none; color: var(--accent); background: var(--accent-soft); font-weight: 500; cursor: pointer; }
+  a.button:hover, button.button:hover { background: var(--accent); color: var(--accent-fg); }
+  td a { color: var(--accent); text-decoration: none; }
+  td a:hover { text-decoration: underline; }
+  button.button.danger { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }
+  button.button.danger:hover { background: var(--danger); color: var(--danger-fg); }
+  a.button.neutral, button.button.neutral { border-color: var(--neutral); color: var(--neutral); background: var(--neutral-soft); }
+  a.button.neutral:hover, button.button.neutral:hover { background: var(--neutral); color: var(--neutral-fg); }
+  button.button.warning { border-color: var(--warning); color: var(--warning); background: var(--warning-soft); }
+  button.button.warning:hover { background: var(--warning); color: var(--warning-fg); }
+  button.dark { background: var(--fg); border-color: var(--fg); color: var(--bg); }
+  header button { margin-top: 0; }
+  #themeBtn { margin-top: 0; padding: .3rem .5rem; background: transparent; color: var(--fg); border: 1px solid var(--border); }
+  .muted { color: var(--muted); font-size: .8rem; margin-top: .15rem; }
+  code.copy:hover { background: var(--accent-soft); }
+</style>
+</head>
+<body>${body}
+<script>
+  (function () {
+    var btn = document.querySelector('#themeBtn')
+    if (!btn) return
+    var order = ['system', 'light', 'dark']
+    var icons = { system: '🖥️', light: '☀️', dark: '🌙' }
+    function current() {
+      try { return localStorage.getItem('md-live-viewer:theme') || 'system' } catch (error) { return 'system' }
+    }
+    function apply(theme) {
+      if (theme === 'system') document.documentElement.removeAttribute('data-theme')
+      else document.documentElement.dataset.theme = theme
+      btn.textContent = icons[theme]
+      try { localStorage.setItem('md-live-viewer:theme', theme) } catch (error) {}
+    }
+    btn.addEventListener('click', function () {
+      var index = order.indexOf(current())
+      apply(order[(index + 1) % order.length])
+    })
+    apply(current())
+  })()
+</script>
+</body>
+</html>`
+}
+
+function adminLoginHtml(brand: string, error?: string): string {
+  return adminPage(
+    brand,
+    `<main><div class="card">
+      <div class="card-head">
+        <h1>${escapeHtml(brand)} admin</h1>
+        <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
+      </div>
+      <form method="post" action="/admin/login">
+        <label for="key">Admin key</label>
+        <input id="key" name="key" type="password" autofocus required>
+        <button type="submit">Continue</button>
+      </form>
+      ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
+    </div></main>`,
+  )
+}
+
+function adminAppHtml(brand: string): string {
+  return adminPage(
+    brand,
+    `<header><span class="brand">${escapeHtml(brand)} admin</span>
+      <div class="header-actions">
+        <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
+        <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
+      </div>
+    </header>
+    <main>
+      <div id="drop" class="drop">
+        Drop a file here, or <label for="file"><u>choose a file</u></label>
+        <input id="file" type="file" hidden>
+        <div id="progress" class="progress"></div>
+      </div>
+      <div id="uploadPanel" class="upload-panel" hidden>
+        <div class="upload-file"><strong id="uploadName"></strong> <span id="uploadSize" class="muted"></span></div>
+        <label>Title <input id="uploadTitle" placeholder="blank = filename"></label>
+        <label>Slug <input id="uploadSlug" placeholder="blank = from filename"></label>
+        <label>View key <input id="uploadViewKey" placeholder="blank = generate"></label>
+        <label>Edit key <input id="uploadEditKey" placeholder="blank = generate"></label>
+        <div class="upload-actions">
+          <button id="uploadStart" type="button">Upload</button>
+          <button id="uploadCancel" type="button" class="button neutral">Cancel</button>
+        </div>
+      </div>
+      <div id="links" class="links"></div>
+      <details id="keyBox" class="key-box">
+        <summary>Admin key</summary>
+        <div class="key-row">
+          <code id="adminKeyValue">••••••••••••••••</code>
+          <button id="revealKey" type="button" class="button neutral">Reveal</button>
+          <button id="copyKey" type="button" class="button">Copy</button>
+        </div>
+        <p class="muted">Master key: anyone with it can manage every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
+      </details>
+      <h2>Files</h2>
+      <div class="filter-row">
+        <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
+        <span id="filterCount" class="muted"></span>
+      </div>
+      <table>
+        <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+        <tbody id="files"></tbody>
+      </table>
+    </main>
+    <script>
+      (function () {
+        var drop = document.querySelector('#drop')
+        var input = document.querySelector('#file')
+        var progress = document.querySelector('#progress')
+        var links = document.querySelector('#links')
+        var tbody = document.querySelector('#files')
+        var filter = document.querySelector('#filter')
+        var filterCount = document.querySelector('#filterCount')
+        var keyBox = document.querySelector('#keyBox')
+        var keyValue = document.querySelector('#adminKeyValue')
+        var revealKey = document.querySelector('#revealKey')
+        var copyKey = document.querySelector('#copyKey')
+        var loadedKey = null
+        var revealed = false
+        function paintKey() {
+          if (!loadedKey) {
+            keyValue.textContent = '\u2022'.repeat(16)
+          } else if (revealed) {
+            keyValue.textContent = loadedKey
+          } else {
+            keyValue.textContent = '\u2022'.repeat(Math.min(loadedKey.length, 32))
+          }
+        }
+        keyBox.addEventListener('toggle', function () {
+          if (!keyBox.open || loadedKey) return
+          fetch('/api/admin/key')
+            .then(function (res) {
+              return res.ok ? res.json() : Promise.reject(res.status)
+            })
+            .then(function (data) {
+              loadedKey = data.key
+              paintKey()
+            })
+            .catch(function () {
+              keyValue.textContent = 'Could not load the key'
+            })
+        })
+        revealKey.addEventListener('click', function () {
+          revealed = !revealed
+          revealKey.textContent = revealed ? 'Hide' : 'Reveal'
+          paintKey()
+        })
+        copyKey.addEventListener('click', function () {
+          if (!loadedKey) return
+          navigator.clipboard.writeText(loadedKey).then(function () {
+            copyKey.textContent = 'Copied'
+            setTimeout(function () { copyKey.textContent = 'Copy' }, 1500)
+          })
+        })
+        function escapeText(text) {
+          return String(text).replace(/[&<>"]/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]
+          })
+        }
+        function formatSize(bytes) {
+          var units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+          var value = bytes
+          var unit = 0
+          while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024
+            unit++
+          }
+          var digits = unit === 0 ? 0 : value >= 10 ? 1 : 2
+          return value.toFixed(digits) + ' ' + units[unit]
+        }
+        function formatTime(iso) {
+          if (!iso) return '-'
+          var date = new Date(iso)
+          if (isNaN(date.getTime())) return iso
+          function pad(n) { return (n < 10 ? '0' : '') + n }
+          return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' +
+            pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' +
+            pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+        }
+        function inferSlug(name) {
+          return name
+            .replace(/\.[^.]+$/, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 64)
+        }
+        function render(list) {
+          if (!list.length) {
+            tbody.innerHTML = '<tr><td colspan="5">No files yet.</td></tr>'
+            return
+          }
+          tbody.innerHTML = list
+            .map(function (item) {
+              var href = '/f/' + encodeURIComponent(item.slug)
+              var label = item.filename || item.title || item.slug
+              var baseName = item.filename
+                ? item.filename.replace(/\.[^.]+$/, '')
+                : ''
+              var showTitle = item.title && item.title !== baseName
+              var search = [item.slug, item.filename, item.title]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase()
+              return '<tr data-search="' + escapeText(search) + '">' +
+                '<td><a href="' + href + '" rel="noreferrer">' +
+                  escapeText(label) + '</a>' +
+                  (showTitle
+                    ? '<div class="muted">' + escapeText(item.title) + '</div>'
+                    : '') +
+                  '</td>' +
+                '<td>' + formatSize(item.size) +
+                  (item.version_count > 1
+                    ? '<div class="muted">' + formatSize(item.total_size) + ' total</div>'
+                    : '') +
+                  '</td>' +
+                '<td>' + item.version + '</td>' +
+                '<td title="' + escapeText(item.updated_at) + '">' +
+                  escapeText(formatTime(item.updated_at)) + '</td>' +
+                '<td><a class="button neutral" href="' + href + '?key=' + encodeURIComponent(item.view_key || '') + '" title="Open with the view key (read-only)">View</a> ' +
+                '<a class="button" href="' + href + '?key=' + encodeURIComponent(item.edit_key || '') + '" title="Open with the edit key (write access)">Edit</a> ' +
+                '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
+                '</tr>'
+            })
+            .join('')
+          applyFilter()
+        }
+        function applyFilter() {
+          var query = filter.value.trim().toLowerCase()
+          var rows = tbody.querySelectorAll('tr')
+          var shown = 0
+          for (var i = 0; i < rows.length; i++) {
+            var row = rows[i]
+            var hit = !query || (row.dataset.search || '').indexOf(query) >= 0
+            row.hidden = !hit
+            if (hit) shown++
+          }
+          filterCount.textContent = query
+            ? shown + ' of ' + rows.length + ' files'
+            : ''
+        }
+        filter.addEventListener('input', applyFilter)
+        function load() {
+          return fetch('/api/admin/files')
+            .then(function (response) {
+              if (!response.ok) throw new Error('HTTP ' + response.status)
+              return response.json()
+            })
+            .then(render)
+        }
+        var pending = null
+        var panel = document.querySelector('#uploadPanel')
+        var uploadName = document.querySelector('#uploadName')
+        var uploadSize = document.querySelector('#uploadSize')
+        var uploadTitle = document.querySelector('#uploadTitle')
+        var uploadSlug = document.querySelector('#uploadSlug')
+        var uploadViewKey = document.querySelector('#uploadViewKey')
+        var uploadEditKey = document.querySelector('#uploadEditKey')
+
+        function chooseFile(file) {
+          pending = file
+          panel.hidden = false
+          uploadName.textContent = file.name
+          uploadSize.textContent = formatSize(file.size)
+          uploadTitle.value = ''
+          uploadSlug.value = inferSlug(file.name)
+          uploadViewKey.value = ''
+          uploadEditKey.value = ''
+          uploadTitle.focus()
+        }
+
+        function upload(file, meta) {
+          var xhr = new XMLHttpRequest()
+          xhr.open('POST', '/api/admin/files')
+          xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
+          xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name))
+          if (meta.title) xhr.setRequestHeader('X-Title', encodeURIComponent(meta.title))
+          // An untouched slug means "infer from the filename", which also lets the
+          // server add -2, -3 on a collision. A typed slug is sent as-is.
+          var slug = meta.slug && meta.slug !== inferSlug(file.name) ? meta.slug : ''
+          if (slug) xhr.setRequestHeader('X-Slug', encodeURIComponent(slug))
+          if (meta.view_key) xhr.setRequestHeader('X-View-Key', encodeURIComponent(meta.view_key))
+          if (meta.edit_key) xhr.setRequestHeader('X-Edit-Key', encodeURIComponent(meta.edit_key))
+          xhr.upload.onprogress = function (event) {
+            if (event.lengthComputable) {
+              progress.textContent = Math.round(event.loaded / event.total * 100) + '%'
+            }
+          }
+          xhr.onload = function () {
+            progress.textContent = ''
+            if (xhr.status !== 201) {
+              alert('Upload failed: ' + xhr.status + ' ' + xhr.responseText)
+              return
+            }
+            var result = JSON.parse(xhr.responseText)
+            panel.hidden = true
+            pending = null
+            input.value = ''
+            links.innerHTML =
+              '<p>Share link: <a href="' + escapeText(result.share_url) + '" target="_blank" rel="noreferrer">' +
+                escapeText(result.share_url) + '</a> ' +
+                '<button type="button" data-copy="' + escapeText(result.share_url) + '">Copy</button></p>' +
+              '<p>Page (admin): <a href="' + escapeText(result.url) + '" target="_blank" rel="noreferrer">' +
+                escapeText(result.url) + '</a> ' +
+                '<button type="button" data-copy="' + escapeText(result.url) + '">Copy</button></p>'
+            load()
+          }
+          xhr.onerror = function () {
+            progress.textContent = ''
+            alert('Upload failed')
+          }
+          xhr.send(file)
+        }
+
+        document.querySelector('#uploadStart').addEventListener('click', function () {
+          if (!pending) return
+          upload(pending, {
+            title: uploadTitle.value.trim(),
+            slug: uploadSlug.value.trim(),
+            view_key: uploadViewKey.value.trim(),
+            edit_key: uploadEditKey.value.trim(),
+          })
+        })
+        document.querySelector('#uploadCancel').addEventListener('click', function () {
+          pending = null
+          panel.hidden = true
+          input.value = ''
+        })
+        drop.addEventListener('dragover', function (event) {
+          event.preventDefault()
+          drop.classList.add('over')
+        })
+        drop.addEventListener('dragleave', function () {
+          drop.classList.remove('over')
+        })
+        drop.addEventListener('drop', function (event) {
+          event.preventDefault()
+          drop.classList.remove('over')
+          var file = event.dataTransfer.files[0]
+          if (file) chooseFile(file)
+        })
+        input.addEventListener('change', function () {
+          var file = input.files[0]
+          if (file) chooseFile(file)
+        })
+        links.addEventListener('click', function (event) {
+          var target = event.target.closest('[data-copy]')
+          if (!target) return
+          var text = target.getAttribute('data-copy')
+          navigator.clipboard.writeText(text).then(function () {
+            var previous = target.textContent
+            target.textContent = 'Copied'
+            setTimeout(function () { target.textContent = previous }, 900)
+          })
+        })
+        tbody.addEventListener('click', function (event) {
+          var button = event.target.closest('button')
+          if (!button) return
+          if (button.dataset.delete) {
+            if (!confirm('Delete this file?')) return
+            fetch('/api/admin/files/' + button.dataset.delete, {
+              method: 'DELETE',
+            }).then(load)
+          }
+        })
+        load().catch(function (error) {
+          tbody.innerHTML = '<tr><td colspan="5">' +
+            escapeText(error.message) + '</td></tr>'
+        })
+      })()
+    </script>`,
+  )
+}
+
+function sendHtml(
+  response: http.ServerResponse,
+  status: number,
+  body: string,
+): void {
+  response.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+  })
+  response.end(body)
+}
+
+function adminCookie(secrets: ShareSecrets, secure: boolean): string {
+  let maxAge = ADMIN_DAYS * 24 * 60 * 60
+  let value = signValue(
+    { role: 'admin', exp: Date.now() + maxAge * 1000 },
+    secrets.cookieSecret,
+  )
+  return `${ADMIN_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
+}
+
+function viewCookieName(file_id: number): string {
+  return `v_${file_id}`
+}
+
+/**
+ * The cookie is bound to the key hash it was redeemed with, so rotating a key
+ * revokes the cookies it handed out — otherwise "revocation by rotation" would
+ * only stop new redemptions for up to ${ADMIN_DAYS} days.
+ */
+function viewCookie(
+  file_id: number,
+  key_hash: string,
+  secrets: ShareSecrets,
+  secure: boolean,
+): string {
+  let maxAge = ADMIN_DAYS * 24 * 60 * 60
+  let value = signValue(
+    { role: 'view', file_id, key: key_hash, exp: Date.now() + maxAge * 1000 },
+    secrets.cookieSecret,
+  )
+  return `${viewCookieName(file_id)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
+}
+
+/** Which credential (if any) this request presents for the file. */
+function keyKindFor(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  file: FileRow,
+): 'admin' | 'edit' | 'view' | null {
+  if (isAdmin(request, secrets)) return 'admin'
+
+  let cookies = parseCookies(request.headers.cookie)
+  let payload = verifyValue(
+    cookies[viewCookieName(file.id)],
+    secrets.cookieSecret,
+  )
+  if (payload?.role === 'view' && Number(payload.file_id) === file.id) {
+    if (payload.key === file.edit_key) return 'edit'
+    if (payload.key === file.view_key) return 'view'
+  }
+
+  let header = request.headers.authorization
+  if (header?.startsWith('Bearer ')) {
+    let key = header.slice('Bearer '.length).trim()
+    if (store.findFileByEditKey(key)?.id === file.id) return 'edit'
+    if (store.findFileByViewKey(key)?.id === file.id) return 'view'
+  }
+  return null
+}
+
+/**
+ * Writes need the edit key (or an admin session). A cookie minted from the
+ * edit key counts too, which is what lets the view page offer editing to
+ * whoever opened it with `?key=<edit_key>`.
+ */
+function canEdit(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  file_id: number,
+): boolean {
+  let file = store.getFile(file_id)
+  if (!file) return false
+  let kind = keyKindFor(request, secrets, store, file)
+  return kind === 'admin' || kind === 'edit'
+}
+
+function isViewer(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  file_id: number,
+): boolean {
+  if (isAdmin(request, secrets)) return true
+
+  let cookies = parseCookies(request.headers.cookie)
+  let payload = verifyValue(
+    cookies[viewCookieName(file_id)],
+    secrets.cookieSecret,
+  )
+  if (payload?.role === 'view' && Number(payload.file_id) === file_id) {
+    // The key may have been rotated (or revoked) since this cookie was issued.
+    let file = store.getFile(file_id)
+    if (file && (payload.key === file.view_key || payload.key === file.edit_key)) {
+      return true
+    }
+  }
+
+  let header = request.headers.authorization
+  if (header?.startsWith('Bearer ')) {
+    let key = header.slice('Bearer '.length).trim()
+    let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
+    if (file?.id === file_id) return true
+  }
+  return false
+}
+
+function readBlob(uploadsDir: string, version: FileVersionRow): string {
+  return fs.readFileSync(
+    blobPath(uploadsDir, version.id, version.filename),
+    'utf8',
+  )
+}
+
+function formatBytes(bytes: number): string {
+  let units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit++
+  }
+  let digits = unit === 0 ? 0 : value >= 10 ? 1 : 2
+  return `${value.toFixed(digits)} ${units[unit]}`
+}
+
+/** One line for unfurls: the first prose line of a markdown file, else type+size. */
+function describeShare(
+  uploadsDir: string,
+  version: FileVersionRow | null,
+): string {
+  if (!version) return 'Shared file'
+  if (viewerForMime(version.mime_type, version.filename) === 'markdown') {
+    try {
+      let first = readBlob(uploadsDir, version)
+        .split('\n')
+        .map(line => line.replace(/^[#>\s*-]+/, '').trim())
+        .find(line => line.length > 0)
+      if (first) return first.slice(0, 160)
+    } catch {
+      // unreadable blob: fall through to the generic description
+    }
+  }
+  return `${version.mime_type} · ${formatBytes(version.size)}`
+}
+
+type KeyLookup =
+  | { ok: true; file: FileRow }
+  | { ok: false; status: number; message: string }
+
+/** Resolve a view or edit key to its file, honouring the view expiry. */
+function resolveViewKey(store: Store, key: string): KeyLookup {
+  let file =
+    store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
+  if (!file) return { ok: false, status: 404, message: 'Link not found.' }
+  let now = new Date().toISOString()
+  if (file.view_expires_at && file.view_expires_at <= now) {
+    return { ok: false, status: 410, message: 'This link has expired.' }
+  }
+  return { ok: true, file }
+}
+
+function loadOrCreateSecret(
+  file: string,
+  options: { bytes: number; prefix?: string },
+): { value: string; created: boolean } {
+  try {
+    let value = fs.readFileSync(file, 'utf8').trim()
+    if (value) return { value, created: false }
+  } catch {
+    // missing: create below
+  }
+  let value =
+    (options.prefix ?? '') + randomBytes(options.bytes).toString('base64url')
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, value + '\n', {
+    flag: fs.existsSync(file) ? 'w' : 'wx',
+    mode: 0o600,
+  })
+  return { value, created: true }
+}
+
+export function createShareServer(
+  options: CliOptions,
+  secrets: ShareSecrets,
+  store: Store,
+): http.Server {
+  let publicDir = path.join(packageRoot, 'public')
+  // Read once and reuse, but notice when index.html changes: a new bundle
+  // against a stale shell is exactly how a missing element becomes a crash.
+  let pageCache: { mtimeMs: number; html: string } | null = null
+  function pageShell(): string {
+    let file = path.join(publicDir, 'index.html')
+    try {
+      let mtimeMs = fs.statSync(file).mtimeMs
+      if (pageCache?.mtimeMs !== mtimeMs) {
+        pageCache = {
+          mtimeMs,
+          html: readPage(publicDir, options.brand, '/admin'),
+        }
+      }
+      return pageCache!.html
+    } catch {
+      return pageCache?.html ?? readPage(publicDir, options.brand, '/admin')
+    }
+  }
+  let uploadsDir = path.join(options.dataDir, 'uploads')
+  let tmpDir = path.join(uploadsDir, '.tmp')
+  fs.mkdirSync(tmpDir, { recursive: true })
+  // Sweep partial uploads left by a killed process. An hour of slack keeps a
+  // second instance's in-flight uploads safe.
+  try {
+    let cutoff = Date.now() - 60 * 60 * 1000
+    for (let name of fs.readdirSync(tmpDir)) {
+      let file = path.join(tmpDir, name)
+      try {
+        if (fs.statSync(file).mtimeMs < cutoff) fs.rmSync(file, { force: true })
+      } catch {
+        // vanished between readdir and stat: nothing to do
+      }
+    }
+  } catch {
+    // an unreadable .tmp is not worth refusing to start
+  }
+
+  /**
+   * The share page for a key holder: a 200 shell carrying OpenGraph tags, so
+   * chat/Slack unfurls see the title. The tags are only emitted on the keyed
+   * routes, never on a bare `/f/<slug>`, so knowing the slug is not enough to
+   * read the title. The client swaps the URL to `/f/<slug>` after boot.
+   */
+  function renderShare(
+    request: http.IncomingMessage,
+    file: FileRow,
+    pagePath: string,
+  ): string {
+    let version = store.getCurrentVersion(file.id)
+    let title = version?.title || version?.filename || file.slug
+    let meta: PageMeta = {
+      title,
+      description: describeShare(uploadsDir, version),
+      url: `${isSecure(request) ? 'https' : 'http'}://${request.headers.host ?? 'localhost'}${pagePath}`,
+      slug: file.slug,
+    }
+    return readPage(
+      publicDir,
+      options.brand,
+      '/admin',
+      meta,
+      `${title} - ${options.brand}`,
+    )
+  }
+
+  function sendShare(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    file: FileRow,
+    pagePath: string,
+    key_hash: string,
+  ): void {
+    response.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': viewCookie(file.id, key_hash, secrets, isSecure(request)),
+    })
+    response.end(renderShare(request, file, pagePath))
+  }
+
+  return http.createServer(async (request, response) => {
     let url = new URL(
       request.url ?? '/',
       `http://${request.headers.host ?? 'localhost'}`,
     )
-
-    if (request.method !== 'GET') {
-      response.writeHead(405, { Allow: 'GET' })
-      response.end()
-      return
-    }
-
     let pathname = url.pathname
+    let method = request.method ?? 'GET'
 
-    if (pathname === '/api/config') {
-      sendJson(response, 200, { mode: 'docs', brand: options.brand })
+    if (pathname === '/api/config' && method === 'GET') {
+      sendJson(response, 200, { mode: 'files', brand: options.brand })
       return
     }
 
-    if (pathname.startsWith('/api/docs/')) {
-      let id = decodeId(pathname.slice('/api/docs/'.length))
-      if (id === null) {
-        sendJson(response, 400, { error: 'Malformed document id' })
+    if (pathname === '/api/view-key' && method === 'POST') {
+      let body: string
+      try {
+        body = await readBody(request)
+      } catch {
+        sendJson(response, 413, { error: 'Request too large' })
         return
       }
-      if (id !== DEMO_ID) {
-        sendJson(response, 404, { error: 'Document not found' })
+      let key = new URLSearchParams(body).get('key')?.trim() ?? ''
+
+      // The admin key works here too: it buys a session, not a file cookie, so
+      // the master key never has to travel in a URL.
+      let given = Buffer.from(key)
+      let expected = Buffer.from(secrets.adminKey)
+      if (
+        given.length === expected.length &&
+        timingSafeEqual(given, expected)
+      ) {
+        response.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': adminCookie(secrets, isSecure(request)),
+        })
+        response.end(JSON.stringify({ ok: true, admin: true }))
         return
       }
-      sendJson(response, 200, {
-        id: DEMO_ID,
-        kind: 'markdown',
-        title: 'Welcome to md-share',
-        content: DEMO_CONTENT,
-        version: 1,
-        updatedAt: demoUpdatedAt,
+
+      let lookup: KeyLookup = key
+        ? resolveViewKey(store, key)
+        : { ok: false, status: 404, message: 'Invalid key' }
+      if (!lookup.ok) {
+        sendJson(response, lookup.status, { error: lookup.message })
+        return
+      }
+      response.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Set-Cookie': viewCookie(
+          lookup.file.id,
+          key,
+          secrets,
+          isSecure(request),
+        ),
       })
+      response.end(JSON.stringify({ ok: true, slug: lookup.file.slug }))
       return
     }
 
-    if (pathname === '/') {
-      response.writeHead(302, { Location: `/d/${DEMO_ID}` })
+    if (pathname === '/api/admin/key' && method === 'GET') {
+      if (!isAdmin(request, secrets)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      sendJson(response, 200, { key: secrets.adminKey })
+      return
+    }
+
+    if (pathname === '/api/admin/files' && method === 'GET') {
+      if (!isAdmin(request, secrets)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      let files = store.listFiles().map(item => {
+        let { file, version } = item
+        return {
+          id: file.id,
+          slug: file.slug,
+          title: version?.title ?? '',
+          filename: version?.filename ?? '',
+          mime_type: version?.mime_type ?? '',
+          viewer: version ? resolveViewer(uploadsDir, version) : 'download',
+          size: version?.size ?? 0,
+          version: version?.version ?? 0,
+          total_size: item.total_size ?? 0,
+          version_count: item.version_count ?? 0,
+          updated_at: version?.updated_at ?? file.updated_at,
+          share_expires_at: file.view_expires_at,
+          view_key: file.view_key,
+          edit_key: file.edit_key,
+        }
+      })
+      sendJson(response, 200, files)
+      return
+    }
+
+    if (pathname === '/api/admin/files' && method === 'POST') {
+      if (!isAdmin(request, secrets)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+
+      let suppliedView = decodeHeader(request.headers['x-view-key']).trim()
+      let suppliedEdit = decodeHeader(request.headers['x-edit-key']).trim()
+      let suppliedSlug = decodeHeader(request.headers['x-slug']).trim()
+      if (suppliedView && !validKey(suppliedView)) {
+        sendJson(response, 400, {
+          error: 'View key must be 20-128 URL-safe characters',
+        })
+        return
+      }
+      if (suppliedEdit && !validKey(suppliedEdit)) {
+        sendJson(response, 400, {
+          error: 'Edit key must be 20-128 URL-safe characters',
+        })
+        return
+      }
+      if (suppliedSlug && !validSlug(suppliedSlug)) {
+        sendJson(response, 400, {
+          error: 'Slug must be 1-64 URL-safe characters',
+        })
+        return
+      }
+      let upload = await receiveUpload(
+        request,
+        response,
+        uploadsDir,
+        options.maxUploadBytes,
+      )
+      if (!upload) return
+      let { tmpFile, size, title, filename, mime } = upload
+
+      let view_key = suppliedView || randomKey(VIEW_KEY_PREFIX)
+      let edit_key = suppliedEdit || randomKey(EDIT_KEY_PREFIX)
+      let slug = suppliedSlug || nextFreeSlug(store, inferSlug(filename))
+      let now = new Date().toISOString()
+      let target: string | null = null
+      try {
+        let created = store.createFileWithVersion(
+          {
+            slug,
+            view_key: view_key,
+            edit_key: edit_key,
+            now,
+          },
+          { filename, size, title, mime_type: mime, now },
+          versionId => {
+            // The row is not visible until COMMIT, so the bytes are in place
+            // before anything can read the version. A crash here leaves an
+            // orphan blob, never a row without content.
+            target = blobPath(uploadsDir, versionId, filename)
+            fs.mkdirSync(path.dirname(target), { recursive: true })
+            fs.renameSync(tmpFile, target)
+          },
+        )
+        sendJson(response, 201, {
+          id: created.file.id,
+          slug,
+          url: `/f/${slug}`,
+          share_url: `/f/${slug}?key=${encodeURIComponent(view_key)}`,
+          view_key: view_key,
+          edit_key: edit_key,
+          version: created.version?.version ?? 1,
+          viewer: created.version
+            ? resolveViewer(uploadsDir, created.version)
+            : 'download',
+        })
+      } catch (error) {
+        fs.rmSync(tmpFile, { force: true })
+        if (target) fs.rmSync(target, { force: true })
+        let message = (error as Error).message
+        if (/UNIQUE constraint failed/i.test(message)) {
+          let label = /file\.slug/.test(message) ? 'Slug' : 'Key'
+          sendJson(response, 409, { error: `${label} already in use` })
+          return
+        }
+        sendJson(response, 500, { error: message })
+      }
+      return
+    }
+
+    let restoreRoute =
+      /^\/api\/admin\/files\/(\d+)\/versions\/(\d+)\/restore$/.exec(pathname)
+    if (restoreRoute) {
+      let id = Number(restoreRoute[1])
+      let version_number = Number(restoreRoute[2])
+      if (method !== 'POST') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      if (!canEdit(request, secrets, store, id)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      if (!store.restoreVersion(id, version_number, new Date().toISOString())) {
+        sendJson(response, 404, { error: 'Version not found or not deleted' })
+        return
+      }
+      sendJson(response, 200, { ok: true })
+      return
+    }
+
+    let adminFile =
+      /^\/api\/admin\/files\/(\d+)(?:\/(purge|rotate-view|rotate-edit|versions|keys)(?:\/(\d+))?)?$/.exec(
+        pathname,
+      )
+    if (adminFile) {
+      let id = Number(adminFile[1])
+      let action = adminFile[2]
+      let version_number = adminFile[3] ? Number(adminFile[3]) : null
+      // Writes are for the edit key too; destructive admin ops stay admin-only.
+      let byEditKey =
+        action === 'rotate-edit' ||
+        // An edit key already outranks the file: it can rename, re-version and
+        // delete, so rotating the view link is within the same grant.
+        action === 'rotate-view' ||
+        action === 'keys' ||
+        (action === 'versions' && method !== 'GET') ||
+        (method === 'PATCH' && !action) ||
+        (method === 'DELETE' && !action)
+      let allowed = byEditKey
+        ? canEdit(request, secrets, store, id)
+        : action === 'versions'
+          ? isViewer(request, secrets, store, id)
+          : isAdmin(request, secrets)
+      if (!allowed) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      if (method === 'GET' && action === 'keys') {
+        let file = store.getFile(id)
+        if (!file || file.deleted_at) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        // Read-only: copying a link never rotates a key.
+        sendJson(response, 200, {
+          view_key: file.view_key,
+          edit_key: file.edit_key,
+          share_url: `/f/${file.slug}?key=${encodeURIComponent(file.view_key)}`,
+        })
+        return
+      }
+      if (method === 'GET' && action === 'versions') {
+        let current = store.getCurrentVersion(id)
+        let versions = store.listVersions(id).map(version => ({
+          version: version.version,
+          title: version.title,
+          filename: version.filename,
+          size: version.size,
+          created_at: version.created_at,
+          deleted: version.deleted_at !== null,
+          current: version.version === current?.version,
+        }))
+        sendJson(response, 200, versions)
+        return
+      }
+      if (method === 'DELETE' && action === 'versions') {
+        if (version_number === null) {
+          sendJson(response, 400, { error: 'Version number is required' })
+          return
+        }
+        let active = store
+          .listVersions(id)
+          .filter(version => version.deleted_at === null)
+        if (active.length <= 1 && active.some(v => v.version === version_number)) {
+          sendJson(response, 409, {
+            error: 'This is the only version — delete the file instead',
+          })
+          return
+        }
+        let blob = store.deleteVersion(id, version_number, new Date().toISOString())
+        if (!blob) {
+          sendJson(response, 404, { error: 'Version not found' })
+          return
+        }
+        // The blob stays: a deleted version can be restored until the file is
+        // purged, which is when the bytes actually go.
+        response.writeHead(204, { 'Cache-Control': 'no-store' })
+        response.end()
+        return
+      }
+      if (method === 'DELETE' && !action) {
+        if (!store.softDeleteFile(id, new Date().toISOString())) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        response.writeHead(204, { 'Cache-Control': 'no-store' })
+        response.end()
+        return
+      }
+      if (method === 'POST' && action === 'purge') {
+        let blobs = store.purgeFile(id)
+        if (blobs.length === 0) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        for (let blob of blobs) {
+          fs.rmSync(blobPath(uploadsDir, blob.version_id, blob.filename), {
+            force: true,
+          })
+        }
+        response.writeHead(204, { 'Cache-Control': 'no-store' })
+        response.end()
+        return
+      }
+      if (method === 'PATCH' && !action) {
+        let body: string
+        try {
+          body = await readBody(request)
+        } catch {
+          sendJson(response, 413, { error: 'Request too large' })
+          return
+        }
+        let title = ''
+        try {
+          title = String((JSON.parse(body) as { title?: unknown }).title ?? '')
+            .trim()
+            .slice(0, 200)
+        } catch {
+          sendJson(response, 400, { error: 'Expected a JSON body' })
+          return
+        }
+        if (!title) {
+          sendJson(response, 400, { error: 'Title is required' })
+          return
+        }
+        if (!store.updateCurrentTitle(id, title, new Date().toISOString())) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        sendJson(response, 200, { ok: true, title })
+        return
+      }
+
+      if (method === 'POST' && action === 'versions') {
+        let file = store.getFile(id)
+        if (!file || file.deleted_at) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        let expected = Number(request.headers['x-expected-version'])
+        if (!Number.isInteger(expected) || expected < 1) {
+          sendJson(response, 400, { error: 'X-Expected-Version is required' })
+          return
+        }
+        let upload = await receiveUpload(
+          request,
+          response,
+          uploadsDir,
+          options.maxUploadBytes,
+        )
+        if (!upload) return
+
+        let target: string | null = null
+        try {
+          let result = store.insertVersion({
+            file_id: id,
+            expectedVersion: expected,
+            version: {
+              filename: upload.filename,
+              size: upload.size,
+              title: upload.title,
+              mime_type: upload.mime,
+              now: new Date().toISOString(),
+            },
+            onBlobReady: versionId => {
+              target = blobPath(uploadsDir, versionId, upload.filename)
+              fs.mkdirSync(path.dirname(target), { recursive: true })
+              fs.renameSync(upload.tmpFile, target)
+            },
+          })
+          if (!result.ok) {
+            fs.rmSync(upload.tmpFile, { force: true })
+            sendJson(response, 409, {
+              error: 'Version conflict',
+              current_version: result.current_version,
+            })
+            return
+          }
+          sendJson(response, 200, {
+            id: file.id,
+            slug: file.slug,
+            version: result.version.version,
+            title: result.version.title,
+            filename: result.version.filename,
+            size: result.version.size,
+            viewer: resolveViewer(uploadsDir, result.version),
+            updated_at: result.version.updated_at,
+          })
+        } catch (error) {
+          fs.rmSync(upload.tmpFile, { force: true })
+          if (target) fs.rmSync(target, { force: true })
+          sendJson(response, 500, { error: (error as Error).message })
+        }
+        return
+      }
+
+      if (method === 'POST' && action === 'rotate-edit') {
+        let supplied = decodeHeader(request.headers['x-edit-key']).trim()
+        if (supplied && !validKey(supplied)) {
+          sendJson(response, 400, {
+            error: 'Edit key must be 20-128 URL-safe characters',
+          })
+          return
+        }
+        let edit_key = supplied || randomKey(EDIT_KEY_PREFIX)
+        let ok = store.rotateEditKey(
+          id,
+          edit_key,
+          new Date().toISOString(),
+        )
+        if (!ok) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        sendJson(response, 200, { edit_key: edit_key })
+        return
+      }
+
+      if (method === 'POST' && action === 'rotate-view') {
+        let supplied = decodeHeader(request.headers['x-view-key']).trim()
+        if (supplied && !validKey(supplied)) {
+          sendJson(response, 400, {
+            error: 'View key must be 20-128 URL-safe characters',
+          })
+          return
+        }
+        let view_key = supplied || randomKey(VIEW_KEY_PREFIX)
+        let ok: boolean
+        try {
+          ok = store.rotateViewKey(id, view_key, null, new Date().toISOString())
+        } catch (error) {
+          if (/UNIQUE constraint failed/i.test((error as Error).message)) {
+            sendJson(response, 409, { error: 'View key already in use' })
+            return
+          }
+          throw error
+        }
+        if (!ok) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        let file = store.getFile(id)
+        sendJson(response, 200, {
+          view_key: view_key,
+          share_url: `/f/${file?.slug ?? id}?key=${encodeURIComponent(view_key)}`,
+        })
+        return
+      }
+      sendJson(response, 405, { error: 'Method not allowed' })
+      return
+    }
+
+    if (pathname === '/admin/login' && method === 'POST') {
+      let body: string
+      try {
+        body = await readBody(request)
+      } catch {
+        sendHtml(
+          response,
+          413,
+          adminLoginHtml(options.brand, 'Request too large'),
+        )
+        return
+      }
+      let key = new URLSearchParams(body).get('key') ?? ''
+      let given = Buffer.from(key)
+      let expected = Buffer.from(secrets.adminKey)
+      let allowed =
+        given.length === expected.length && timingSafeEqual(given, expected)
+      if (!allowed) {
+        sendHtml(response, 401, adminLoginHtml(options.brand, 'Wrong admin key'))
+        return
+      }
+      response.writeHead(302, {
+        Location: '/admin',
+        'Set-Cookie': adminCookie(secrets, isSecure(request)),
+        'Cache-Control': 'no-store',
+      })
       response.end()
       return
     }
 
-    if (pathname === '/d' || pathname.startsWith('/d/')) {
+    if (pathname === '/admin/logout' && method === 'POST') {
+      response.writeHead(302, {
+        Location: '/admin',
+        'Set-Cookie': `${ADMIN_COOKIE}=; Path=/; HttpOnly; Max-Age=0`,
+        'Cache-Control': 'no-store',
+      })
+      response.end()
+      return
+    }
+
+    if (pathname === '/admin' && method === 'GET') {
+      if (!isAdmin(request, secrets)) {
+        response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' })
+        response.end()
+        return
+      }
+      sendHtml(response, 200, adminAppHtml(options.brand))
+      return
+    }
+
+    if (pathname === '/' && method === 'GET') {
+      if (isAdmin(request, secrets)) {
+        response.writeHead(302, { Location: '/admin' })
+        response.end()
+        return
+      }
+      sendHtml(response, 200, adminLoginHtml(options.brand))
+      return
+    }
+
+    if (pathname === '/api/forget-key' && method === 'POST') {
+      // Forget this browser's per-file key cookie. Harmless unauthenticated.
+      let body: string
+      try {
+        body = await readBody(request)
+      } catch {
+        sendJson(response, 413, { error: 'Request too large' })
+        return
+      }
+      let slug = ''
+      try {
+        slug = String((JSON.parse(body) as { slug?: unknown }).slug ?? '')
+      } catch {
+        slug = new URLSearchParams(body).get('slug') ?? ''
+      }
+      let file = slug ? store.getFileBySlug(slug) : null
+      if (!file) {
+        sendJson(response, 404, { error: 'File not found' })
+        return
+      }
+      response.writeHead(204, {
+        'Cache-Control': 'no-store',
+        'Set-Cookie': `${viewCookieName(file.id)}=; Path=/; HttpOnly; Max-Age=0`,
+      })
+      response.end()
+      return
+    }
+
+    if (pathname.startsWith('/api/files/') && method === 'GET') {
+      let slug = decodeId(pathname.slice('/api/files/'.length))
+      let file = slug ? store.getFileBySlug(slug) : null
+      if (!file || file.deleted_at) {
+        sendJson(response, 404, { error: 'File not found' })
+        return
+      }
+      if (!isViewer(request, secrets, store, file.id)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      let requested_version = url.searchParams.get('version')
+      let version = requested_version
+        ? store.getVersion(file.id, Number(requested_version))
+        : store.getCurrentVersion(file.id)
+      if (!version || version.deleted_at) {
+        sendJson(response, 404, { error: 'Version not found' })
+        return
+      }
+      let currentVersion = store.getCurrentVersion(file.id)
+      let kind = keyKindFor(request, secrets, store, file)
+      let editable = kind === 'admin' || kind === 'edit'
+      // The page may have been opened with a key while also holding a session;
+      // the key in the URL is what the user is sharing, so label that first —
+      // but capabilities still come from the session, not from the label.
+      let labelKind = kind
+      let page_key = decodeHeader(request.headers['x-page-key']).trim()
+      if (page_key) {
+        if (page_key === file.edit_key) labelKind = 'edit'
+        else if (page_key === file.view_key) labelKind = 'view'
+      }
+      let viewer = resolveViewer(uploadsDir, version)
+      let head = {
+        id: file.id,
+        slug: file.slug,
+        viewer,
+        title: version.title,
+        filename: version.filename,
+        mime_type: version.mime_type,
+        size: version.size,
+        version: version.version,
+        updated_at: version.updated_at,
+        raw_url: `/raw/${file.slug}?version=${version.version}`,
+        editable,
+        key_kind: labelKind,
+        admin: kind === 'admin',
+        is_current: version.version === currentVersion?.version,
+        current_version: currentVersion?.version ?? null,
+      }
+      if (viewer === 'markdown' || viewer === 'text') {
+        sendJson(response, 200, { ...head, content: readBlob(uploadsDir, version) })
+      } else {
+        // Binary (or too large to send inline): the client shows a card.
+        sendJson(response, 200, head)
+      }
+      return
+    }
+
+    if (pathname.startsWith('/raw/') && method === 'GET') {
+      let slug = decodeId(pathname.slice('/raw/'.length))
+      let file = slug ? store.getFileBySlug(slug) : null
+      if (!file || file.deleted_at) {
+        response.writeHead(404)
+        response.end('Not found')
+        return
+      }
+      if (!isViewer(request, secrets, store, file.id)) {
+        response.writeHead(401)
+        response.end('Unauthorized')
+        return
+      }
+      let requested_version = url.searchParams.get('version')
+      let version = requested_version
+        ? store.getVersion(file.id, Number(requested_version))
+        : store.getCurrentVersion(file.id)
+      if (!version || version.deleted_at) {
+        response.writeHead(404)
+        response.end('Not found')
+        return
+      }
+      let viewer = resolveViewer(uploadsDir, version)
+      // HTML/SVG/XML can run script when a browser renders them inline, so they
+      // are never served as their own type from this origin.
+      let active = isActiveContent(version.mime_type, version.filename)
+      let inline = viewer !== 'download' && !active
+      let stream = fs.createReadStream(
+        blobPath(uploadsDir, version.id, version.filename),
+      )
+      stream.on('error', () => {
+        if (response.headersSent) response.destroy()
+        else {
+          response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+          response.end('Not found')
+        }
+      })
+      response.writeHead(200, {
+        'Content-Type': active ? 'text/plain; charset=utf-8' : version.mime_type,
+        'Content-Length': version.size,
+        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(version.filename)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-cache',
+      })
+      stream.pipe(response)
+      return
+    }
+
+    if ((pathname === '/f' || pathname.startsWith('/f/')) && method === 'GET') {
+      let key = url.searchParams.get('key')
+      if (key) {
+        let lookup = resolveViewKey(store, key)
+        if (!lookup.ok) {
+          sendHtml(response, lookup.status, `<p>${lookup.message}</p>`)
+          return
+        }
+        sendShare(request, response, lookup.file, pathname, key)
+        return
+      }
       response.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
       })
-      response.end(pageHtml)
+      response.end(pageShell())
       return
     }
 
-    if (pathname === '/app.js') {
+    if (method === 'GET' && pathname === '/app.js') {
       servePublic(response, publicDir, 'app.js')
       return
     }
 
-    if (pathname.startsWith('/katex/')) {
+    if (method === 'GET' && pathname.startsWith('/katex/')) {
       servePublic(response, publicDir, pathname.slice(1))
+      return
+    }
+
+    if (method !== 'GET') {
+      response.writeHead(405, { Allow: 'GET' })
+      response.end()
       return
     }
 
@@ -385,8 +2124,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   }
 
   let uploadsDir = path.join(options.dataDir, 'uploads')
+  let adminKeyFile = path.join(options.dataDir, 'admin-key')
+  let cookieSecretFile = path.join(options.dataDir, 'cookie-secret')
+  let adminKey = { value: '', created: false }
+  let cookieSecret = { value: '', created: false }
   try {
     fs.mkdirSync(path.join(uploadsDir, '.tmp'), { recursive: true })
+    adminKey = loadOrCreateSecret(adminKeyFile, { bytes: 24, prefix: 'a_' })
+    cookieSecret = loadOrCreateSecret(cookieSecretFile, { bytes: 32 })
   } catch (error) {
     process.stderr.write(
       `Error: cannot create ${options.dataDir}: ${(error as Error).message}\n`,
@@ -395,10 +2140,28 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     return
   }
 
-  let server: http.Server
+  let store: Store
   try {
-    server = createShareServer(options)
+    store = await openStore({
+      dbFile: path.join(options.dataDir, 'db.sqlite3'),
+    })
   } catch (error) {
+    process.stderr.write(
+      `Error: cannot open database: ${(error as Error).message}\n`,
+    )
+    process.exitCode = 1
+    return
+  }
+
+  let server: http.Server
+  let shareSecrets = {
+    adminKey: adminKey.value,
+    cookieSecret: cookieSecret.value,
+  }
+  try {
+    server = createShareServer(options, shareSecrets, store)
+  } catch (error) {
+    store.close()
     process.stderr.write(
       `Error: ${(error as Error).message}\nRun \`npm run build\` first.\n`,
     )
@@ -418,7 +2181,7 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
       }
       server.once('error', onError)
       server.once('listening', onListening)
-      server.listen(port, options.host)
+      server.listen(port, options.host ?? undefined)
     })
 
   try {
@@ -442,22 +2205,30 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   let address = server.address()
   let port =
     typeof address === 'object' && address ? address.port : options.port
-  let displayHost = options.host === '0.0.0.0' ? 'localhost' : options.host
+  let displayHost = options.host && options.host !== '0.0.0.0' ? options.host : 'localhost'
   let url = `http://${displayHost}:${port}/`
 
   console.log(
     [
       `md-share${PACKAGE_VERSION ? ` v${PACKAGE_VERSION}` : ''}`,
       `  url:     ${url}`,
+      `  admin:   ${url}admin`,
       `  data:    ${options.dataDir}`,
       `  db:      ${path.join(options.dataDir, 'db.sqlite3')}`,
       `  uploads: ${uploadsDir}`,
-      '  stage:   skeleton (demo document, no store/auth yet)',
+      '  stage:   admin shell (store comes next)',
       'server ready.',
     ].join('\n'),
   )
+  if (adminKey.created) {
+    console.log(`admin key: ${adminKey.value}`)
+    console.log(`  (generated ${adminKeyFile}, mode 0600)`)
+  } else {
+    console.log(`admin key: ${adminKeyFile} (0600)`)
+  }
 
   let shutdown = () => {
+    store.close()
     server.close()
     process.exit(0)
   }
