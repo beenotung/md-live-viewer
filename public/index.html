@@ -86,6 +86,19 @@
         font-weight: 600;
         white-space: nowrap;
       }
+      /* Docs (share) mode: one document by id, no folder picker or index. */
+      [data-mode='docs'] #openBtn,
+      [data-mode='docs'] #indexBtn,
+      [data-mode='docs'] #copyPathBtn,
+      [data-mode='docs'] #status {
+        display: none;
+      }
+      [data-mode='docs'] #currentPath {
+        cursor: default;
+      }
+      [data-mode='docs'] #currentPath:hover {
+        background: transparent;
+      }
       #openBtn,
       #indexBtn {
         display: inline-flex;

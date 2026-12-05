@@ -6,3 +6,4 @@ public/katex
 *.tsbuildinfo
 *.tgz
 .DS_Store
+data
