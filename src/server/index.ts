@@ -243,8 +243,13 @@ export function parseArgs(argv: string[], cwd = process.cwd()): CliOptions {
         arg = arg.slice(0, eq)
       }
     }
-    let takeValue = () =>
-      inlineValue !== undefined ? inlineValue : argv[++index]
+    let takeValue = () => {
+      let value = inlineValue !== undefined ? inlineValue : argv[++index]
+      if (value === undefined || value === '') {
+        throw new Error(`${arg} needs a value`)
+      }
+      return value
+    }
 
     if (arg === '--port' || arg === '-p') {
       let value = takeValue()

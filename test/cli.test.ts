@@ -114,6 +114,12 @@ test('parseArgs rejects an invalid port and unknown flags', () => {
   assert.throws(() => parseArgs(['--nope'], '/work'))
 })
 
+test('parseArgs rejects a missing or empty option value', () => {
+  assert.throws(() => parseArgs(['--port='], '/work'), /needs a value/)
+  assert.throws(() => parseArgs(['--host='], '/work'), /needs a value/)
+  assert.throws(() => parseArgs(['--host'], '/work'), /needs a value/)
+})
+
 test('parseArgs parses --fade durations (default 5m)', () => {
   assert.equal(parseArgs([], '/work').fadeMs, 300000)
   assert.equal(parseArgs(['--fade', '60'], '/work').fadeMs, 60000)
