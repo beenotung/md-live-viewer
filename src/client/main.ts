@@ -41,6 +41,8 @@ let paletteModeLabel = document.querySelector<HTMLElement>('#paletteModeLabel')!
 let themeBtn = document.querySelector<HTMLButtonElement>('#themeBtn')!
 let themeIcon = document.querySelector<HTMLElement>('#themeIcon')!
 let copyPathBtn = document.querySelector<HTMLButtonElement>('#copyPathBtn')!
+/** Share mode's own button: the viewer keeps `copyPathBtn` for paths. */
+let copyLinkBtn = document.querySelector<HTMLButtonElement>('#copyLinkBtn')!
 let copyRawBtn = document.querySelector<HTMLButtonElement>('#copyRawBtn')!
 let printBtn = document.querySelector<HTMLButtonElement>('#printBtn')!
 let wrapBtn = document.querySelector<HTMLButtonElement>('#wrapBtn')!
@@ -68,8 +70,8 @@ let serverRoot = ''
 let renderToken = 0
 let toastTimeout: number | undefined
 let paletteSearchToken = 0
-/** Which shell `boot()` chose; docs mode wires none of the folder UI. */
-let pageMode: 'folder' | 'docs' = 'folder'
+/** Which shell `boot()` chose; files mode wires none of the folder UI. */
+let pageMode: 'folder' | 'files' = 'folder'
 
 // "Recently changed" tracking (block-level diff with decay).
 // A block stays highlighted until it is older than the fade window (time) OR
@@ -1113,9 +1115,9 @@ function renderPlainText(filePath: string, text: string) {
 }
 
 /** Show a non-Markdown file directly (never through the Markdown renderer). */
-function renderMedia(kind: MediaKind, relativePath: string) {
+function renderMedia(kind: MediaKind, relativePath: string, displayName?: string) {
   let src = rawUrl(relativePath)
-  let name = relativePath.slice(relativePath.lastIndexOf('/') + 1)
+  let name = displayName || relativePath.slice(relativePath.lastIndexOf('/') + 1)
   let wrap = document.createElement('div')
 
   if (kind === 'image') {
@@ -1189,9 +1191,9 @@ const FILE_KIND: Record<string, string> = {
   psd: 'Photoshop', ai: 'Illustrator', db: 'Database', sqlite: 'Database',
 }
 
-/** Card for a file the viewer cannot display (Office docs, archives, ...). */
-function renderUnsupported(relativePath: string, size?: number) {
-  let name = relativePath.slice(relativePath.lastIndexOf('/') + 1)
+/** Card for a file the viewer cannot display (Office files, archives, ...). */
+function renderUnsupported(relativePath: string, size?: number, displayName?: string) {
+  let name = displayName || relativePath.slice(relativePath.lastIndexOf('/') + 1)
   let ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
 
   let wrap = document.createElement('div')
@@ -1924,7 +1926,7 @@ paletteModeBtn.onclick = () => {
 }
 
 document.addEventListener('keydown', event => {
-  if (pageMode === 'docs') return
+  if (pageMode === 'files') return
   let isOpenShortcut =
     (event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p'
   if (isOpenShortcut) {
@@ -2044,6 +2046,7 @@ function absolutePathFor(relativePath: string): string | null {
 // current icon instead of a hard-coded one that can drift from the HTML.
 const COPY_RAW_ICON = copyRawBtn.textContent ?? ''
 const COPY_PATH_ICON = copyPathBtn.textContent ?? ''
+const COPY_URL_ICON = '🔗'
 
 copyRawBtn.onclick = async () => {
   // In the index: `dir:` + `N files:` + one relative path per line. In a file:
@@ -2091,7 +2094,7 @@ copyPathBtn.onclick = async () => {
 // Clicking the header path opens the file picker (same as the Open button).
 currentPath.title = 'Click to open the file picker (Ctrl/Cmd + P)'
 currentPath.addEventListener('click', () => {
-  if (pageMode === 'docs') return
+  if (pageMode === 'files') return
   openPalette()
 })
 
@@ -2211,7 +2214,7 @@ async function fetchFiles(): Promise<string[]> {
 }
 
 type ServerConfig = {
-  mode: 'folder' | 'docs'
+  mode: 'folder' | 'files'
   brand?: string
   fadeMs?: number
 }
@@ -2223,7 +2226,7 @@ async function fetchConfig(): Promise<ServerConfig> {
     let data = (await response.json()) as ServerConfig
     if (typeof data.fadeMs === 'number') recentTtlMs = data.fadeMs
     return {
-      mode: data.mode === 'docs' ? 'docs' : 'folder',
+      mode: data.mode === 'files' ? 'files' : 'folder',
       brand: data.brand,
     }
   } catch {
@@ -2233,21 +2236,39 @@ async function fetchConfig(): Promise<ServerConfig> {
 }
 
 // ---------------------------------------------------------------------------
-// Docs shell (the share service)
+// Files shell (the share service)
 // ---------------------------------------------------------------------------
 
-type SharedDoc = {
+type SharedFile = {
   id: string
-  kind: 'markdown' | 'pdf' | 'image'
+  slug: string
+  viewer: 'markdown' | 'text' | 'image' | 'pdf' | 'audio' | 'video' | 'download'
   title: string
-  content: string
+  filename: string
+  mime_type: string
+  size: number
+  content?: string
+  raw_url: string
   version: number
-  updatedAt: string
+  updated_at: string
+  is_current?: boolean
+  current_version?: number | null
+  /** True when this browser holds the edit key (or an admin session). */
+  editable?: boolean
+  /** Which credential opened this page, so "copy link" can label the key. */
+  key_kind?: 'admin' | 'edit' | 'view' | null
+  /** True when an admin session is open, which outranks any per-file key. */
+  admin?: boolean
 }
 
-/** `/d/<id>` → id, or null when the URL isn't a document route. */
-function docsIdFromPath(): string | null {
-  let match = /^\/d\/([^/]+)\/?$/.exec(location.pathname)
+/** View key from a `?key=` query, before the URL is cleaned. */
+function shareKeyFromLocation(): string | null {
+  return new URLSearchParams(location.search).get('key')
+}
+
+/** `/f/<slug>` → slug, or null when the URL isn't a file route. */
+function fileSlugFromPath(): string | null {
+  let match = /^\/f\/([^/]+)\/?$/.exec(location.pathname)
   if (!match) return null
   try {
     return decodeURIComponent(match[1])
@@ -2256,60 +2277,720 @@ function docsIdFromPath(): string | null {
   }
 }
 
-function showDocError(message: string, title?: string) {
+function showFileError(message: string, title?: string) {
   let brand = brandNode.textContent ?? 'md-share'
   let heading = document.createElement('h2')
   heading.textContent = message
   let wrap = document.createElement('div')
-  wrap.className = 'doc-error'
+  wrap.className = 'file-error'
   wrap.append(heading)
   content.replaceChildren(wrap)
   document.title = title ? `${title} - ${brand}` : brand
 }
 
-/** Docs shell: one document addressed by id, no folder picker or index. */
-async function bootDocs(config: ServerConfig) {
-  pageMode = 'docs'
-  document.documentElement.dataset.mode = 'docs'
-  if (config.brand) brandNode.textContent = config.brand
+function showKeyPrompt() {
+  let heading = document.createElement('h2')
+  heading.textContent = 'Access key required'
+  let text = document.createElement('p')
+  text.textContent =
+    'This file is protected. Paste the access key you were given — a view key opens it, an edit key also lets you update it, and the admin key signs you in.'
+  let form = document.createElement('form')
+  let input = document.createElement('input')
+  input.type = 'password'
+  input.placeholder = 'v_… or e_…'
+  input.autocomplete = 'off'
+  let button = document.createElement('button')
+  button.type = 'submit'
+  button.textContent = 'Open'
+  let error = document.createElement('p')
+  error.className = 'error'
+  form.append(input, button, error)
+  form.addEventListener('submit', async event => {
+    event.preventDefault()
+    let key = input.value.trim()
+    if (!key) return
+    error.textContent = ''
+    try {
+      let response = await fetch('/api/view-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'key=' + encodeURIComponent(key),
+      })
+      if (!response.ok) {
+        error.textContent =
+          response.status === 410
+            ? 'This access key has expired.'
+            : 'Wrong access key.'
+        return
+      }
+      let data = (await response.json()) as { slug?: string; admin?: boolean }
+      if (data.admin) {
+        // Admin key: the session cookie is set, so open the page without a key.
+        location.href = `/f/${encodeURIComponent(fileSlugFromPath() ?? '')}`
+        return
+      }
+      // Carry the key in the query so the page can offer "copy share link".
+      location.href = `/f/${encodeURIComponent(data.slug ?? '')}?key=${encodeURIComponent(key)}`
+    } catch {
+      error.textContent = 'Could not reach the server.'
+    }
+  })
+  let wrap = document.createElement('div')
+  wrap.className = 'key-prompt'
+  wrap.append(heading, text, form)
+  content.replaceChildren(wrap)
+  document.title = 'Access key required'
+  input.focus()
+}
 
-  let id = docsIdFromPath()
-  if (!id) {
-    showDocError('No document selected')
+/** Editing for whoever opened the page with the edit key (or as admin). */
+function setupEditing(file: SharedFile) {
+  let versionFile = document.querySelector<HTMLInputElement>('#editVersionFile')
+  let newVersionBtn = document.querySelector<HTMLButtonElement>('#newVersionBtn')
+  if (!versionFile || !newVersionBtn) return
+
+  // Click the title in the header to rename in place.
+  currentPath.classList.add('editable')
+  currentPath.title = 'Click to rename'
+  currentPath.addEventListener('click', () => startInlineRename(file))
+
+  newVersionBtn.hidden = false
+  newVersionBtn.addEventListener('click', () => versionFile.click())
+  versionFile.addEventListener('change', async () => {
+    let chosen = versionFile.files?.[0]
+    if (!chosen) return
+    showToast('Uploading…')
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}/versions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': chosen.type || 'application/octet-stream',
+          'X-Filename': encodeURIComponent(chosen.name),
+          'X-Expected-Version': String(file.version),
+        },
+        body: chosen,
+      })
+      if (response.status === 409) {
+        return showToast('A newer version appeared — reload to see it')
+      }
+      if (!response.ok) return showToast(`Upload failed (${response.status})`)
+      showToast('Uploaded — reloading…')
+      setTimeout(() => location.reload(), 600)
+    } catch {
+      showToast('Could not reach the server')
+    }
+  })
+}
+
+/** Swap the header title for an input; Enter saves, Escape cancels. */
+function startInlineRename(file: SharedFile) {
+  if (currentPath.querySelector('input')) return
+  let input = document.createElement('input')
+  input.className = 'path-input'
+  input.value = file.title
+  currentPath.replaceChildren(input)
+  input.focus()
+  input.select()
+
+  let settled = false
+  let finish = async (save: boolean) => {
+    if (settled) return
+    settled = true
+    let title = input.value.trim()
+    currentPath.textContent = save && title ? title : file.title
+    if (!save || !title || title === file.title) return
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      })
+      if (!response.ok) {
+        currentPath.textContent = file.title
+        return showToast(`Rename failed (${response.status})`)
+      }
+      file.title = title
+      document.title = `${title} - ${brandNode.textContent ?? 'md-share'}`
+      showToast('Renamed')
+    } catch {
+      currentPath.textContent = file.title
+      showToast('Could not reach the server')
+    }
+  }
+
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      void finish(true)
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      void finish(false)
+    }
+  })
+  input.addEventListener('blur', () => void finish(true))
+}
+
+type VersionRow = {
+  version: number
+  title: string
+  filename: string
+  size: number
+  created_at: string
+  deleted: boolean
+  current: boolean
+}
+
+/** Version history and file deletion, for edit-key (or admin) sessions. */
+function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
+  let versionsBtn = document.querySelector<HTMLButtonElement>('#versionsBtn')
+  let deleteBtn = document.querySelector<HTMLButtonElement>('#deleteFileBtn')
+  let panel = document.querySelector<HTMLElement>('#versionsPanel')
+  let list = document.querySelector<HTMLElement>('#versionsList')
+  let close = document.querySelector<HTMLButtonElement>('#versionsClose')
+  if (!versionsBtn || !deleteBtn || !panel || !list || !close) return
+
+  versionsBtn.hidden = false
+  deleteBtn.hidden = !file.editable
+  let editable = file.editable === true
+  close.addEventListener('click', () => (panel!.hidden = true))
+  versionsBtn.addEventListener('click', () => void openVersions())
+
+  deleteBtn.addEventListener('click', async () => {
+    if (!confirm('Delete this file? Its links stop working.')) return
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}`, {
+        method: 'DELETE',
+      })
+      if (!response.ok) return showToast(`Delete failed (${response.status})`)
+      let done = document.createElement('div')
+      done.className = 'file-error'
+      let heading = document.createElement('h2')
+      heading.textContent = 'File deleted'
+      done.append(heading)
+      content.replaceChildren(done)
+      document.title = 'Deleted'
+      document.querySelector('#newVersionBtn')?.setAttribute('hidden', '')
+      versionsBtn.hidden = true
+      deleteBtn.hidden = true
+      showToast('File deleted')
+    } catch {
+      showToast('Could not reach the server')
+    }
+  })
+
+  async function openVersions() {
+    panel!.hidden = false
+    list!.textContent = 'Loading…'
+    let rows: VersionRow[]
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}/versions`)
+      if (!response.ok) {
+        list!.textContent = `Could not load versions (${response.status})`
+        return
+      }
+      rows = (await response.json()) as VersionRow[]
+    } catch {
+      list!.textContent = 'Could not reach the server'
+      return
+    }
+    let active = rows.filter(row => !row.deleted)
+
+    // Each row's href carries the view key, so a long-press (mobile) or
+    // right-click "copy link address" yields a link that works for anyone.
+    let row_key = await shareableKey()
+
+  /** A version's URL; carries the key so it works without a cookie. */
+  function versionUrl(version: number, key: string | null): string {
+    let url = `${location.origin}/f/${encodeURIComponent(file.slug)}?version=${version}`
+    if (key) url += `&key=${encodeURIComponent(key)}`
+    return url
+  }
+
+  /**
+   * The key to hand out with a version link: always the view key, so a
+   * "look at v99" link can never carry write access — even when this page was
+   * opened with the edit key.
+   */
+  async function shareableKey(): Promise<string | null> {
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      if (response.ok) {
+        let data = (await response.json()) as { view_key: string | null }
+        if (data.view_key) return data.view_key
+      }
+    } catch {
+      // fall through to the page's own key
+    }
+    return share_key
+  }
+    list!.replaceChildren(
+      ...rows.map(row => {
+        let line = document.createElement('div')
+        line.className = 'version-row'
+
+        let text = document.createElement('div')
+        text.className = 'version-text'
+
+        let name = document.createElement('span')
+        name.className = 'version-name'
+        let number = document.createElement('span')
+        number.className = 'version-no'
+        number.textContent = `v${row.version}`
+        // Mark the version on screen, not the newest one: the header already
+        // says which is live, and "where am I" is the question this panel answers.
+        if (row.version === file.version) number.classList.add('viewing')
+        name.append(number, document.createTextNode(` · ${row.title}`))
+
+        let meta = document.createElement('span')
+        meta.className = 'version-meta'
+        meta.textContent = `${row.filename} · ${formatBytes(row.size)} · ${new Date(row.created_at).toLocaleString()}`
+
+        text.append(name, meta)
+        line.append(text)
+
+        if (!row.deleted) {
+          let open = document.createElement('a')
+          open.className = 'open'
+          open.textContent = 'View'
+          open.title = `View v${row.version}`
+          // A real link: middle-click opens a tab, right-click copies the URL.
+          open.href = versionUrl(row.version, row_key)
+          line.append(open)
+
+          let copyVersion = document.createElement('button')
+          copyVersion.type = 'button'
+          copyVersion.className = 'open'
+          copyVersion.textContent = 'Link'
+          copyVersion.title = `Copy a link to v${row.version}`
+          copyVersion.setAttribute('aria-label', `Copy a link to v${row.version}`)
+          copyVersion.addEventListener('click', async () => {
+            let url = versionUrl(row.version, row_key)
+            if (await copyText(url)) {
+              showToast(
+                row_key
+                  ? `Copied link to v${row.version}`
+                  : `Copied link to v${row.version} (no key — for signed-in viewers)`,
+              )
+            } else {
+              offerText(url, 'Clipboard blocked — copy the link below')
+            }
+          })
+          line.append(copyVersion)
+
+          if (editable) {
+          let remove = document.createElement('button')
+          remove.type = 'button'
+          remove.textContent = 'Delete'
+          if (active.length <= 1) {
+            remove.disabled = true
+            remove.title = 'Only version — delete the file instead'
+          }          remove.addEventListener('click', async () => {
+            if (!confirm(`Delete version ${row.version}?`)) return
+            let response = await fetch(
+              `/api/admin/files/${file.id}/versions/${row.version}`,
+              { method: 'DELETE' },
+            )
+            if (response.status === 409) {
+              return showToast('Only version — delete the file instead')
+            }
+            if (!response.ok) {
+              return showToast(`Delete failed (${response.status})`)
+            }
+            showToast(`Deleted v${row.version}`)
+            if (row.current) return location.reload()
+            await openVersions()
+          })
+          line.append(remove)
+          }
+        } else if (editable) {
+          let restore = document.createElement('button')
+          restore.type = 'button'
+          restore.className = 'open'
+          restore.textContent = 'Restore'
+          restore.title = `Restore v${row.version}`
+          restore.addEventListener('click', async () => {
+            let response = await fetch(
+              `/api/admin/files/${file.id}/versions/${row.version}/restore`,
+              { method: 'POST' },
+            )
+            if (!response.ok) {
+              return showToast(`Restore failed (${response.status})`)
+            }
+            showToast(`Restored v${row.version}`)
+            if (row.version > (active[0]?.version ?? 0)) return location.reload()
+            await openVersions()
+          })
+          line.append(restore)
+        }
+        return line
+      }),
+    )
+  }
+}
+
+/**
+ * Copy-link behaviour. A page opened with a key copies that key (labelled by
+ * kind); an admin page can't know a key, so it offers to issue a fresh one and
+ * copies it — rotating is destructive, hence the confirm.
+ */
+function setupCopyLink(file: SharedFile, share_key: string | null) {
+  let panel = document.querySelector<HTMLElement>('#linkPanel')
+  let close = document.querySelector<HTMLButtonElement>('#linkClose')
+  let viewInput = document.querySelector<HTMLInputElement>('#linkViewKey')
+  let editInput = document.querySelector<HTMLInputElement>('#linkEditKey')
+  let copyViewBtn = document.querySelector<HTMLButtonElement>('#copyViewBtn')
+  let copyEditBtn = document.querySelector<HTMLButtonElement>('#copyEditBtn')
+  let saveViewBtn = document.querySelector<HTMLButtonElement>('#saveViewBtn')
+  let saveEditBtn = document.querySelector<HTMLButtonElement>('#saveEditBtn')
+  let randomViewBtn = document.querySelector<HTMLButtonElement>('#randomViewBtn')
+  let randomEditBtn = document.querySelector<HTMLButtonElement>('#randomEditBtn')
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  if (
+    !panel ||
+    !close ||
+    !viewInput ||
+    !editInput ||
+    !copyViewBtn ||
+    !copyEditBtn ||
+    !saveViewBtn ||
+    !saveEditBtn
+  ) {
+    // Older shell without the dialog: keep the simple behaviour instead of throwing.
+    copyLinkBtn.title = 'Copy link'
+    copyLinkBtn.onclick = () => {
+      let url = share_key
+        ? `${location.origin}/f/${encodeURIComponent(file.slug)}?key=${encodeURIComponent(share_key)}`
+        : new URL(location.pathname, location.origin).href
+      void copyText(url).then(ok => {
+        if (ok) showToast('Copied link')
+        else offerText(url, 'Clipboard blocked — copy the link below')
+      })
+    }
     return
   }
+
+  let editLink = file.key_kind === 'edit'
+  let canIssue = file.editable === true
+  let adminNote = document.querySelector<HTMLElement>('#adminNote')
+  if (adminNote && file.admin) adminNote.hidden = false
+  let keysBtn = document.querySelector<HTMLButtonElement>('#keysBtn')
+  if (keysBtn && canIssue) {
+    // Editors only: a view-key visitor has nothing to manage here, and the
+    // dialog would reduce to the same "copy link" the header already offers.
+    keysBtn.hidden = false
+    keysBtn.addEventListener('click', async () => {
+      panel!.hidden = false
+      await fillKeys()
+    })
+  }
+
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  copyLinkBtn.title = file.key_kind === 'view' || canIssue
+    ? 'Copy share link (view key — read-only)'
+    : 'Copy page URL'
+
+  close.addEventListener('click', () => (panel!.hidden = true))
+
+  function linkFor(key: string): string {
+    return `${location.origin}/f/${encodeURIComponent(file.slug)}?key=${encodeURIComponent(key)}`
+  }
+
+  /** The stored view key, for a one-click copy without opening the dialog. */
+  async function storedViewKey(): Promise<string | null> {
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      if (!response.ok) return null
+      let data = (await response.json()) as { view_key: string | null }
+      return data.view_key
+    } catch {
+      return null
+    }
+  }
+
+  async function fillKeys() {
+    try {
+      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      if (!response.ok) return
+      let data = (await response.json()) as {
+        view_key: string | null
+        edit_key: string | null
+      }
+      stored.view = data.view_key ?? ''
+      stored.edit = data.edit_key ?? ''
+      viewInput!.value = stored.view
+      editInput!.value = stored.edit
+      syncRow('view')
+      syncRow('edit')
+    } catch {
+      // leave the fields as they were
+    }
+  }
+
+  /** Same shape the server issues, generated locally so Save is still required. */
+  function randomKey(prefix: string): string {
+    let bytes = new Uint8Array(15)
+    crypto.getRandomValues(bytes)
+    let text = btoa(String.fromCharCode(...bytes))
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '')
+    return prefix + text
+  }
+
+  async function saveKey(kind: 'view' | 'edit') {
+    let input = kind === 'view' ? viewInput! : editInput!
+    let name = kind === 'view' ? 'view' : 'edit'
+    let value = input.value.trim()
+    if (!value && !confirm(`Issue a new random ${name} key? The old ${name} link stops working.`)) {
+      return
+    }
+    try {
+      let headers: Record<string, string> = {}
+      if (value) {
+        headers[kind === 'view' ? 'X-View-Key' : 'X-Edit-Key'] =
+          encodeURIComponent(value)
+      }
+      let response = await fetch(`/api/admin/files/${file.id}/rotate-${kind}`, {
+        method: 'POST',
+        headers,
+      })
+      if (response.status === 409) return showToast(`${name} key already in use`)
+      if (!response.ok) return showToast(`Save failed (${response.status})`)
+      let data = (await response.json()) as {
+        view_key?: string
+        edit_key?: string
+      }
+      input.value = data.view_key ?? data.edit_key ?? value
+      stored[kind] = input.value
+      syncRow(kind)
+      showToast(`${name === 'view' ? 'View' : 'Edit'} key saved`)
+    } catch {
+      showToast('Could not reach the server')
+    }
+  }
+
+  copyViewBtn!.addEventListener('click', () => {
+    void copy(linkFor(viewInput!.value.trim()), 'Copied view link')
+  })
+  copyEditBtn!.addEventListener('click', () => {
+    void copy(linkFor(editInput!.value.trim()), 'Copied edit link — anyone with it can update')
+  })
+  saveViewBtn!.addEventListener('click', () => void saveKey('view'))
+  saveEditBtn!.addEventListener('click', () => void saveKey('edit'))
+  randomViewBtn?.addEventListener('click', () => {
+    viewInput!.value = randomKey('v_')
+    syncRow('view')
+  })
+  randomEditBtn?.addEventListener('click', () => {
+    editInput!.value = randomKey('e_')
+    syncRow('edit')
+  })
+
+  // Save appears once a field differs from what is stored; Random stays
+  // visible, because "give me a random key" is an input action, not a save.
+  let stored: Record<'view' | 'edit', string> = { view: '', edit: '' }
+  function syncRow(kind: 'view' | 'edit') {
+    let input = kind === 'view' ? viewInput! : editInput!
+    let dirty = input.value.trim() !== stored[kind]
+    let save = kind === 'view' ? saveViewBtn : saveEditBtn
+    if (save) save.hidden = !dirty
+  }
+  viewInput!.addEventListener('input', () => syncRow('view'))
+  editInput!.addEventListener('input', () => syncRow('edit'))
+  syncRow('view')
+  syncRow('edit')
+
+  async function copy(url: string, message: string) {
+    if (await copyText(url)) {
+      copyLinkBtn.textContent = '✓'
+      showToast(message)
+      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
+    } else {
+      offerText(url, 'Clipboard blocked — copy the link below')
+    }
+  }
+
+  copyLinkBtn.onclick = async () => {
+    // Always the read-only link — the edit link lives behind the keys dialog.
+    let key =
+      file.key_kind === 'view' && share_key ? share_key : await storedViewKey()
+    if (!key) key = share_key
+    void copy(
+      key ? linkFor(key) : new URL(location.pathname, location.origin).href,
+      key ? 'Copied share link' : 'Copied page URL',
+    )
+  }
+}
+
+/**
+ * Copy text, with a fallback for contexts where the async Clipboard API is
+ * unavailable or silently ignores the write (plain http, lost user gesture).
+ * Returns false only when both paths fail, so callers can stop claiming success.
+ */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // insecure context or permission: try the legacy path below
+  }
+  try {
+    let area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.top = '-1000px'
+    area.style.opacity = '0'
+    document.body.append(area)
+    area.select()
+    let ok = document.execCommand('copy')
+    area.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
+/** Last resort when the clipboard is unavailable: show the text to copy by hand. */
+function offerText(text: string, message: string) {
+  showToast(message)
+  window.prompt(message, text)
+}
+
+/** Forget this browser's key for the file, so the key prompt can be tested. */
+function setupForgetKey(file: SharedFile) {
+  let btn = document.querySelector<HTMLButtonElement>('#forgetKeyBtn')
+  if (!btn) return
+  if (file.key_kind !== 'view' && file.key_kind !== 'edit') return
+  // An admin session grants access regardless, so clearing the file cookie
+  // would look like it did nothing. Use "Log out" on /admin for that.
+  if (file.admin) return
+  btn.hidden = false
+  btn.addEventListener('click', async () => {
+    try {
+      await fetch('/api/forget-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: file.slug }),
+      })
+    } catch {
+      // reload anyway: the server state is what decides
+    }
+    location.reload()
+  })
+}
+
+/** Files shell: one file addressed by slug, no folder picker or index. */
+async function bootFiles(config: ServerConfig) {
+  pageMode = 'files'
+  document.documentElement.dataset.mode = 'files'
+  if (config.brand) brandNode.textContent = config.brand
+
+  let slug = fileSlugFromPath()
+  // A keyed page is served directly, then the URL is swapped to the clean
+  // `/f/<slug>` once the cookie is in place. The key is kept in memory so
+  // "copy link" can hand out the shareable URL; `?version=` pins an old one.
+  let share_key = shareKeyFromLocation()
+  let version_param = new URLSearchParams(location.search).get('version')
+  let shareSlug = document.querySelector<HTMLMetaElement>(
+    'meta[name="share-slug"]',
+  )?.content
+  if (shareSlug) {
+    slug = shareSlug
+    try {
+      let clean = `/f/${encodeURIComponent(shareSlug)}`
+      if (version_param) clean += `?version=${encodeURIComponent(version_param)}`
+      history.replaceState(null, '', clean)
+    } catch {
+      // replaceState is unavailable in some sandboxes; the cookie still applies
+    }
+  }
+  if (!slug) {
+    showFileError('No file selected')
+    return
+  }
+
+  let apiUrl = `/api/files/${encodeURIComponent(slug)}`
+  if (version_param) apiUrl += `?version=${encodeURIComponent(version_param)}`
 
   let response: Response
   try {
-    response = await fetch(`/api/docs/${encodeURIComponent(id)}`)
+    response = await fetch(apiUrl, {
+      headers: share_key ? { 'X-Page-Key': share_key } : {},
+    })
   } catch (error) {
-    showDocError(`Could not reach the server: ${(error as Error).message}`)
+    showFileError(`Could not reach the server: ${(error as Error).message}`)
+    return
+  }
+  if (response.status === 401) {
+    showKeyPrompt()
     return
   }
   if (!response.ok) {
-    showDocError(
-      response.status === 404 ? 'Document not found' : `HTTP ${response.status}`,
+    showFileError(
+      response.status === 404 ? 'File not found' : `HTTP ${response.status}`,
     )
     return
   }
 
-  let doc = (await response.json()) as SharedDoc
-  if (doc.kind !== 'markdown') {
-    showDocError('Only markdown documents are rendered so far', doc.title)
-    return
-  }
+  let file = (await response.json()) as SharedFile
 
   currentFilePath = null
   currentIndex = null
-  currentRaw = doc.content
-  currentPath.textContent = doc.title
+  let brand = brandNode.textContent ?? 'md-share'
+  let showingOld = file.is_current === false
+  currentPath.textContent = showingOld
+    ? `${file.title} · v${file.version}`
+    : file.title
   currentPath.removeAttribute('title')
-  document.title = `${doc.title} - ${brandNode.textContent ?? 'md-share'}`
-  copyRawBtn.disabled = false
-  copyRawBtn.title = 'Copy raw Markdown'
-  copyPathBtn.disabled = true
-  printBtn.disabled = false
-  await renderMarkdown(doc.content, { trackChanges: false })
+  document.title = showingOld
+    ? `${file.title} (v${file.version}) - ${brand}`
+    : `${file.title} - ${brand}`
+  // Copying: a keyed page copies its key; an admin page offers to issue one.
+  setupCopyLink(file, share_key)
+  setupForgetKey(file)
+  // Anyone who can read the file can browse its versions read-only.
+  setupVersionsAndDelete(file, share_key)
+  if (file.editable) setupEditing(file)
+
+  if (file.viewer === 'markdown') {
+    currentRaw = file.content ?? ''
+    copyRawBtn.disabled = false
+    copyRawBtn.title = 'Copy raw Markdown'
+    printBtn.disabled = false
+    await renderMarkdown(currentRaw, { trackChanges: false })
+    return
+  }
+
+  // Everything below comes from the viewer's own renderers, so a shared file
+  // is displayed exactly the way the viewer would display it.
+  currentRaw = ''
+  copyRawBtn.disabled = true
+
+  if (file.viewer === 'text') {
+    printBtn.disabled = false
+    renderPlainText(file.filename || file.slug, file.content ?? '')
+    return
+  }
+
+  if (file.viewer === 'image' || file.viewer === 'pdf') {
+    printBtn.disabled = false
+    renderMedia(file.viewer, file.slug, file.filename || file.title)
+    return
+  }
+
+  if (file.viewer === 'audio' || file.viewer === 'video') {
+    printBtn.disabled = true
+    renderMedia(file.viewer, file.slug, file.filename || file.title)
+    return
+  }
+
+  printBtn.disabled = true
+  renderUnsupported(file.slug, file.size, file.filename || file.title)
 }
 
 // ---------------------------------------------------------------------------
@@ -2418,8 +3099,8 @@ async function boot() {
   applyPaletteModeLabel()
 
   let config = await fetchConfig()
-  if (config.mode === 'docs') {
-    await bootDocs(config)
+  if (config.mode === 'files') {
+    await bootFiles(config)
     return
   }
 

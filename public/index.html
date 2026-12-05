@@ -31,6 +31,8 @@
         --fg: #1f2328;
         --accent: #2563eb;
         --accent-soft: rgba(37, 99, 235, 0.12);
+        --success: #15803d;
+        --success-soft: rgba(21, 128, 61, 0.12);
         color-scheme: light;
       }
       :root[data-theme='light'] {
@@ -44,6 +46,8 @@
         --fg: #e8eaed;
         --accent: #8ab4f8;
         --accent-soft: rgba(138, 180, 248, 0.18);
+        --success: #4ade80;
+        --success-soft: rgba(74, 222, 128, 0.16);
         color-scheme: dark;
       }
       /* "System" (no data-theme) follows the OS setting. */
@@ -56,6 +60,8 @@
           --fg: #e8eaed;
           --accent: #8ab4f8;
           --accent-soft: rgba(138, 180, 248, 0.18);
+          --success: #4ade80;
+          --success-soft: rgba(74, 222, 128, 0.16);
           color-scheme: dark;
         }
       }
@@ -86,17 +92,24 @@
         font-weight: 600;
         white-space: nowrap;
       }
-      /* Docs (share) mode: one document by id, no folder picker or index. */
-      [data-mode='docs'] #openBtn,
-      [data-mode='docs'] #indexBtn,
-      [data-mode='docs'] #copyPathBtn,
-      [data-mode='docs'] #status {
+      header a.brand {
+        color: inherit;
+        text-decoration: none;
+      }
+      header a.brand:hover {
+        text-decoration: underline;
+      }
+      /* Files (share) mode: one file by slug, no folder picker or index. */
+      [data-mode='files'] #openBtn,
+      [data-mode='files'] #indexBtn,
+      [data-mode='files'] #status,
+      [data-mode='files'] #copyPathBtn {
         display: none;
       }
-      [data-mode='docs'] #currentPath {
+      [data-mode='files'] #currentPath {
         cursor: default;
       }
-      [data-mode='docs'] #currentPath:hover {
+      [data-mode='files'] #currentPath:hover {
         background: transparent;
       }
       #openBtn,
@@ -134,6 +147,12 @@
       #themeBtn,
       #copyRawBtn,
       #copyPathBtn,
+      #copyLinkBtn,
+      #keysBtn,
+      #newVersionBtn,
+      #versionsBtn,
+      #deleteFileBtn,
+      #forgetKeyBtn,
       #printBtn,
       #wrapBtn {
         display: inline-flex;
@@ -154,6 +173,206 @@
         padding: 0 0.6rem;
         font-size: 0.8rem;
       }
+      /* The editing actions read better as words than as emoji at 16px. */
+      #newVersionBtn,
+      #versionsBtn,
+      #deleteFileBtn,
+      #forgetKeyBtn {
+        width: auto;
+        padding: 0 0.55rem;
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
+      #deleteFileBtn:hover:not(:disabled) {
+        background: var(--danger-soft, rgba(220, 38, 38, 0.12));
+        border-color: var(--danger, #dc2626);
+        color: var(--danger, #dc2626);
+      }
+      /* Viewer keeps the path button; share mode swaps in the link button.
+         Declared after the icon-button rule so `display: none` is not overridden. */
+      #copyLinkBtn {
+        display: none;
+      }
+      [data-mode='files'] #copyLinkBtn {
+        display: inline-flex;
+      }
+      /* Version history panel */
+      .panel {
+        position: fixed;
+        inset: 0;
+        margin: auto;
+        z-index: 40;
+        width: min(36rem, 92vw);
+        height: fit-content;
+        max-height: 70vh;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        border: 1px solid var(--border);
+        border-radius: 0.6rem;
+        background: var(--panel);
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
+      }
+      .panel[hidden] {
+        display: none;
+      }
+      .panel-head {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0.6rem 0.8rem;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+      }
+      .panel-head button {
+        padding: 0.1rem 0.4rem;
+        border: 1px solid var(--border);
+        border-radius: 0.3rem;
+        background: transparent;
+        color: inherit;
+        cursor: pointer;
+      }
+      .panel-body {
+        padding: 0.5rem 0.85rem 0.9rem;
+        font-size: 1rem;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        overflow: auto;
+        min-height: 0;
+      }
+      .panel-body button {
+        padding: 0.4rem 0.6rem;
+        border: 1px solid var(--accent);
+        border-radius: 0.35rem;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font: inherit;
+        cursor: pointer;
+        text-align: left;
+      }
+      .panel-note {
+        margin: 0 0 0.2rem;
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+      .panel-hint {
+        color: var(--muted);
+        font-size: 0.75rem;
+        margin-left: 0.3rem;
+      }
+      .panel-actions {
+        display: flex;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+      }
+      .panel-field {
+        display: block;
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      .panel-field input {
+        display: block;
+        width: 100%;
+        margin-top: 0.2rem;
+        padding: 0.35rem 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: 0.35rem;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.85rem;
+      }
+      .panel-body button.danger {
+        border-color: var(--danger);
+        background: var(--danger-soft, rgba(220, 38, 38, 0.12));
+        color: var(--danger, #dc2626);
+      }
+      .panel-body button.success {
+        border-color: var(--success, #15803d);
+        background: var(--success-soft, rgba(21, 128, 61, 0.12));
+        color: var(--success, #15803d);
+      }
+      .panel-body button.warning {
+        border-color: var(--warning);
+        background: var(--warning-soft, rgba(180, 83, 9, 0.12));
+        color: var(--warning, #b45309);
+      }
+      .panel-body button.neutral {
+        border-color: var(--border);
+        background: transparent;
+        color: var(--muted);
+      }
+      .panel-body button.dark {
+        border-color: var(--fg);
+        background: var(--fg);
+        color: var(--bg);
+      }
+      .version-row {
+        display: flex;
+        align-items: center;
+        gap: 0.6rem;
+        padding: 0.4rem 0;
+        border-bottom: 1px solid var(--border);
+      }
+      .version-row:last-child {
+        border-bottom: 0;
+      }
+      .version-text {
+        flex: 1;
+        min-width: 0;
+      }
+      .version-row .version-name {
+        display: block;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .version-row .version-meta {
+        display: block;
+        color: var(--muted);
+        font-size: 0.9rem;
+        line-height: 1.35;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      /* The newest live version is marked on its number, not with a badge. */
+      .version-no {
+        font-variant-numeric: tabular-nums;
+      }
+      .version-no.viewing {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .version-row .current {
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .version-row button,
+      .version-row a.open {
+        flex: none;
+        white-space: nowrap;
+        padding: 0.2rem 0.5rem;
+        border: 1px solid var(--danger);
+        border-radius: 0.3rem;
+        background: var(--danger-soft, rgba(220, 38, 38, 0.12));
+        color: var(--danger, #dc2626);
+        font-size: 0.85rem;
+        cursor: pointer;
+      }
+      .version-row .current {
+        flex: none;
+        white-space: nowrap;
+      }
+      .version-row button.open,
+      .version-row a.open {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+        color: var(--accent);
+        text-decoration: none;
+      }
       #wrapBtn.active {
         background: var(--accent-soft);
         border-color: var(--accent);
@@ -161,12 +380,20 @@
       #themeBtn:hover,
       #copyRawBtn:hover:not(:disabled),
       #copyPathBtn:hover:not(:disabled),
+      #copyLinkBtn:hover:not(:disabled),
+      #keysBtn:hover:not(:disabled),
+      #newVersionBtn:hover:not(:disabled),
       #printBtn:hover:not(:disabled),
       #wrapBtn:hover {
         background: var(--accent-soft);
       }
       #copyRawBtn:disabled,
       #copyPathBtn:disabled,
+      #copyLinkBtn:disabled,
+      #keysBtn:disabled,
+      #newVersionBtn:disabled,
+      #versionsBtn:disabled,
+      #deleteFileBtn:disabled,
       #printBtn:disabled {
         opacity: 0.4;
         cursor: default;
@@ -980,6 +1207,61 @@
           -webkit-print-color-adjust: exact;
         }
       }
+      /* Click the title in the header to rename an editable file. */
+      #currentPath.editable {
+        cursor: text;
+        border-bottom: 1px dashed var(--border);
+      }
+      #currentPath .path-input {
+        width: 18rem;
+        max-width: 50vw;
+        padding: 0.1rem 0.35rem;
+        border: 1px solid var(--accent);
+        border-radius: 0.3rem;
+        background: var(--bg);
+        color: var(--fg);
+        font: inherit;
+      }
+      .key-prompt {
+        max-width: 24rem;
+        margin: 4rem auto;
+        padding: 1.5rem;
+        border: 1px solid var(--border);
+        border-radius: 0.6rem;
+        background: var(--panel);
+      }
+      .key-prompt h2 {
+        margin-top: 0;
+      }
+      .key-prompt p {
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+      .key-prompt form {
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      .key-prompt input {
+        padding: 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+        background: var(--bg);
+        color: var(--fg);
+      }
+      .key-prompt button {
+        padding: 0.5rem 0.9rem;
+        border: 1px solid var(--accent);
+        border-radius: 0.4rem;
+        background: var(--accent);
+        color: var(--bg);
+        cursor: pointer;
+      }
+      .key-prompt .error {
+        color: #dc2626;
+        font-size: 0.85rem;
+        margin: 0;
+      }
     </style>
   </head>
   <body>
@@ -991,7 +1273,14 @@
       <a id="indexBtn" href="#index" title="All documents, grouped by folder">Index</a>
       <span id="currentPath"></span>
       <button id="copyRawBtn" title="Copy raw Markdown" disabled>📄</button>
-      <button id="copyPathBtn" title="Copy absolute path" disabled>📁</button>
+      <button id="copyPathBtn" title="Copy path" disabled>📁</button>
+      <button id="copyLinkBtn" title="Copy link" disabled>🔗</button>
+      <button id="keysBtn" type="button" title="View or change the keys" hidden>🔑</button>
+      <button id="newVersionBtn" type="button" title="Upload a new version — the current one stays in the history" hidden>Update</button>
+      <button id="versionsBtn" type="button" title="Version history" hidden>Versions</button>
+      <button id="deleteFileBtn" type="button" title="Delete this file" hidden>Delete</button>
+      <button id="forgetKeyBtn" type="button" title="Forget this browser's copy of the key. The key and the file are unchanged — other devices keep working" hidden>Forget key</button>
+      <input id="editVersionFile" type="file" hidden>
       <button id="printBtn" title="Save as PDF (opens the print dialog)" disabled>
         🖨
       </button>
@@ -1010,6 +1299,41 @@
       </div>
     </main>
     <div id="toast"></div>
+    <div id="linkPanel" class="panel" hidden>
+      <div class="panel-head">
+        <strong>Keys</strong>
+        <button id="linkClose" type="button" title="Close">✕</button>
+      </div>
+      <div class="panel-body">
+        <p class="panel-note">Keys are stored with the file. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.</p>
+        <p id="adminNote" class="panel-note" hidden>Signed in as admin: this session opens every file, so the per-file keys here are only for sharing. Sign out on the <a href="/admin">admin page</a>.</p>
+        <label class="panel-field">View key
+          <input id="linkViewKey" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="panel-actions">
+          <button id="copyViewBtn" type="button">Copy link</button>
+          <button id="randomViewBtn" type="button" class="dark">Random</button>
+          <button id="saveViewBtn" type="button" class="success">Save</button>
+        </div>
+        <div id="editKeyRow">
+          <label class="panel-field">Edit key
+            <input id="linkEditKey" spellcheck="false" autocomplete="off">
+          </label>
+          <div class="panel-actions">
+            <button id="copyEditBtn" type="button">Copy link</button>
+            <button id="randomEditBtn" type="button" class="dark">Random</button>
+            <button id="saveEditBtn" type="button" class="success">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="versionsPanel" class="panel" hidden>
+      <div class="panel-head">
+        <strong>Versions</strong>
+        <button id="versionsClose" type="button" title="Close">✕</button>
+      </div>
+      <div id="versionsList" class="panel-body"></div>
+    </div>
     <button id="copyPlainBtn" type="button" hidden title="Copy as plain text" aria-label="Copy as plain text">Copy plain text</button>
     <div id="lightbox" hidden>
       <button id="lightboxClose" type="button" title="Close (Esc)" aria-label="Close">✕</button>
