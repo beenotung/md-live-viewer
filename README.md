@@ -99,6 +99,9 @@ Options and the optional `[path]` may appear in any order.
 | `--fade <dur>` | How long the "recently changed" tint lasts (default `5m`; e.g. `60s`, `5m`; `0` or `--no-fade` disables). |
 | `-l, --list` | List the running viewers (port and served folder). |
 | `-w, --where <path>` | Show which running viewer serves `path` (exit code `1` if none). |
+| `--stop <port\|path>` | Stop the viewer on that port, or the one serving `path`. |
+| `--stop-all` | Stop every running viewer. |
+| `--show-token` | With `--list` / `--where`, also print each viewer's shutdown token (off by default, so a bare `--list` stays safe to paste). |
 | `-v, --version` | Show the version. |
 | `-h, --help` | Show help. |
 

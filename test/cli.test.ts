@@ -56,7 +56,7 @@ test('resolveTarget serves a folder or the parent of a file', () => {
 })
 
 test('deepLink builds a file fragment', () => {
-  let instance: Instance = { status: 'running', port: 8100, root: '/work' }
+  let instance: Instance = { status: 'running', port: 8100, root: '/work', token: '' }
   assert.equal(
     deepLink(instance, '/work/a/b.md'),
     'http://localhost:8100/#file=a/b.md',
@@ -92,6 +92,21 @@ test('parseArgs resolves --where against cwd', () => {
   )
   assert.equal(parseArgs([], '/work').where, null)
   assert.throws(() => parseArgs(['--where'], '/work'))
+})
+
+test('parseArgs reads --stop as a port, a path, or --stop-all', () => {
+  assert.deepEqual(parseArgs(['--stop', '8137'], '/work').stop, {
+    kind: 'port',
+    port: 8137,
+  })
+  assert.deepEqual(parseArgs(['--stop', './notes'], '/work').stop, {
+    kind: 'path',
+    path: '/work/notes',
+  })
+  assert.deepEqual(parseArgs(['--stop-all'], '/work').stop, { kind: 'all' })
+  assert.equal(parseArgs([], '/work').stop, null)
+  assert.throws(() => parseArgs(['--stop'], '/work'))
+  assert.throws(() => parseArgs(['--stop', '1', '--stop-all'], '/work'))
 })
 
 test('parseArgs rejects an invalid port and unknown flags', () => {

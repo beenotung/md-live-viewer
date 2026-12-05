@@ -1,4 +1,10 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs'
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+} from 'fs'
 import { userInfo, tmpdir, homedir } from 'os'
 import { join, resolve } from 'path'
 import { isInside } from './files.ts'
@@ -49,6 +55,8 @@ export type Instance = {
   status: 'running' | 'stopped'
   port: number
   root: string
+  /** Secret for `POST /api/shutdown`. */
+  token: string
 }
 
 export async function scanInstances(): Promise<Instance[]> {
@@ -64,6 +72,8 @@ export async function scanInstances(): Promise<Instance[]> {
 
     // skip invalid lines
     if (!instance.status || !instance.port || !instance.root) continue
+    // an entry written before the token existed has no field.
+    if (typeof instance.token !== 'string') instance.token = ''
 
     let index = instances.findIndex(i => i.port === instance.port)
 
@@ -100,10 +110,19 @@ export async function scanInstances(): Promise<Instance[]> {
   return instances
 }
 
+/** Append an entry to the registry. */
 export function logInstance(instance: Instance) {
-  mkdirSync(dir, { recursive: true })
+  // The registry holds the shutdown token; keep it private to the user.
+  // `mode` only applies at creation, so enforce it for existing files too.
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
   let line = JSON.stringify(instance) + '\n'
-  appendFileSync(file, line)
+  appendFileSync(file, line, { mode: 0o600 })
+  try {
+    chmodSync(dir, 0o700)
+    chmodSync(file, 0o600)
+  } catch {
+    // e.g. a filesystem without POSIX modes; the parent dir still applies.
+  }
 }
 
 /** The running viewer that serves `target`, preferring the most specific root.

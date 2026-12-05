@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { homedir } from 'node:os'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import fs, { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { execSync, spawn, spawnSync } from 'node:child_process'
@@ -41,6 +42,9 @@ let packageRoot = findPackageRoot(path.dirname(fileURLToPath(import.meta.url)))
 
 /** Version from the shipped package.json, for the startup banner. */
 const PACKAGE_VERSION = readPackageVersion()
+
+/** Per-process secret: `--stop` reads it from the registry to shut this viewer server down. */
+const SHUTDOWN_TOKEN = randomBytes(15).toString('base64url')
 
 function readPackageVersion(): string {
   try {
@@ -165,6 +169,12 @@ const UNPREVIEWABLE_EXTENSIONS = new Set([
   'sqlite',
 ])
 
+/** What `--stop` selected; one of these is always set when stopping. */
+type StopTarget =
+  | { kind: 'all' }
+  | { kind: 'port'; port: number }
+  | { kind: 'path'; path: string }
+
 export type CliOptions = {
   root: string
   host: string
@@ -179,6 +189,10 @@ export type CliOptions = {
   portExplicit: boolean
   /** Serve in the background, print the URL and exit. */
   detach: boolean
+  /** Viewer(s) to stop (`--stop <port|path>` / `--stop-all`), or null. */
+  stop: StopTarget | null
+  /** Also print each viewer's shutdown token (`--show-token`). */
+  showToken: boolean
   flags: {
     show_version: boolean
     show_help: boolean
@@ -209,6 +223,8 @@ export function parseArgs(argv: string[], cwd = process.cwd()): CliOptions {
     where: null,
     portExplicit: false,
     detach: false,
+    stop: null,
+    showToken: false,
     flags: {
       show_version: false,
       show_help: false,
@@ -262,6 +278,26 @@ export function parseArgs(argv: string[], cwd = process.cwd()): CliOptions {
       if (!value)
         throw new Error('--where needs a path (use --list to list all)')
       options.where = path.resolve(cwd, normalizePath(value))
+    } else if (arg === '--stop') {
+      let value = takeValue()
+      if (!value) {
+        throw new Error('--stop needs a port or a path (or use --stop-all)')
+      }
+      if (options.stop) {
+        throw new Error('Use either --stop <port|path> or --stop-all')
+      }
+      let port = Number(value)
+      options.stop =
+        Number.isInteger(port) && port > 0 && port <= 65535
+          ? { kind: 'port', port }
+          : { kind: 'path', path: path.resolve(cwd, normalizePath(value)) }
+    } else if (arg === '--stop-all') {
+      if (options.stop) {
+        throw new Error('Use either --stop <port|path> or --stop-all')
+      }
+      options.stop = { kind: 'all' }
+    } else if (arg === '--show-token') {
+      options.showToken = true
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`)
     } else {
@@ -316,6 +352,10 @@ Options:
   -l, --list       List running viewers (port and root folder)
   -w, --where <path>
                    Show the running viewer that serves <path>
+      --stop <port|path>
+                   Stop the viewer on that port, or the one serving <path>
+      --stop-all   Stop every running viewer
+      --show-token Also print each viewer's shutdown token (with --list / --where)
   -v, --version    Show the version
   -h, --help       Show this help
 
@@ -612,6 +652,9 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
       `  relative: ${relative}`,
       `  url: ${url}`,
     ]
+    if (options.showToken) {
+      lines.push(`  token: ${match.token || '(none)'}`)
+    }
     if (!existsSync(options.where)) {
       lines.push(`warning: target file does not exist.`)
     } else if (statSync(options.where).isDirectory()) {
@@ -628,9 +671,17 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     }
     for (let i = 0; i < instances.length; i++) {
       let instance = instances[i]
-      lines.push(`${i + 1}. port: ${instance.port} | root: ${instance.root}`)
+      let line = `${i + 1}. port: ${instance.port} | root: ${instance.root}`
+      if (options.showToken) {
+        line += ` | token: ${instance.token || '(none)'}`
+      }
+      lines.push(line)
     }
     console.log(lines.join('\n'))
+    return
+  }
+  if (options.stop) {
+    await stopViewers(options.stop)
     return
   }
   let target: { root: string; file: string | null }
@@ -734,6 +785,30 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
 
   let server = http.createServer((request, response) => {
     let url = new URL(request.url ?? '/', `http://${request.headers.host}`)
+
+    // `--stop` calls this with the per-process token from the registry.
+    if (url.pathname === '/api/shutdown') {
+      if (request.method !== 'POST') {
+        response.writeHead(405, { Allow: 'POST' })
+        response.end()
+        return
+      }
+      // The token is the auth; only local file access (the registry) reveals it.
+      let given = request.headers['x-shutdown-token']
+      let expected = Buffer.from(SHUTDOWN_TOKEN)
+      let supplied = Buffer.from(typeof given === 'string' ? given : '')
+      let allowed =
+        supplied.length === expected.length &&
+        timingSafeEqual(supplied, expected)
+      if (!allowed) {
+        sendJson(response, 403, { error: 'Forbidden' })
+        return
+      }
+      sendJson(response, 200, { ok: true })
+      // Let the response flush before the process exits.
+      setTimeout(shutdown, 50)
+      return
+    }
 
     if (url.pathname === '/api/config') {
       sendJson(response, 200, {
@@ -890,7 +965,10 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   let displayHost = options.host === '0.0.0.0' ? 'localhost' : options.host
   let url = `http://${displayHost}:${port}/`
   let openUrl = openFile
-    ? deepLink({ status: 'running', port, root }, openFile)
+    ? deepLink(
+        { status: 'running', port, root, token: SHUTDOWN_TOKEN },
+        openFile,
+      )
     : url
 
   let fadeLabel =
@@ -916,7 +994,7 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   }
 
   let shutdown = () => {
-    logInstance({ status: 'stopped', port, root })
+    logInstance({ status: 'stopped', port, root, token: SHUTDOWN_TOKEN })
     unsubscribeWatcher()
     watcher.close()
     for (let client of clients) client.end()
@@ -926,7 +1004,97 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
 
-  logInstance({ status: 'running', port, root })
+  logInstance({ status: 'running', port, root, token: SHUTDOWN_TOKEN })
+}
+
+/** Stop viewers selected by `--stop <port|path>` or `--stop-all`. */
+async function stopViewers(target: StopTarget): Promise<void> {
+  let instances = await scanInstances()
+
+  let targets: Instance[]
+  if (target.kind === 'all') {
+    targets = instances
+    if (targets.length === 0) {
+      process.stderr.write('no running viewers\n')
+      return
+    }
+  } else if (target.kind === 'port') {
+    targets = instances.filter(instance => instance.port === target.port)
+    if (targets.length === 0) {
+      process.stderr.write(`no running viewer on port ${target.port}\n`)
+      process.exitCode = 1
+      return
+    }
+  } else if (target.kind === 'path') {
+    let match = findInstance(instances, target.path)
+    if (!match) {
+      process.stderr.write(`no running viewer covers ${target.path}\n`)
+      process.exitCode = 1
+      return
+    }
+    targets = [match]
+  } else {
+    // A new StopTarget kind must be handled here; this fails to compile until it is.
+    let unexpected: never = target
+    throw new Error(`Unhandled stop target: ${JSON.stringify(unexpected)}`)
+  }
+
+  let stopped = 0
+  for (let instance of targets) {
+    if (await requestShutdown(instance)) {
+      stopped++
+      console.log(`Stopped :${instance.port}  ${instance.root}`)
+    } else {
+      process.stderr.write(
+        `Could not stop :${instance.port}  ${instance.root}  (kill it by port or pid instead)\n`,
+      )
+    }
+  }
+  if (stopped < targets.length) process.exitCode = 1
+  let remaining = instances.length - stopped
+  console.log(
+    remaining > 0
+      ? `${remaining} viewer${remaining === 1 ? '' : 's'} still running.`
+      : 'no viewers running now.',
+  )
+}
+
+/** Ask one viewer to shut down, then wait for its port to go away. */
+async function requestShutdown(instance: Instance): Promise<boolean> {
+  if (!instance.token) return false
+  try {
+    let response = await fetch(
+      `http://localhost:${instance.port}/api/shutdown`,
+      {
+        method: 'POST',
+        headers: { 'x-shutdown-token': instance.token },
+      },
+    )
+    if (!response.ok) return false
+  } catch {
+    return false
+  }
+  let deadline = Date.now() + 2000
+  while (Date.now() < deadline) {
+    if (!(await isViewerUp(instance.port))) return true
+    await sleep(50)
+  }
+  return false
+}
+
+async function isViewerUp(port: number): Promise<boolean> {
+  try {
+    let response = await fetch(`http://localhost:${port}/api/config`, {
+      signal: AbortSignal.timeout(300),
+    })
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, milliseconds))
 }
 
 const DETACH_TIMEOUT_MS = 15000

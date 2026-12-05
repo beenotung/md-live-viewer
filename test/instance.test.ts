@@ -4,7 +4,7 @@ import { findInstance } from '../src/server/instance.ts'
 import type { Instance } from '../src/server/instance.ts'
 
 function instance(port: number, root: string): Instance {
-  return { status: 'running', port, root }
+  return { status: 'running', port, root, token: '' }
 }
 
 test('findInstance prefers the most specific root', () => {
