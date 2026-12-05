@@ -319,6 +319,139 @@ const ADMIN_DAYS = 7
 const VIEW_KEY_PREFIX = 'v_'
 const EDIT_KEY_PREFIX = 'e_'
 
+/**
+ * Consecutive-failure limiter. Ten wrong keys in a row block that purpose for
+ * this client until the window ends; a correct key clears the count, so a
+ * reader who eventually gets in is never locked out. The window starts at the
+ * first failure and is not extended by later ones, and misses that arrive
+ * while blocked are not counted, so a burst cannot extend its own cooldown.
+ *
+ * State lives in memory, so it resets on restart and is per instance — enough
+ * to make online guessing hopeless, not a substitute for a proxy limit.
+ */
+const FAILURE_LIMIT = 10
+const FAILURE_WINDOW_MS = 3 * 60 * 1000
+const failures = new Map<string, { count: number; resetAt: number }>()
+
+/**
+ * Client address for rate limiting.
+ *
+ * Headers are only believed when the immediate peer is a trusted proxy:
+ * loopback, a private LAN, link-local, or a unique-local IPv6 address. That
+ * covers nginx on the same host and a proxy or sidecar on a container network
+ * without configuration, while a client that reaches the app directly from a
+ * public address is never believed — otherwise one request claiming a fresh
+ * `X-Forwarded-For` would mint a fresh bucket per guess and dodge the limit.
+ *
+ * Between the trusted forms, `Forwarded`/`X-Real-IP` are preferred over
+ * `X-Forwarded-For`, because `$proxy_add_x_forwarded_for` *appends*: a client
+ * that sends its own XFF leaves a spoofed address at the left, and only the
+ * hop our proxy added (the rightmost) is trustworthy.
+ */
+function clientIp(request: http.IncomingMessage): string {
+  let peer = normaliseAddress(request.socket.remoteAddress ?? '')
+  if (!isTrustedProxy(peer)) return bucketKey(peer)
+
+  let forwarded = request.headers['forwarded']
+  if (typeof forwarded === 'string') {
+    let match = /for=("?\[?)([^;,"]+)/i.exec(forwarded)
+    if (match) return bucketKey(normaliseAddress(match[2]))
+  }
+  let real = request.headers['x-real-ip']
+  if (typeof real === 'string' && real.trim()) {
+    return bucketKey(normaliseAddress(real.trim()))
+  }
+  let chain = request.headers['x-forwarded-for']
+  if (typeof chain === 'string' && chain.trim()) {
+    let hops = chain.split(',')
+    return bucketKey(normaliseAddress(hops[hops.length - 1].trim()))
+  }
+  return bucketKey(peer)
+}
+
+/** `::ffff:127.0.0.1` → `127.0.0.1`; brackets and ports are stripped. */
+function normaliseAddress(value: string): string {
+  let address = value.trim()
+  // `Forwarded` may carry `[2001:db8::1]:443`, or leave a dangling `]` once
+  // its quotes are gone; in both cases the port is not part of the key.
+  let bracketed = /^\[?([^\]]+)\]:\d+$/.exec(address)
+  if (bracketed) address = bracketed[1]
+  address = address.replace(/^\[|\]$/g, '')
+  if (/^::ffff:/i.test(address)) address = address.slice(7)
+  let withPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/.exec(address)
+  return withPort ? withPort[1] : address
+}
+
+/**
+ * Peers whose forwarded-address headers are believed: loopback, RFC1918,
+ * link-local and unique-local IPv6. A real proxy sits on one of these; a
+ * public peer is never trusted, because the header it sends is its own claim.
+ */
+export function isTrustedProxy(address: string): boolean {
+  if (!address.includes(':')) {
+    let octets = address.split('.').map(Number)
+    if (
+      octets.length !== 4 ||
+      octets.some(octet => !Number.isInteger(octet) || octet < 0 || octet > 255)
+    ) {
+      return false
+    }
+    if (octets[0] === 127 || octets[0] === 10) return true
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true
+    if (octets[0] === 192 && octets[1] === 168) return true
+    if (octets[0] === 169 && octets[1] === 254) return true
+    return false
+  }
+  if (address === '::1') return true
+  let first = parseInt(address.split(':')[0] || '0', 16)
+  if (!Number.isFinite(first)) return false
+  // fe80::/10 (link-local) and fc00::/7 (unique-local)
+  return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00
+}
+
+/**
+ * Bucket by the /64 for IPv6: one host usually owns a whole prefix, so
+ * per-address buckets would let it rotate through millions of them.
+ */
+function bucketKey(address: string): string {
+  if (!address.includes(':')) return address
+  return address
+    .split(':')
+    .slice(0, 4)
+    .join(':')
+}
+
+/** Seconds until this client may try this purpose again; 0 when allowed. */
+function retryAfterSeconds(name: string, request: http.IncomingMessage): number {
+  let entry = failures.get(`${name}:${clientIp(request)}`)
+  if (!entry || entry.count < FAILURE_LIMIT) return 0
+  let remaining = entry.resetAt - Date.now()
+  return remaining > 0 ? Math.ceil(remaining / 1000) : 0
+}
+
+function recordFailure(name: string, request: http.IncomingMessage): void {
+  let now = Date.now()
+  if (failures.size > 5000) {
+    for (let [key, entry] of failures) if (entry.resetAt <= now) failures.delete(key)
+  }
+  // Still full of live entries: drop the counters rather than grow without
+  // bound. Losing them beats being trivially exhaustible from many hosts.
+  if (failures.size > 20000) failures.clear()
+
+  let key = `${name}:${clientIp(request)}`
+  let entry = failures.get(key)
+  if (!entry || entry.resetAt <= now) {
+    failures.set(key, { count: 1, resetAt: now + FAILURE_WINDOW_MS })
+    return
+  }
+  entry.count += 1
+}
+
+/** A correct key proves this client is not guessing: forget its misses. */
+function clearFailures(name: string, request: http.IncomingMessage): void {
+  failures.delete(`${name}:${clientIp(request)}`)
+}
+
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -1146,11 +1279,13 @@ function sendHtml(
   response: http.ServerResponse,
   status: number,
   body: string,
+  headers: Record<string, string> = {},
 ): void {
   response.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
+    ...headers,
   })
   response.end(body)
 }
@@ -1257,9 +1392,32 @@ function isViewer(
   if (header?.startsWith('Bearer ')) {
     let key = header.slice('Bearer '.length).trim()
     let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
-    if (file?.id === file_id) return true
+    if (file?.id === file_id) {
+      clearFailures('bearer', request)
+      return true
+    }
   }
   return false
+}
+
+/**
+ * Guard the two endpoints that accept `Authorization: Bearer`.
+ *
+ * A bearer key that names no file is a guess, so it counts against the same
+ * per-address window as the typed forms. A key that is valid for *another*
+ * file does not count: the caller simply lacked permission for this slug.
+ * Returns the seconds to wait once the window is spent, which makes the caller
+ * answer 429 before any lookup and stops a guesser from testing a key.
+ */
+function bearerRetryAfter(store: Store, request: http.IncomingMessage): number {
+  let header = request.headers.authorization
+  if (!header?.startsWith('Bearer ')) return 0
+  let blocked = retryAfterSeconds('bearer', request)
+  if (blocked) return blocked
+  let key = header.slice('Bearer '.length).trim()
+  let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
+  if (!file) recordFailure('bearer', request)
+  return 0
 }
 
 function readBlob(uploadsDir: string, version: FileVersionRow): string {
@@ -1437,6 +1595,15 @@ export function createShareServer(
     }
 
     if (pathname === '/api/view-key' && method === 'POST') {
+      let retryAfter = retryAfterSeconds('view-key', request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'application/json; charset=utf-8',
+        })
+        response.end(JSON.stringify({ error: 'Too many wrong keys' }))
+        return
+      }
       let body: string
       try {
         body = await readBody(request)
@@ -1454,6 +1621,7 @@ export function createShareServer(
         given.length === expected.length &&
         timingSafeEqual(given, expected)
       ) {
+        clearFailures('view-key', request)
         response.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -1467,9 +1635,11 @@ export function createShareServer(
         ? resolveViewKey(store, key)
         : { ok: false, status: 404, message: 'Invalid key' }
       if (!lookup.ok) {
+        recordFailure('view-key', request)
         sendJson(response, lookup.status, { error: lookup.message })
         return
       }
+      clearFailures('view-key', request)
       response.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -1884,6 +2054,15 @@ export function createShareServer(
     }
 
     if (pathname === '/admin/login' && method === 'POST') {
+      let retryAfter = retryAfterSeconds('login', request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'text/plain; charset=utf-8',
+        })
+        response.end('Too many wrong keys. Try again later.')
+        return
+      }
       let body: string
       try {
         body = await readBody(request)
@@ -1901,9 +2080,11 @@ export function createShareServer(
       let allowed =
         given.length === expected.length && timingSafeEqual(given, expected)
       if (!allowed) {
+        recordFailure('login', request)
         sendHtml(response, 401, adminLoginHtml(options.brand, 'Wrong admin key'))
         return
       }
+      clearFailures('login', request)
       response.writeHead(302, {
         Location: '/admin',
         'Set-Cookie': adminCookie(secrets, isSecure(request)),
@@ -1972,6 +2153,15 @@ export function createShareServer(
     }
 
     if (pathname.startsWith('/api/files/') && method === 'GET') {
+      let retryAfter = bearerRetryAfter(store, request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'application/json; charset=utf-8',
+        })
+        response.end(JSON.stringify({ error: 'Too many wrong keys' }))
+        return
+      }
       let slug = decodeId(pathname.slice('/api/files/'.length))
       let file = slug ? store.getFileBySlug(slug) : null
       if (!file || file.deleted_at) {
@@ -2030,6 +2220,15 @@ export function createShareServer(
     }
 
     if (pathname.startsWith('/raw/') && method === 'GET') {
+      let retryAfter = bearerRetryAfter(store, request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'text/plain; charset=utf-8',
+        })
+        response.end('Too many wrong keys')
+        return
+      }
       let slug = decodeId(pathname.slice('/raw/'.length))
       let file = slug ? store.getFileBySlug(slug) : null
       if (!file || file.deleted_at) {
@@ -2080,11 +2279,23 @@ export function createShareServer(
     if ((pathname === '/f' || pathname.startsWith('/f/')) && method === 'GET') {
       let key = url.searchParams.get('key')
       if (key) {
+        let retryAfter = retryAfterSeconds('redeem', request)
+        if (retryAfter) {
+          sendHtml(
+            response,
+            429,
+            '<p>Too many wrong keys. Try again later.</p>',
+            { 'Retry-After': String(retryAfter) },
+          )
+          return
+        }
         let lookup = resolveViewKey(store, key)
         if (!lookup.ok) {
+          recordFailure('redeem', request)
           sendHtml(response, lookup.status, `<p>${lookup.message}</p>`)
           return
         }
+        clearFailures('redeem', request)
         sendShare(request, response, lookup.file, pathname, key)
         return
       }
