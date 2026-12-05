@@ -9,7 +9,7 @@ import {
   listFiles,
   resolveWithinRoot,
   searchFiles,
-} from '../src/server/files.ts'
+} from '../../src/viewer/files.ts'
 
 test('isMarkdownFile accepts markdown extensions', () => {
   assert.equal(isMarkdownFile('a.md'), true)

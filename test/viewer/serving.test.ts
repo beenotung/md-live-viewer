@@ -7,10 +7,12 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { brotliDecompressSync, gunzipSync } from 'node:zlib'
-import { negotiateEncoding } from '../src/server/index.ts'
+import { negotiateEncoding } from '../../src/viewer/server.ts'
 
 // test/ lives one level below the package root that the server serves `public/` from.
-let projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+let projectRoot = path.dirname(
+  path.dirname(path.dirname(fileURLToPath(import.meta.url))),
+)
 
 test('negotiateEncoding prefers brotli when offered', () => {
   assert.equal(negotiateEncoding('gzip, deflate, br'), 'br')
@@ -54,7 +56,7 @@ async function startServer(root: string): Promise<RunningServer> {
     process.execPath,
     [
       '-e',
-      "import('./src/server/index.ts').then(module => module.start(process.argv.slice(1)))",
+      "import('./src/viewer/server.ts').then(module => module.start(process.argv.slice(1)))",
       root,
       '--port',
       '0',

@@ -3,8 +3,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { deepLink, parseArgs, resolveTarget } from '../src/server/index.ts'
-import type { Instance } from '../src/server/instance.ts'
+import { deepLink, parseArgs, resolveTarget } from '../../src/viewer/server.ts'
+import type { Instance } from '../../src/viewer/instance.ts'
 
 test('parseArgs defaults to the given cwd', () => {
   let options = parseArgs([], '/work/notes')
