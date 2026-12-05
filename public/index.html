@@ -1308,7 +1308,7 @@
         <p class="panel-note">Keys are stored with the file. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.</p>
         <p id="adminNote" class="panel-note" hidden>Signed in as admin: this session opens every file, so the per-file keys here are only for sharing. Sign out on the <a href="/admin">admin page</a>.</p>
         <label class="panel-field">View key
-          <input id="linkViewKey" spellcheck="false" autocomplete="off">
+          <input id="linkViewKey" spellcheck="false" autocomplete="off" minlength="8" maxlength="128" title="8-128 characters: letters, digits, - or _">
         </label>
         <div class="panel-actions">
           <button id="copyViewBtn" type="button">Copy link</button>
@@ -1317,7 +1317,7 @@
         </div>
         <div id="editKeyRow">
           <label class="panel-field">Edit key
-            <input id="linkEditKey" spellcheck="false" autocomplete="off">
+            <input id="linkEditKey" spellcheck="false" autocomplete="off" minlength="8" maxlength="128" title="8-128 characters: letters, digits, - or _">
           </label>
           <div class="panel-actions">
             <button id="copyEditBtn" type="button">Copy link</button>

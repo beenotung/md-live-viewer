@@ -327,8 +327,19 @@ function randomKey(prefix: string): string {
   return prefix + randomBytes(15).toString('base64url')
 }
 
-function validKey(value: string): boolean {
-  return /^[A-Za-z0-9_-]{20,128}$/.test(value)
+/** Why a hand-typed key is unusable, or null when it is fine. */
+function keyProblem(value: string): string | null {
+  if (value.length < 8) {
+    return `too short (${value.length} characters, minimum 8)`
+  }
+  if (value.length > 128) {
+    return `too long (${value.length} characters, maximum 128)`
+  }
+  let invalid = /[^A-Za-z0-9_-]/.exec(value)
+  if (invalid) {
+    return `may only use letters, digits, - and _ (found ${JSON.stringify(invalid[0])})`
+  }
+  return null
 }
 
 function validSlug(value: string): boolean {
@@ -1519,17 +1530,19 @@ export function createShareServer(
       let suppliedView = decodeHeader(request.headers['x-view-key']).trim()
       let suppliedEdit = decodeHeader(request.headers['x-edit-key']).trim()
       let suppliedSlug = decodeHeader(request.headers['x-slug']).trim()
-      if (suppliedView && !validKey(suppliedView)) {
-        sendJson(response, 400, {
-          error: 'View key must be 20-128 URL-safe characters',
-        })
-        return
+      if (suppliedView) {
+        let problem = keyProblem(suppliedView)
+        if (problem) {
+          sendJson(response, 400, { error: `View key ${problem}` })
+          return
+        }
       }
-      if (suppliedEdit && !validKey(suppliedEdit)) {
-        sendJson(response, 400, {
-          error: 'Edit key must be 20-128 URL-safe characters',
-        })
-        return
+      if (suppliedEdit) {
+        let problem = keyProblem(suppliedEdit)
+        if (problem) {
+          sendJson(response, 400, { error: `Edit key ${problem}` })
+          return
+        }
       }
       if (suppliedSlug && !validSlug(suppliedSlug)) {
         sendJson(response, 400, {
@@ -1814,11 +1827,12 @@ export function createShareServer(
 
       if (method === 'POST' && action === 'rotate-edit') {
         let supplied = decodeHeader(request.headers['x-edit-key']).trim()
-        if (supplied && !validKey(supplied)) {
-          sendJson(response, 400, {
-            error: 'Edit key must be 20-128 URL-safe characters',
-          })
-          return
+        if (supplied) {
+          let problem = keyProblem(supplied)
+          if (problem) {
+            sendJson(response, 400, { error: `Edit key ${problem}` })
+            return
+          }
         }
         let edit_key = supplied || randomKey(EDIT_KEY_PREFIX)
         let ok = store.rotateEditKey(
@@ -1836,11 +1850,12 @@ export function createShareServer(
 
       if (method === 'POST' && action === 'rotate-view') {
         let supplied = decodeHeader(request.headers['x-view-key']).trim()
-        if (supplied && !validKey(supplied)) {
-          sendJson(response, 400, {
-            error: 'View key must be 20-128 URL-safe characters',
-          })
-          return
+        if (supplied) {
+          let problem = keyProblem(supplied)
+          if (problem) {
+            sendJson(response, 400, { error: `View key ${problem}` })
+            return
+          }
         }
         let view_key = supplied || randomKey(VIEW_KEY_PREFIX)
         let ok: boolean

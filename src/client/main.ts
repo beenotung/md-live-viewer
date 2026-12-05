@@ -2739,6 +2739,20 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     return prefix + text
   }
 
+  /** Trade the new key for a cookie, so saving it doesn't lock this browser out. */
+  async function reauthorize(key: string): Promise<boolean> {
+    try {
+      let response = await fetch('/api/view-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'key=' + encodeURIComponent(key),
+      })
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
   async function saveKey(kind: 'view' | 'edit') {
     let input = kind === 'view' ? viewInput! : editInput!
     let name = kind === 'view' ? 'view' : 'edit'
@@ -2756,8 +2770,21 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
         method: 'POST',
         headers,
       })
-      if (response.status === 409) return showToast(`${name} key already in use`)
-      if (!response.ok) return showToast(`Save failed (${response.status})`)
+      if (response.status === 409) {
+        return showToast(`${name} key already in use`)
+      }
+      if (!response.ok) {
+        // Surface the server's reason (length / charset) instead of a bare code.
+        let detail = ''
+        try {
+          detail = ((await response.json()) as { error?: string }).error ?? ''
+        } catch {
+          // body was not JSON
+        }
+        showToast(detail || `Save failed (${response.status})`)
+        input.focus()
+        return
+      }
       let data = (await response.json()) as {
         view_key?: string
         edit_key?: string
@@ -2765,6 +2792,18 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
       input.value = data.view_key ?? data.edit_key ?? value
       stored[kind] = input.value
       syncRow(kind)
+      // Rotating the key this browser is using would revoke our own cookie.
+      // Someone else's rotation should still lock us out, so only re-redeem
+      // when the key just saved is the one this page was opened with.
+      let mine =
+        !file.admin &&
+        ((kind === 'edit' && file.key_kind === 'edit') ||
+          (kind === 'view' && file.key_kind === 'view'))
+      if (mine && (await reauthorize(input.value))) {
+        showToast(`${name === 'view' ? 'View' : 'Edit'} key saved — reloading`)
+        setTimeout(() => location.reload(), 500)
+        return
+      }
       showToast(`${name === 'view' ? 'View' : 'Edit'} key saved`)
     } catch {
       showToast('Could not reach the server')
