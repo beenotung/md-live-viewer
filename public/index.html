@@ -420,6 +420,18 @@
       #content .token.inserted {
         color: #22863a;
       }
+      /* Diff code blocks: GitHub-like line tinting. */
+      #content .token.deleted {
+        color: #b31d28;
+        background: #ffeef0;
+      }
+      #content .token.inserted {
+        color: #22863a;
+        background: #f0fff4;
+      }
+      #content .token.coord {
+        color: var(--muted);
+      }
       #content .token.operator,
       #content .token.entity,
       #content .token.url,
@@ -467,6 +479,14 @@
       :root[data-theme='dark'] #content .token.inserted {
         color: #a5d6ff;
       }
+      :root[data-theme='dark'] #content .token.deleted {
+        color: #f97583;
+        background: rgba(248, 81, 73, 0.15);
+      }
+      :root[data-theme='dark'] #content .token.inserted {
+        color: #85e89d;
+        background: rgba(46, 160, 67, 0.15);
+      }
       :root[data-theme='dark'] #content .token.operator,
       :root[data-theme='dark'] #content .token.entity,
       :root[data-theme='dark'] #content .token.url,
@@ -512,6 +532,14 @@
         :root:not([data-theme]) #content .token.builtin,
         :root:not([data-theme]) #content .token.inserted {
           color: #a5d6ff;
+        }
+        :root:not([data-theme]) #content .token.deleted {
+          color: #f97583;
+          background: rgba(248, 81, 73, 0.15);
+        }
+        :root:not([data-theme]) #content .token.inserted {
+          color: #85e89d;
+          background: rgba(46, 160, 67, 0.15);
         }
         :root:not([data-theme]) #content .token.operator,
         :root:not([data-theme]) #content .token.entity,

@@ -19,6 +19,7 @@ import 'prismjs/components/prism-sql'
 import 'prismjs/components/prism-go'
 import 'prismjs/components/prism-rust'
 import 'prismjs/components/prism-css'
+import 'prismjs/components/prism-diff'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
