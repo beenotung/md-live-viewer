@@ -44,6 +44,7 @@ let copyPathBtn = document.querySelector<HTMLButtonElement>('#copyPathBtn')!
 let copyRawBtn = document.querySelector<HTMLButtonElement>('#copyRawBtn')!
 let printBtn = document.querySelector<HTMLButtonElement>('#printBtn')!
 let wrapBtn = document.querySelector<HTMLButtonElement>('#wrapBtn')!
+let brandNode = document.querySelector<HTMLElement>('header .brand')!
 
 let allFiles: string[] = []
 /** `path → mtime/size`, from `/api/files`; used by the index table. */
@@ -67,6 +68,8 @@ let serverRoot = ''
 let renderToken = 0
 let toastTimeout: number | undefined
 let paletteSearchToken = 0
+/** Which shell `boot()` chose; docs mode wires none of the folder UI. */
+let pageMode: 'folder' | 'docs' = 'folder'
 
 // "Recently changed" tracking (block-level diff with decay).
 // A block stays highlighted until it is older than the fade window (time) OR
@@ -1921,6 +1924,7 @@ paletteModeBtn.onclick = () => {
 }
 
 document.addEventListener('keydown', event => {
+  if (pageMode === 'docs') return
   let isOpenShortcut =
     (event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'p'
   if (isOpenShortcut) {
@@ -2087,6 +2091,7 @@ copyPathBtn.onclick = async () => {
 // Clicking the header path opens the file picker (same as the Open button).
 currentPath.title = 'Click to open the file picker (Ctrl/Cmd + P)'
 currentPath.addEventListener('click', () => {
+  if (pageMode === 'docs') return
   openPalette()
 })
 
@@ -2205,15 +2210,106 @@ async function fetchFiles(): Promise<string[]> {
   return data.files
 }
 
-/** Read the server's "recently changed" fade window (set by `--fade`). */
-async function fetchConfig(): Promise<void> {
+type ServerConfig = {
+  mode: 'folder' | 'docs'
+  brand?: string
+  fadeMs?: number
+}
+
+/** Read the server mode and the "recently changed" fade window (set by `--fade`). */
+async function fetchConfig(): Promise<ServerConfig> {
   try {
     let response = await fetch('/api/config')
-    let data = (await response.json()) as { fadeMs?: number }
+    let data = (await response.json()) as ServerConfig
     if (typeof data.fadeMs === 'number') recentTtlMs = data.fadeMs
+    return {
+      mode: data.mode === 'docs' ? 'docs' : 'folder',
+      brand: data.brand,
+    }
   } catch {
-    // keep the built-in default fade window
+    // keep the built-in defaults
+    return { mode: 'folder' }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Docs shell (the share service)
+// ---------------------------------------------------------------------------
+
+type SharedDoc = {
+  id: string
+  kind: 'markdown' | 'pdf' | 'image'
+  title: string
+  content: string
+  version: number
+  updatedAt: string
+}
+
+/** `/d/<id>` → id, or null when the URL isn't a document route. */
+function docsIdFromPath(): string | null {
+  let match = /^\/d\/([^/]+)\/?$/.exec(location.pathname)
+  if (!match) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    return null
+  }
+}
+
+function showDocError(message: string, title?: string) {
+  let brand = brandNode.textContent ?? 'md-share'
+  let heading = document.createElement('h2')
+  heading.textContent = message
+  let wrap = document.createElement('div')
+  wrap.className = 'doc-error'
+  wrap.append(heading)
+  content.replaceChildren(wrap)
+  document.title = title ? `${title} - ${brand}` : brand
+}
+
+/** Docs shell: one document addressed by id, no folder picker or index. */
+async function bootDocs(config: ServerConfig) {
+  pageMode = 'docs'
+  document.documentElement.dataset.mode = 'docs'
+  if (config.brand) brandNode.textContent = config.brand
+
+  let id = docsIdFromPath()
+  if (!id) {
+    showDocError('No document selected')
+    return
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`/api/docs/${encodeURIComponent(id)}`)
+  } catch (error) {
+    showDocError(`Could not reach the server: ${(error as Error).message}`)
+    return
+  }
+  if (!response.ok) {
+    showDocError(
+      response.status === 404 ? 'Document not found' : `HTTP ${response.status}`,
+    )
+    return
+  }
+
+  let doc = (await response.json()) as SharedDoc
+  if (doc.kind !== 'markdown') {
+    showDocError('Only markdown documents are rendered so far', doc.title)
+    return
+  }
+
+  currentFilePath = null
+  currentIndex = null
+  currentRaw = doc.content
+  currentPath.textContent = doc.title
+  currentPath.removeAttribute('title')
+  document.title = `${doc.title} - ${brandNode.textContent ?? 'md-share'}`
+  copyRawBtn.disabled = false
+  copyRawBtn.title = 'Copy raw Markdown'
+  copyPathBtn.disabled = true
+  printBtn.disabled = false
+  await renderMarkdown(doc.content, { trackChanges: false })
 }
 
 // ---------------------------------------------------------------------------
@@ -2320,12 +2416,18 @@ async function openDroppedFile(file: File) {
 async function boot() {
   paletteMode = getSavedPaletteMode()
   applyPaletteModeLabel()
+
+  let config = await fetchConfig()
+  if (config.mode === 'docs') {
+    await bootDocs(config)
+    return
+  }
+
   try {
     allFiles = await fetchFiles()
   } catch {
     // palette will retry
   }
-  await fetchConfig()
 
   let state = readStateFromHash()
   let requested = state.file

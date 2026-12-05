@@ -4,6 +4,7 @@
   "description": "Live-updating local markdown viewer. Run `npx md-live-viewer` in any folder to preview markdown files and see edits (e.g. from an AI agent) appear instantly -- no manual refresh.",
   "type": "module",
   "bin": {
+    "md-share": "bin/md-share.js",
     "md-view": "bin/md-view.js",
     "md-viewer": "bin/md-view.js",
     "md-live-viewer": "bin/md-view.js"

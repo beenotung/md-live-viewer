@@ -22,6 +22,16 @@ async function buildAll() {
     sourcemap: dev ? 'inline' : false,
   }
 
+  let shareOptions = {
+    entryPoints: [path.join(rootDir, 'src/share/server.ts')],
+    outfile: path.join(rootDir, 'dist/share.js'),
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node18',
+    sourcemap: dev ? 'inline' : false,
+  }
+
   let clientOptions = {
     entryPoints: [path.join(rootDir, 'src/client/main.ts')],
     outfile: path.join(rootDir, 'public/app.js'),
@@ -36,12 +46,18 @@ async function buildAll() {
   if (watch) {
     let { context } = await import('esbuild')
     let viewerCtx = await context(viewerOptions)
+    let shareCtx = await context(shareOptions)
     let clientCtx = await context(clientOptions)
     await viewerCtx.watch()
+    await shareCtx.watch()
     await clientCtx.watch()
     console.log('[build] watching for changes...')
   } else {
-    await Promise.all([build(viewerOptions), build(clientOptions)])
+    await Promise.all([
+      build(viewerOptions),
+      build(shareOptions),
+      build(clientOptions),
+    ])
   }
 
   await copyKatex()
