@@ -272,6 +272,16 @@
         color: var(--muted);
         font-size: 0.85rem;
       }
+      /* The edit row is wrapped so it can be hidden wholesale; as a plain block
+         it lost the panel's flex gap, leaving its buttons flush to the field. */
+      #editKeyRow {
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      #editKeyRow[hidden] {
+        display: none;
+      }
       .panel-field input {
         display: block;
         width: 100%;
