@@ -12,7 +12,7 @@
     "build": "node scripts/build.mjs",
     "start": "node scripts/build.mjs && node bin/md-view.js",
     "dev": "node scripts/build.mjs --watch",
-    "test": "tsc --noEmit && node --test test/*.test.ts",
+    "test": "tsc --noEmit && node --test",
     "prepare": "node scripts/build.mjs",
     "prepublishOnly": "node scripts/build.mjs"
   },

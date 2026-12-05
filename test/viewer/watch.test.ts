@@ -3,7 +3,7 @@ import test from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { FileWatcher } from '../src/server/watch.ts'
+import { FileWatcher } from '../../src/viewer/watch.ts'
 
 test('FileWatcher detects an in-place write after an atomic rename', async () => {
   let root = fs.mkdtempSync(path.join(os.tmpdir(), 'mdv-watch-'))

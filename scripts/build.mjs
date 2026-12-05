@@ -12,9 +12,9 @@ async function buildAll() {
   await rm(path.join(rootDir, 'dist'), { recursive: true, force: true })
   await mkdir(path.join(rootDir, 'dist'), { recursive: true })
 
-  let serverOptions = {
-    entryPoints: [path.join(rootDir, 'src/server/index.ts')],
-    outfile: path.join(rootDir, 'dist/server.js'),
+  let viewerOptions = {
+    entryPoints: [path.join(rootDir, 'src/viewer/server.ts')],
+    outfile: path.join(rootDir, 'dist/viewer.js'),
     bundle: true,
     platform: 'node',
     format: 'esm',
@@ -35,13 +35,13 @@ async function buildAll() {
 
   if (watch) {
     let { context } = await import('esbuild')
-    let serverCtx = await context(serverOptions)
+    let viewerCtx = await context(viewerOptions)
     let clientCtx = await context(clientOptions)
-    await serverCtx.watch()
+    await viewerCtx.watch()
     await clientCtx.watch()
     console.log('[build] watching for changes...')
   } else {
-    await Promise.all([build(serverOptions), build(clientOptions)])
+    await Promise.all([build(viewerOptions), build(clientOptions)])
   }
 
   await copyKatex()

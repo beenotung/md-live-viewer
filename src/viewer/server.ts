@@ -26,7 +26,7 @@ import {
 
 /**
  * Nearest ancestor that holds a package.json: the folder with `public/` and the
- * version. `dist/server.js` sits directly below it, while `src/server/index.ts`
+ * version. `dist/viewer.js` sits directly below it, while `src/viewer/server.ts`
  * (the sources, run directly) sits two levels below — so walk instead of
  * assuming a depth.
  */
