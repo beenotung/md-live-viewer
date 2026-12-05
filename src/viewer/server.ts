@@ -10,6 +10,7 @@ import {
   constants as zlibConstants,
   gzipSync,
 } from 'node:zlib'
+import { planByteRange } from '../shared/byte-range.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import {
   isMarkdownFile,
@@ -494,6 +495,35 @@ function matchesETag(
     .some(item => item.trim().replace(/^W\//i, '') === etag)
 }
 
+/**
+ * Pipe a file, or one slice of it, without reading it into memory. The read
+ * stream is created after the headers, so a failure here has nowhere to put an
+ * error status: drop the connection rather than throw from an event handler.
+ */
+function streamFile(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  filePath: string,
+  slice?: { start: number; end: number },
+) {
+  if (request.method === 'HEAD') {
+    response.end()
+    return
+  }
+  let stream = slice
+    ? fs.createReadStream(filePath, { start: slice.start, end: slice.end })
+    : fs.createReadStream(filePath)
+  stream.on('error', () => {
+    if (response.headersSent) {
+      response.destroy()
+    } else {
+      response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end('Read failed')
+    }
+  })
+  stream.pipe(response)
+}
+
 /** Serve a file from disk, compressed when the client can take it. */
 function sendFile(
   request: http.IncomingMessage,
@@ -505,7 +535,11 @@ function sendFile(
     CONTENT_TYPES[path.extname(filePath).toLowerCase()] ??
     'application/octet-stream'
   let version = fileVersion(stats)
+  let plan = planByteRange(request.headers.range, stats.size)
+  // A range counts bytes of the unencoded file, so compression is skipped for
+  // it. That also keeps the identity ETag valid for the slice.
   let compressible =
+    plan.status === 200 &&
     stats.size >= MIN_COMPRESS_BYTES &&
     stats.size <= MAX_COMPRESS_BYTES &&
     isCompressible(contentType)
@@ -531,6 +565,29 @@ function sendFile(
     return
   }
 
+  if (plan.status === 416) {
+    response.writeHead(416, {
+      'Cache-Control': 'no-cache',
+      'Accept-Ranges': 'bytes',
+      'Content-Range': plan.contentRange,
+    })
+    response.end()
+    return
+  }
+
+  headers['Accept-Ranges'] = 'bytes'
+
+  if (plan.status === 206) {
+    headers['Content-Range'] = plan.contentRange
+    headers['Content-Length'] = plan.length
+    response.writeHead(206, headers)
+    streamFile(request, response, filePath, {
+      start: plan.start,
+      end: plan.end,
+    })
+    return
+  }
+
   if (body && encoding) {
     headers['Content-Encoding'] = encoding
     headers['Content-Length'] = body.length
@@ -541,7 +598,7 @@ function sendFile(
 
   headers['Content-Length'] = stats.size
   response.writeHead(200, headers)
-  fs.createReadStream(filePath).pipe(response)
+  streamFile(request, response, filePath)
 }
 
 function serveStatic(

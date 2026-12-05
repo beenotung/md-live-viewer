@@ -105,9 +105,13 @@ type Response = {
 }
 
 /** Raw HTTP, so the compressed bytes are visible (fetch would decode them). */
-function request(url: string, headers: Record<string, string> = {}): Promise<Response> {
+function request(
+  url: string,
+  headers: Record<string, string> = {},
+  method = 'GET',
+): Promise<Response> {
   return new Promise((resolve, reject) => {
-    let req = http.get(url, { headers }, response => {
+    let req = http.request(url, { method, headers }, response => {
       let chunks: Buffer[] = []
       response.on('data', (chunk: Buffer) => chunks.push(chunk))
       response.on('end', () => {
@@ -119,6 +123,7 @@ function request(url: string, headers: Record<string, string> = {}): Promise<Res
       })
     })
     req.on('error', reject)
+    req.end()
   })
 }
 
@@ -252,5 +257,125 @@ test('serving compresses the bundled static assets too', async () => {
       brotliDecompressSync(response.body).equals(expected),
       'served body should decode to public/index.html',
     )
+  })
+})
+
+test('a plain file request advertises byte ranges', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let response = await request(`${url}raw/ten.txt`)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers['accept-ranges'], 'bytes')
+    assert.equal(response.body.toString(), 'abcdefghij')
+  })
+})
+
+test('serving a closed range returns 206 and the exact slice', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let response = await request(`${url}raw/ten.txt`, { range: 'bytes=2-5' })
+    assert.equal(response.status, 206)
+    assert.equal(response.headers['content-range'], 'bytes 2-5/10')
+    assert.equal(response.headers['content-length'], '4')
+    assert.equal(response.headers['accept-ranges'], 'bytes')
+    assert.equal(response.body.toString(), 'cdef')
+  })
+})
+
+test('open-ended and suffix ranges reach the end of the file', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let open = await request(`${url}raw/ten.txt`, { range: 'bytes=7-' })
+    assert.equal(open.status, 206)
+    assert.equal(open.headers['content-range'], 'bytes 7-9/10')
+    assert.equal(open.body.toString(), 'hij')
+
+    let suffix = await request(`${url}raw/ten.txt`, { range: 'bytes=-4' })
+    assert.equal(suffix.status, 206)
+    assert.equal(suffix.headers['content-range'], 'bytes 6-9/10')
+    assert.equal(suffix.body.toString(), 'ghij')
+  })
+})
+
+test('a range end past the file is clamped to the last byte', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let response = await request(`${url}raw/ten.txt`, { range: 'bytes=8-500' })
+    assert.equal(response.status, 206)
+    assert.equal(response.headers['content-range'], 'bytes 8-9/10')
+    assert.equal(response.headers['content-length'], '2')
+    assert.equal(response.body.toString(), 'ij')
+  })
+})
+
+test('a range that starts past the file is 416 with the size', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let response = await request(`${url}raw/ten.txt`, { range: 'bytes=10-' })
+    assert.equal(response.status, 416)
+    assert.equal(response.headers['content-range'], 'bytes */10')
+    assert.equal(response.body.length, 0)
+  })
+})
+
+test('any range on an empty file is 416', async () => {
+  await withServer({ 'empty.txt': '' }, async ({ url }) => {
+    let response = await request(`${url}raw/empty.txt`, { range: 'bytes=0-' })
+    assert.equal(response.status, 416)
+    assert.equal(response.headers['content-range'], 'bytes */0')
+  })
+})
+
+test('malformed and multi-range headers fall back to the whole body', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let malformed = await request(`${url}raw/ten.txt`, { range: 'bytes=abc' })
+    assert.equal(malformed.status, 200)
+    assert.equal(malformed.headers['content-range'], undefined)
+    assert.equal(malformed.body.toString(), 'abcdefghij')
+
+    let multiple = await request(`${url}raw/ten.txt`, {
+      range: 'bytes=0-1,5-6',
+    })
+    assert.equal(multiple.status, 200)
+    assert.equal(multiple.headers['content-range'], undefined)
+    assert.equal(multiple.body.toString(), 'abcdefghij')
+  })
+})
+
+test('a range is served as identity even when compression is accepted', async () => {
+  await withServer({ 'big.txt': bigText }, async ({ url }) => {
+    let response = await request(`${url}raw/big.txt`, {
+      range: 'bytes=0-3',
+      'accept-encoding': 'gzip, deflate, br',
+    })
+    assert.equal(response.status, 206)
+    assert.equal(response.headers['content-encoding'], undefined)
+    assert.equal(response.headers['content-range'], `bytes 0-3/${bigBuffer.length}`)
+    assert.equal(response.body.length, 4)
+    assert.equal(response.body.toString(), '# bi')
+  })
+})
+
+test('HEAD mirrors GET, including range headers, with no body', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let full = await request(`${url}raw/ten.txt`, {}, 'HEAD')
+    assert.equal(full.status, 200)
+    assert.equal(full.headers['content-length'], '10')
+    assert.equal(full.headers['accept-ranges'], 'bytes')
+    assert.equal(full.body.length, 0)
+
+    let partial = await request(
+      `${url}raw/ten.txt`,
+      { range: 'bytes=2-5' },
+      'HEAD',
+    )
+    assert.equal(partial.status, 206)
+    assert.equal(partial.headers['content-range'], 'bytes 2-5/10')
+    assert.equal(partial.headers['content-length'], '4')
+    assert.equal(partial.body.length, 0)
+
+    let failed = await request(
+      `${url}raw/ten.txt`,
+      { range: 'bytes=10-' },
+      'HEAD',
+    )
+    assert.equal(failed.status, 416)
+    assert.equal(failed.headers['content-range'], 'bytes */10')
+    assert.equal(failed.body.length, 0)
   })
 })
