@@ -11,6 +11,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
+import { planByteRange } from '../shared/byte-range.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import { openStore } from './store.ts'
 import type { FileRow, FileVersionRow, Store } from './store.ts'
@@ -2219,7 +2220,10 @@ export function createShareServer(
       return
     }
 
-    if (pathname.startsWith('/raw/') && method === 'GET') {
+    if (
+      pathname.startsWith('/raw/') &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
       let retryAfter = bearerRetryAfter(store, request)
       if (retryAfter) {
         response.writeHead(429, {
@@ -2255,8 +2259,21 @@ export function createShareServer(
       // are never served as their own type from this origin.
       let active = isActiveContent(version.mime_type, version.filename)
       let inline = viewer !== 'download' && !active
+      let plan = planByteRange(request.headers.range, version.size)
+      if (plan.status === 416) {
+        response.writeHead(416, {
+          'Accept-Ranges': 'bytes',
+          'Content-Range': plan.contentRange,
+        })
+        response.end()
+        return
+      }
+      let blob = blobPath(uploadsDir, version.id, version.filename)
+      // The stream is opened before the headers so a missing blob can still
+      // answer 404; once they are out, a read error can only drop the socket.
       let stream = fs.createReadStream(
-        blobPath(uploadsDir, version.id, version.filename),
+        blob,
+        plan.status === 206 ? { start: plan.start, end: plan.end } : {},
       )
       stream.on('error', () => {
         if (response.headersSent) response.destroy()
@@ -2265,13 +2282,21 @@ export function createShareServer(
           response.end('Not found')
         }
       })
-      response.writeHead(200, {
+      let headers: http.OutgoingHttpHeaders = {
         'Content-Type': active ? 'text/plain; charset=utf-8' : version.mime_type,
-        'Content-Length': version.size,
+        'Content-Length': plan.status === 206 ? plan.length : version.size,
         'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(version.filename)}`,
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'private, no-cache',
-      })
+        'Accept-Ranges': 'bytes',
+      }
+      if (plan.status === 206) headers['Content-Range'] = plan.contentRange
+      response.writeHead(plan.status, headers)
+      if (method === 'HEAD') {
+        stream.destroy()
+        response.end()
+        return
+      }
       stream.pipe(response)
       return
     }

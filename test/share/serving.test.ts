@@ -558,3 +558,142 @@ test('--max-upload caps the body and leaves no temp file behind', async () => {
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('share /raw serves byte ranges without bypassing the key', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Ranges'])
+  let secrets = {
+    adminKey: 'a_range_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('ten.txt'),
+        'X-Slug': 'ten',
+      },
+      body: 'abcdefghij',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number; view_key: string }
+    let raw = `${base}/raw/ten`
+
+    let full = await fetch(raw, { headers: { cookie } })
+    assert.equal(full.status, 200)
+    assert.equal(full.headers.get('accept-ranges'), 'bytes')
+    assert.equal(full.headers.get('content-length'), '10')
+    assert.match(full.headers.get('content-disposition') ?? '', /^inline;/)
+    assert.equal(await full.text(), 'abcdefghij')
+
+    let partial = await fetch(raw, {
+      headers: { cookie, range: 'bytes=2-5' },
+    })
+    assert.equal(partial.status, 206)
+    assert.equal(partial.headers.get('content-range'), 'bytes 2-5/10')
+    assert.equal(partial.headers.get('content-length'), '4')
+    assert.equal(await partial.text(), 'cdef')
+
+    let open = await fetch(raw, { headers: { cookie, range: 'bytes=7-' } })
+    assert.equal(open.status, 206)
+    assert.equal(open.headers.get('content-range'), 'bytes 7-9/10')
+    assert.equal(await open.text(), 'hij')
+
+    let suffix = await fetch(raw, { headers: { cookie, range: 'bytes=-4' } })
+    assert.equal(suffix.status, 206)
+    assert.equal(suffix.headers.get('content-range'), 'bytes 6-9/10')
+    assert.equal(await suffix.text(), 'ghij')
+
+    let clamped = await fetch(raw, {
+      headers: { cookie, range: 'bytes=8-500' },
+    })
+    assert.equal(clamped.status, 206)
+    assert.equal(clamped.headers.get('content-range'), 'bytes 8-9/10')
+    assert.equal(await clamped.text(), 'ij')
+
+    let beyond = await fetch(raw, { headers: { cookie, range: 'bytes=10-' } })
+    assert.equal(beyond.status, 416)
+    assert.equal(beyond.headers.get('content-range'), 'bytes */10')
+    assert.equal((await beyond.text()).length, 0)
+
+    let malformed = await fetch(raw, {
+      headers: { cookie, range: 'bytes=abc' },
+    })
+    assert.equal(malformed.status, 200)
+    assert.equal(malformed.headers.get('content-range'), null)
+    assert.equal(await malformed.text(), 'abcdefghij')
+
+    let multiple = await fetch(raw, {
+      headers: { cookie, range: 'bytes=0-1,5-6' },
+    })
+    assert.equal(multiple.status, 200)
+    assert.equal(multiple.headers.get('content-range'), null)
+    assert.equal(await multiple.text(), 'abcdefghij')
+
+    // HEAD carries the same headers as GET and no body.
+    let headFull = await fetch(raw, { method: 'HEAD', headers: { cookie } })
+    assert.equal(headFull.status, 200)
+    assert.equal(headFull.headers.get('accept-ranges'), 'bytes')
+    assert.equal(headFull.headers.get('content-length'), '10')
+    assert.equal((await headFull.text()).length, 0)
+
+    let headPartial = await fetch(raw, {
+      method: 'HEAD',
+      headers: { cookie, range: 'bytes=2-5' },
+    })
+    assert.equal(headPartial.status, 206)
+    assert.equal(headPartial.headers.get('content-range'), 'bytes 2-5/10')
+    assert.equal(headPartial.headers.get('content-length'), '4')
+    assert.equal((await headPartial.text()).length, 0)
+
+    let headBeyond = await fetch(raw, {
+      method: 'HEAD',
+      headers: { cookie, range: 'bytes=10-' },
+    })
+    assert.equal(headBeyond.status, 416)
+    assert.equal(headBeyond.headers.get('content-range'), 'bytes */10')
+    assert.equal((await headBeyond.text()).length, 0)
+
+    // The view key works for a range; no key is still refused.
+    let bearer = await fetch(raw, {
+      headers: {
+        authorization: `Bearer ${created.view_key}`,
+        range: 'bytes=0-3',
+      },
+    })
+    assert.equal(bearer.status, 206)
+    assert.equal(await bearer.text(), 'abcd')
+
+    let anonymous = await fetch(raw, { headers: { range: 'bytes=0-3' } })
+    assert.equal(anonymous.status, 401)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
