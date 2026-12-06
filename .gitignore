@@ -7,3 +7,4 @@ public/katex
 *.tgz
 .DS_Store
 data
+pnpm-lock.yaml
