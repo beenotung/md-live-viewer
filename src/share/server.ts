@@ -14,6 +14,10 @@ import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
 import { planByteRange } from '../shared/byte-range.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
+import {
+  answerRequestError,
+  parseRequestUrl,
+} from '../shared/request.ts'
 import { openStore } from './store.ts'
 import type { FileRow, FileVersionRow, Store } from './store.ts'
 
@@ -280,12 +284,10 @@ function sendJson(
 
 function decodeId(raw: string): string | null {
   if (!raw || raw.includes('/')) return null
-  try {
-    let id = decodeURIComponent(raw)
-    return id === '' ? null : id
-  } catch {
-    return null
-  }
+  // A malformed escape is the client's mistake, so it must surface as a 400:
+  // swallowing the URIError here would report it as a missing id instead.
+  let id = decodeURIComponent(raw)
+  return id === '' ? null : id
 }
 
 function servePublic(
@@ -1630,11 +1632,11 @@ export function createShareServer(
     response.end(renderShare(request, file, pagePath))
   }
 
-  return http.createServer(async (request, response) => {
-    let url = new URL(
-      request.url ?? '/',
-      `http://${request.headers.host ?? 'localhost'}`,
-    )
+  async function handle(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+  ) {
+    let url = parseRequestUrl(request)
     let pathname = url.pathname
     let method = request.method ?? 'GET'
 
@@ -2400,6 +2402,12 @@ export function createShareServer(
 
     response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end('Not found')
+  }
+
+  return http.createServer((request, response) => {
+    handle(request, response).catch(error =>
+      answerRequestError(request, response, error),
+    )
   })
 }
 
