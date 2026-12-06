@@ -827,3 +827,67 @@ test('share recognises audio and video by extension when the upload declares no 
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('a multi-chunk upload keeps one error listener on the write stream', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Bulk'])
+  let secrets = {
+    adminKey: 'a_bulk_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  let leaks: Error[] = []
+  let collect = (warning: Error) => {
+    if (warning.name === 'MaxListenersExceededWarning') leaks.push(warning)
+  }
+  process.on('warning', collect)
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    // 4 MB arrives as ~64 KB socket reads; measured locally at 56 drain waits,
+    // five times past the 11th listener, where a per-wait leak goes public.
+    let response = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': encodeURIComponent('bulk.bin'),
+      },
+      body: Buffer.alloc(4 * 1024 * 1024, 0x61),
+    })
+    assert.equal(response.status, 201)
+
+    // a warning is emitted on the tick after the listener that tripped it
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(
+      leaks.map(warning => warning.message),
+      [],
+      'the write stream leaked an error listener per backpressure wait',
+    )
+  } finally {
+    process.off('warning', collect)
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
