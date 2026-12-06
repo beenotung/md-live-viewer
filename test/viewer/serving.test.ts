@@ -477,6 +477,33 @@ test('a malformed percent-encoding is a 400, and the viewer keeps serving', asyn
   })
 })
 
+test('the server lists numeric names in numeric order', async () => {
+  // The index and the palette search both read the same sorted listing, so a
+  // plain code-point sort shows up as `day10.md` before `day2.md` on both.
+  await withServer(
+    {
+      'day1.md': '# day 1',
+      'day2.md': '# day 2',
+      'day10.md': '# day 10',
+      'v2.md': '# v2',
+      'v10.md': '# v10',
+    },
+    async ({ url }) => {
+      let expected = ['day1.md', 'day2.md', 'day10.md', 'v2.md', 'v10.md']
+
+      let search = await request(`${url}api/search?q=`)
+      assert.equal(search.status, 200)
+      let results = JSON.parse(search.body.toString()) as { files: string[] }
+      assert.deepEqual(results.files, expected)
+
+      let index = await request(`${url}api/files`)
+      assert.equal(index.status, 200)
+      let listing = JSON.parse(index.body.toString()) as { files: string[] }
+      assert.deepEqual(listing.files, expected)
+    },
+  )
+})
+
 test('a malformed Host is a 400, and the viewer keeps serving', async () => {
   await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
     let bad = await request(url, { host: '[::1' })

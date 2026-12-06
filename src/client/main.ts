@@ -21,6 +21,8 @@ import 'prismjs/components/prism-rust'
 import 'prismjs/components/prism-css'
 import 'prismjs/components/prism-diff'
 
+import { compareNames } from '../shared/compare-names.ts'
+
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
 let content = document.querySelector<HTMLElement>('#content')!
@@ -887,7 +889,7 @@ function renderIndex(scope: string) {
     else groups.set(group, [rest])
   }
   let names = [...groups.keys()].sort((a, b) =>
-    a === b ? 0 : a === '' ? -1 : b === '' ? 1 : a < b ? -1 : 1,
+    a === b ? 0 : a === '' ? -1 : b === '' ? 1 : compareNames(a, b),
   )
 
   // The flag column only makes sense when the root is a git work tree.
@@ -923,7 +925,7 @@ function renderIndex(scope: string) {
     table.appendChild(thead)
 
     let tbody = document.createElement('tbody')
-    for (let item of items.sort()) {
+    for (let item of items.sort(compareNames)) {
       let full = scope ? `${scope}/${item}` : item
       let entry = fileEntries.get(full)
       let row = document.createElement('tr')
@@ -1789,7 +1791,7 @@ function renderTree() {
       let bDir = b.children.size > 0
       // Folders first, then names.
       if (aDir !== bDir) return aDir ? -1 : 1
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+      return compareNames(a.name, b.name)
     })
     for (let child of entries) {
       let isDir = child.children.size > 0
