@@ -1171,3 +1171,163 @@ test('a multi-chunk upload keeps one error listener on the write stream', async 
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('rotate-edit answers 409 when another file owns the key', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Keys'])
+  let secrets = {
+    adminKey: 'a_keys_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let createFile = async (filename: string) => {
+      let upload = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/markdown',
+          'X-Filename': encodeURIComponent(filename),
+        },
+        body: '# ' + filename,
+      })
+      assert.equal(upload.status, 201)
+      return (await upload.json()) as {
+        id: number
+        edit_key: string
+      }
+    }
+    let first = await createFile('first.md')
+    let second = await createFile('second.md')
+
+    // The second file owns this key, so the constraint must reject the first
+    let taken = await fetch(
+      `${base}/api/admin/files/${first.id}/rotate-edit`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${first.edit_key}`,
+          'X-Edit-Key': second.edit_key,
+        },
+      },
+    )
+    assert.equal(taken.status, 409)
+    assert.deepEqual(await taken.json(), {
+      error: 'Edit key already in use',
+    })
+
+    // The failed rotation must leave the first file on its original key
+    let keys = await fetch(`${base}/api/admin/files/${first.id}/keys`, {
+      headers: { authorization: `Bearer ${first.edit_key}` },
+    })
+    assert.equal(keys.status, 200)
+    assert.equal(
+      ((await keys.json()) as { edit_key: string }).edit_key,
+      first.edit_key,
+    )
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('rotate-edit accepts a free key and drops the old one', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Keys'])
+  let secrets = {
+    adminKey: 'a_keys_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('note.md'),
+      },
+      body: '# hello',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number; edit_key: string }
+
+    let chosen = 'e_free_key_for_this_test'
+    let rotate = await fetch(
+      `${base}/api/admin/files/${created.id}/rotate-edit`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${created.edit_key}`,
+          'X-Edit-Key': chosen,
+        },
+      },
+    )
+    assert.equal(rotate.status, 200)
+    assert.deepEqual(await rotate.json(), { edit_key: chosen })
+
+    let keys = await fetch(`${base}/api/admin/files/${created.id}/keys`, {
+      headers: { authorization: `Bearer ${chosen}` },
+    })
+    assert.equal(keys.status, 200)
+    assert.equal(
+      ((await keys.json()) as { edit_key: string }).edit_key,
+      chosen,
+    )
+
+    // The replaced key must stop opening the file
+    let oldKey = await fetch(`${base}/api/admin/files/${created.id}/keys`, {
+      headers: { authorization: `Bearer ${created.edit_key}` },
+    })
+    assert.equal(oldKey.status, 401)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})

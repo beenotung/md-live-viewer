@@ -2058,11 +2058,16 @@ export function createShareServer(
           }
         }
         let edit_key = supplied || randomKey(EDIT_KEY_PREFIX)
-        let ok = store.rotateEditKey(
-          id,
-          edit_key,
-          new Date().toISOString(),
-        )
+        let ok: boolean
+        try {
+          ok = store.rotateEditKey(id, edit_key, new Date().toISOString())
+        } catch (error) {
+          if (/UNIQUE constraint failed/i.test((error as Error).message)) {
+            sendJson(response, 409, { error: 'Edit key already in use' })
+            return
+          }
+          throw error
+        }
         if (!ok) {
           sendJson(response, 404, { error: 'File not found' })
           return
