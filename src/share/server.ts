@@ -2552,7 +2552,6 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
       `  data:    ${options.dataDir}`,
       `  db:      ${path.join(options.dataDir, 'db.sqlite3')}`,
       `  uploads: ${uploadsDir}`,
-      '  stage:   admin shell (store comes next)',
       'server ready.',
     ].join('\n'),
   )
