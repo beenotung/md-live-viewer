@@ -13,6 +13,7 @@
     "build": "node scripts/build.mjs",
     "start": "node scripts/build.mjs && node bin/md-view.js",
     "dev": "node scripts/build.mjs --watch",
+    "erd": "node scripts/erd.mjs",
     "test": "tsc --noEmit && node --test",
     "prepare": "node scripts/build.mjs",
     "prepublishOnly": "node scripts/build.mjs"
@@ -55,6 +56,7 @@
     "micromark": "^4.0.2",
     "micromark-extension-gfm": "^3.0.0",
     "prismjs": "^1.30.0",
+    "quick-erd": "^4.37.3",
     "tsx": "^4.23.15",
     "typescript": "^6.0.3"
   },
