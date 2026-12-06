@@ -13,6 +13,10 @@ import {
 import { planByteRange } from '../shared/byte-range.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import {
+  answerRequestError,
+  parseRequestUrl,
+} from '../shared/request.ts'
+import {
   isMarkdownFile,
   listFiles,
   resolveWithinRoot,
@@ -826,8 +830,11 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     })
   }
 
-  let server = http.createServer((request, response) => {
-    let url = new URL(request.url ?? '/', `http://${request.headers.host}`)
+  function handle(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+  ) {
+    let url = parseRequestUrl(request)
 
     // `--stop` calls this with the per-process token from the registry.
     if (url.pathname === '/api/shutdown') {
@@ -970,6 +977,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
 
     let relative = url.pathname === '/' ? '/index.html' : url.pathname
     serveStatic(request, response, decodeURIComponent(relative))
+  }
+
+  let server = http.createServer((request, response) => {
+    try {
+      handle(request, response)
+    } catch (error) {
+      answerRequestError(request, response, error)
+    }
   })
 
   watcher.start()

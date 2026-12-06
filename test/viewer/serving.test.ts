@@ -379,3 +379,29 @@ test('HEAD mirrors GET, including range headers, with no body', async () => {
     assert.equal(failed.body.length, 0)
   })
 })
+
+test('a malformed percent-encoding is a 400, and the viewer keeps serving', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let bad = await request(`${url}raw/%zz`)
+    assert.equal(bad.status, 400)
+    assert.equal(bad.headers['content-type'], 'text/plain; charset=utf-8')
+    assert.equal(bad.body.toString(), 'Bad request')
+
+    // The point of the test: one bad URL must not take the viewer down.
+    let good = await request(`${url}raw/ten.txt`)
+    assert.equal(good.status, 200)
+    assert.equal(good.body.toString(), 'abcdefghij')
+  })
+})
+
+test('a malformed Host is a 400, and the viewer keeps serving', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let bad = await request(url, { host: '[::1' })
+    assert.equal(bad.status, 400)
+    assert.equal(bad.body.toString(), 'Bad request')
+
+    let good = await request(`${url}raw/ten.txt`)
+    assert.equal(good.status, 200)
+    assert.equal(good.body.toString(), 'abcdefghij')
+  })
+})
