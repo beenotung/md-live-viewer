@@ -19,6 +19,10 @@ test('bin/md-share.js serves --help and exits 0 on this Node', () => {
     result.stdout,
     /^md-share v\d+\.\d+\.\d+ - key-gated file host\n/,
   )
+  assert.ok(
+    !result.stdout.includes('--lan'),
+    'the help text must not advertise a LAN option',
+  )
 })
 
 test('bin/md-share.js refuses an old Node before importing the store', () => {
