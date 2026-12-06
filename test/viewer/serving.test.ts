@@ -380,6 +380,26 @@ test('HEAD mirrors GET, including range headers, with no body', async () => {
   })
 })
 
+test('a file the viewer cannot open is a 500, and the viewer keeps serving', async () => {
+  await withServer(
+    { 'locked.txt': 'secret', 'ten.txt': 'abcdefghij' },
+    async ({ url, root }) => {
+      // `stat` still succeeds; only the open fails, the same shape as a file
+      // removed between the index read and the request.
+      fs.chmodSync(path.join(root, 'locked.txt'), 0o000)
+      let denied = await request(`${url}raw/locked.txt`)
+      assert.equal(denied.status, 500)
+      assert.equal(denied.headers['content-type'], 'text/plain; charset=utf-8')
+      assert.equal(denied.body.toString(), 'Internal server error')
+
+      // The point of the test: one unreadable file must not take the viewer down.
+      let good = await request(`${url}raw/ten.txt`)
+      assert.equal(good.status, 200)
+      assert.equal(good.body.toString(), 'abcdefghij')
+    },
+  )
+})
+
 test('a malformed percent-encoding is a 400, and the viewer keeps serving', async () => {
   await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
     let bad = await request(`${url}raw/%zz`)
