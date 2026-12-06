@@ -46,6 +46,8 @@ Title precedence for a markdown upload: the title you type in the form, front ma
 
 The slug is inferred from the filename — extension dropped, lower-cased, runs of other characters replaced with `-`, leading and trailing dashes trimmed, capped at 64 characters — and a taken slug gets `-2`, `-3` and so on up to `-50`, then a random suffix. The form pre-fills that inferred slug, so leaving it alone lets the server disambiguate; a slug you type yourself is used as given and collides with `409`. Slugs are 1-64 URL-safe characters (`A-Z`, `a-z`, `0-9`, `_`, `-`), and a file's slug is fixed once it exists — retitling does not change the URL.
 
+A file is addressed by its slug and has no siblings, so relative links and images inside a markdown upload cannot resolve.
+
 ## Replace, restore and delete a file
 
 **Replace** — upload a new version of the same file. The URL does not change, and the old version stays in the history, numbered.
