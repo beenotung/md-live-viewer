@@ -13,6 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
 import { planByteRange } from '../shared/byte-range.ts'
+import { matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import {
   answerRequestError,
@@ -2309,6 +2310,18 @@ export function createShareServer(
       // are never served as their own type from this origin.
       let active = isActiveContent(version.mime_type, version.filename)
       let inline = viewer !== 'download' && !active
+      // A version's bytes never change: the version id names the blob on disk,
+      // so the ETag can be strong and a new upload of the same slug gets a new
+      // one. `private` matches the key-gated response.
+      let etag = `"v${version.id}"`
+      if (matchesETag(request.headers['if-none-match'], etag)) {
+        response.writeHead(304, {
+          'ETag': etag,
+          'Cache-Control': 'private, no-cache',
+        })
+        response.end()
+        return
+      }
       let plan = planByteRange(request.headers.range, version.size)
       if (plan.status === 416) {
         response.writeHead(416, {
@@ -2346,6 +2359,7 @@ export function createShareServer(
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'private, no-cache',
         'Accept-Ranges': 'bytes',
+        'ETag': etag,
       }
       if (plan.status === 206) headers['Content-Range'] = plan.contentRange
       response.writeHead(plan.status, headers)

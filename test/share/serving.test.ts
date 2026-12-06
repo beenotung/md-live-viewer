@@ -699,6 +699,98 @@ test('share /raw serves byte ranges without bypassing the key', async () => {
   }
 })
 
+test('share /raw sends a strong ETag per version, and answers 304', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Validators'])
+  let secrets = {
+    adminKey: 'a_etag_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('validators.txt'),
+        'X-Slug': 'validators',
+      },
+      body: 'first version',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+
+    let first = await fetch(`${base}/raw/validators`, { headers: { cookie } })
+    assert.equal(first.status, 200)
+    let etag = first.headers.get('etag')
+    // A strong validator: quoted, not `W/`, and tied to the version row.
+    assert.match(etag ?? '', /^"v\d+"$/)
+    assert.equal(await first.text(), 'first version')
+
+    let notModified = await fetch(`${base}/raw/validators`, {
+      headers: { cookie, 'if-none-match': etag! },
+    })
+    assert.equal(notModified.status, 304)
+    assert.equal(notModified.headers.get('etag'), etag)
+    assert.equal((await notModified.text()).length, 0)
+
+    // The property that makes resume safe: a new version changes the ETag.
+    let versionUpload = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent('validators.txt'),
+          'X-Expected-Version': '1',
+        },
+        body: 'second version, longer',
+      },
+    )
+    assert.equal(versionUpload.status, 200)
+
+    let second = await fetch(`${base}/raw/validators`, { headers: { cookie } })
+    assert.equal(second.status, 200)
+    assert.notEqual(second.headers.get('etag'), etag)
+    assert.equal(await second.text(), 'second version, longer')
+
+    // An old validator must not be answered with 304 for the new content.
+    let stale = await fetch(`${base}/raw/validators`, {
+      headers: { cookie, 'if-none-match': etag! },
+    })
+    assert.equal(stale.status, 200)
+    assert.equal(await stale.text(), 'second version, longer')
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('share /raw answers 404 when the row exists but its blob is gone', async () => {
   let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
   let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Lost blob'])

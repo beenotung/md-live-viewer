@@ -12,6 +12,7 @@ import {
   gzipSync,
 } from 'node:zlib'
 import { planByteRange } from '../shared/byte-range.ts'
+import { matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import {
   answerRequestError,
@@ -487,17 +488,6 @@ function getCompressedBody(
 /** Weak validator from size + mtime, so a touched file gets a fresh ETag. */
 function fileVersion(stats: fs.Stats): string {
   return `${stats.size.toString(16)}-${Math.floor(stats.mtimeMs).toString(16)}`
-}
-
-function matchesETag(
-  header: string | string[] | undefined,
-  etag: string,
-): boolean {
-  if (!header) return false
-  let value = Array.isArray(header) ? header.join(',') : header
-  return value
-    .split(',')
-    .some(item => item.trim().replace(/^W\//i, '') === etag)
 }
 
 /**
