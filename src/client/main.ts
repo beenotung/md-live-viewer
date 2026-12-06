@@ -1,5 +1,6 @@
 import { micromark } from 'micromark'
 import { gfm, gfmHtml } from 'micromark-extension-gfm'
+import DOMPurify from 'dompurify'
 import mermaid from 'mermaid'
 import katex from 'katex'
 // Prism mutates a shared global, so import the core first, then languages.
@@ -117,6 +118,22 @@ function showToast(message: string) {
 // Markdown rendering (ported from html-markdown-editor for feature parity)
 // ---------------------------------------------------------------------------
 
+// Inline HTML is part of what this viewer supports (`<img>`, `<details>`,
+// `<kbd>`, icon links, ...), but the Markdown is untrusted: `<img src=x
+// onerror=…>` would execute in the same origin that holds the share cookie
+// and per-file keys. DOMPurify runs on the Markdown output only — before KaTeX
+// and Mermaid inject their own MathML/SVG — so their generated markup is never
+// rewritten or stripped. `data:` is narrowed to images; DOMPurify also accepts
+// it for audio/video by default.
+DOMPurify.addHook('uponSanitizeAttribute', (_node, data) => {
+  let name = data.attrName.toLowerCase()
+  if (name !== 'href' && name !== 'src' && name !== 'xlink:href') return
+  let value = data.attrValue.trim()
+  if (!/^data:/i.test(value)) return
+  if (/^data:image\//i.test(value)) return
+  data.keepAttr = false
+})
+
 function markdownToHtml(markdownText: string) {
   let { markdownText: source, iconLinkBlocks } = extractIconLinks(markdownText)
 
@@ -130,6 +147,9 @@ function markdownToHtml(markdownText: string) {
   for (let { placeholder, html: blockHtml } of iconLinkBlocks) {
     html = html.replace(placeholder, blockHtml)
   }
+
+  // Sanitise before the KaTeX/Mermaid passes add DOM of their own.
+  html = DOMPurify.sanitize(html)
 
   let container = document.createElement('div')
   container.innerHTML = html

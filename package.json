@@ -50,6 +50,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.13.2",
+    "dompurify": "^3.5.1",
     "esbuild": "^0.28.1",
     "katex": "^0.17.0",
     "mermaid": "^11.16.0",
