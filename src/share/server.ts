@@ -5,6 +5,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
@@ -742,10 +743,9 @@ async function saveUpload(
       size += buffer.length
       if (size > limit) throw new Error('upload too large')
       if (!stream.write(buffer)) {
-        await new Promise<void>((resolve, reject) => {
-          stream.once('drain', resolve)
-          stream.once('error', reject)
-        })
+        // `once` removes both its listeners when either fires, so the wait
+        // leaves nothing behind and an error still rejects into the catch.
+        await once(stream, 'drain')
       }
     }
     await new Promise<void>((resolve, reject) => {
