@@ -2,6 +2,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import fs, { existsSync, statSync } from 'node:fs'
+import { once } from 'node:events'
 import path from 'node:path'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -500,36 +501,47 @@ function matchesETag(
 }
 
 /**
- * Pipe a file, or one slice of it, without reading it into memory. The read
- * stream is created after the headers, so a failure here has nowhere to put an
- * error status: drop the connection rather than throw from an event handler.
+ * Open a file, or one slice of it, and wait for the descriptor. A file that
+ * vanished after `stat` then still gets an error status instead of a truncated
+ * `200`; on failure the descriptor is closed rather than leaked.
  */
-function streamFile(
-  request: http.IncomingMessage,
-  response: http.ServerResponse,
+async function openFile(
   filePath: string,
   slice?: { start: number; end: number },
-) {
-  if (request.method === 'HEAD') {
-    response.end()
-    return
-  }
+): Promise<fs.ReadStream> {
   let stream = slice
     ? fs.createReadStream(filePath, { start: slice.start, end: slice.end })
     : fs.createReadStream(filePath)
-  stream.on('error', () => {
-    if (response.headersSent) {
-      response.destroy()
-    } else {
-      response.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' })
-      response.end('Read failed')
-    }
-  })
+  try {
+    await once(stream, 'open')
+  } catch (error) {
+    stream.destroy()
+    throw error
+  }
+  return stream
+}
+
+/**
+ * Pipe an already-open file to the response. The status and headers are out by
+ * now, so a read error has nowhere to put a code: drop the connection rather
+ * than throw from an event handler.
+ */
+function pipeFile(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  stream: fs.ReadStream,
+) {
+  stream.on('error', () => response.destroy())
+  if (request.method === 'HEAD') {
+    stream.destroy()
+    response.end()
+    return
+  }
   stream.pipe(response)
 }
 
 /** Serve a file from disk, compressed when the client can take it. */
-function sendFile(
+async function sendFile(
   request: http.IncomingMessage,
   response: http.ServerResponse,
   filePath: string,
@@ -582,13 +594,11 @@ function sendFile(
   headers['Accept-Ranges'] = 'bytes'
 
   if (plan.status === 206) {
+    let stream = await openFile(filePath, { start: plan.start, end: plan.end })
     headers['Content-Range'] = plan.contentRange
     headers['Content-Length'] = plan.length
     response.writeHead(206, headers)
-    streamFile(request, response, filePath, {
-      start: plan.start,
-      end: plan.end,
-    })
+    pipeFile(request, response, stream)
     return
   }
 
@@ -601,11 +611,12 @@ function sendFile(
   }
 
   headers['Content-Length'] = stats.size
+  let stream = await openFile(filePath)
   response.writeHead(200, headers)
-  streamFile(request, response, filePath)
+  pipeFile(request, response, stream)
 }
 
-function serveStatic(
+async function serveStatic(
   request: http.IncomingMessage,
   response: http.ServerResponse,
   relativePath: string,
@@ -624,7 +635,7 @@ function serveStatic(
     response.end('Not found')
     return
   }
-  sendFile(request, response, filePath, stats)
+  await sendFile(request, response, filePath, stats)
 }
 
 /** Deep link into a viewer: `http://localhost:<port>/#file=<path relative to root>`. */
@@ -830,7 +841,7 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     })
   }
 
-  function handle(
+  async function handle(
     request: http.IncomingMessage,
     response: http.ServerResponse,
   ) {
@@ -943,14 +954,20 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
 
     if (url.pathname.startsWith('/raw/')) {
       let relative = decodeURIComponent(url.pathname.slice('/raw/'.length))
+      let absolute: string
+      let stats: fs.Stats
       try {
-        let absolute = resolveWithinRoot(root, relative)
-        let stats = fs.statSync(absolute)
-        sendFile(request, response, absolute, stats)
+        absolute = resolveWithinRoot(root, relative)
+        stats = fs.statSync(absolute)
       } catch {
         response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
         response.end('Not found')
+        return
       }
+      // Past this point an unreadable file is our failure, not a missing one:
+      // the throw reaches the request catch, which answers 500 while the
+      // headers are still unsent.
+      await sendFile(request, response, absolute, stats)
       return
     }
 
@@ -976,15 +993,13 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     }
 
     let relative = url.pathname === '/' ? '/index.html' : url.pathname
-    serveStatic(request, response, decodeURIComponent(relative))
+    await serveStatic(request, response, decodeURIComponent(relative))
   }
 
   let server = http.createServer((request, response) => {
-    try {
-      handle(request, response)
-    } catch (error) {
-      answerRequestError(request, response, error)
-    }
+    handle(request, response).catch(error =>
+      answerRequestError(request, response, error),
+    )
   })
 
   watcher.start()
