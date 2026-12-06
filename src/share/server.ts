@@ -25,12 +25,13 @@ import type { FileRow, FileVersionRow, Store } from './store.ts'
 /**
  * md-share: a key-gated file host.
  *
- * Skeleton stage: serves the shared page in `files` mode and one in-memory
- * demo file. No store and no auth yet.
+ * Every file is a slug with a chain of versions, stored in SQLite with its
+ * view/edit keys and metadata; the payloads live in `uploads/`. Admin access
+ * needs the admin key file, and `/f/<slug>` is the page handed out.
  *
- * The layout this is being built towards:
+ * On disk:
  *
- *   <data>/db.sqlite3                  metadata + markdown content
+ *   <data>/db.sqlite3                  file and file_version rows (the index)
  *   <data>/uploads/<id digits>/<last>.<ext>  payloads, orar-app style sharding
  *   <data>/uploads/.tmp/               in-progress uploads (same fs, atomic rename)
  *
@@ -181,7 +182,7 @@ export function parseShareArgs(
   return options
 }
 
-const HELP = `md-share v${PACKAGE_VERSION} - key-gated markdown host
+const HELP = `md-share v${PACKAGE_VERSION} - key-gated file host
 
 Usage:
   md-share [options]
@@ -196,8 +197,8 @@ Options:
   -h, --help        Show this help
 
 Layout:
-  <data>/db.sqlite3   metadata + markdown content (next stage)
-  <data>/uploads/     pdf/image payloads, sharded under 2-char folders
+  <data>/db.sqlite3   file + file_version rows: slugs, keys, version metadata
+  <data>/uploads/     payload blobs, sharded under 2-char folders
 `
 
 const STATIC_TYPES: Record<string, string> = {
