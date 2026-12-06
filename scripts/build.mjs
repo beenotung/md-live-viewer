@@ -32,6 +32,18 @@ async function buildAll() {
     sourcemap: dev ? 'inline' : false,
   }
 
+  // The launcher checks the Node version before touching `dist/share.js`, so
+  // this tiny module ships on its own (and must stay parseable on Node 18).
+  let nodeVersionOptions = {
+    entryPoints: [path.join(rootDir, 'src/shared/node-version.ts')],
+    outfile: path.join(rootDir, 'dist/node-version.js'),
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node18',
+    sourcemap: dev ? 'inline' : false,
+  }
+
   let clientOptions = {
     entryPoints: [path.join(rootDir, 'src/client/main.ts')],
     outfile: path.join(rootDir, 'public/app.js'),
@@ -47,15 +59,18 @@ async function buildAll() {
     let { context } = await import('esbuild')
     let viewerCtx = await context(viewerOptions)
     let shareCtx = await context(shareOptions)
+    let nodeVersionCtx = await context(nodeVersionOptions)
     let clientCtx = await context(clientOptions)
     await viewerCtx.watch()
     await shareCtx.watch()
+    await nodeVersionCtx.watch()
     await clientCtx.watch()
     console.log('[build] watching for changes...')
   } else {
     await Promise.all([
       build(viewerOptions),
       build(shareOptions),
+      build(nodeVersionOptions),
       build(clientOptions),
     ])
   }

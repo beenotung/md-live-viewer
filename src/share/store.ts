@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { unsupportedNodeMessage } from '../shared/node-version.ts'
 import { migrate } from './migrations.ts'
 
 /**
@@ -160,14 +161,16 @@ function versionFromRow(row: Row): FileVersionRow {
   }
 }
 
-/** `node:sqlite` is built in from Node 22; the viewer still supports 18. */
+/**
+ * `node:sqlite` exists from 22.5 but needs `--experimental-sqlite` until
+ * 22.13 / 23.4. The launcher checks this first; the fallback repeats the same
+ * line for anyone importing `dist/share.js` directly.
+ */
 async function loadSqlite(): Promise<typeof import('node:sqlite')> {
   try {
     return await import('node:sqlite')
   } catch {
-    throw new Error(
-      'md-share requires Node.js 22 or newer (node:sqlite is built in from 22)',
-    )
+    throw new Error(unsupportedNodeMessage(process.versions.node))
   }
 }
 
