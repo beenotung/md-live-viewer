@@ -739,10 +739,21 @@ function setupSelectionCopy() {
   document.addEventListener('selectionchange', update)
 }
 
+/** Tooltip for a relative link in a shared upload: there is nothing to open. */
+const NO_SIBLING_TITLE =
+  'This is a shared file: it has no sibling files, so a relative link cannot be opened.'
+
 /**
  * Rewrite relative image/link URLs so they load through the file server
  * instead of resolving against the viewer's own URL. Links to other markdown
  * files navigate inside the viewer; other files open as raw.
+ *
+ * Files mode is different: a shared upload is addressed by slug and has no
+ * siblings, so a relative URL has no path to resolve against. There, links go
+ * inert (the text stays, the navigation is dropped) and images keep the
+ * author's `src`, which the browser requests and gets a 404 for — the rest of
+ * the page still renders. Never route either through `/api/file` or `/raw/`:
+ * those would answer 404 and the failed load would replace the page.
  */
 function rewriteRelativeUrls() {
   let baseDir = currentFilePath
@@ -752,6 +763,10 @@ function rewriteRelativeUrls() {
   for (let image of content.querySelectorAll<HTMLImageElement>('img[src]')) {
     let value = image.getAttribute('src')
     if (!value || isAbsoluteUrl(value)) continue
+    if (pageMode === 'files') {
+      if (!image.title) image.title = NO_SIBLING_TITLE
+      continue
+    }
     let resolved = resolveRelative(baseDir, value)
     if (resolved) image.setAttribute('src', `/raw/${resolved}`)
   }
@@ -762,6 +777,12 @@ function rewriteRelativeUrls() {
     if (isAbsoluteUrl(value)) {
       anchor.setAttribute('target', '_blank')
       anchor.setAttribute('rel', 'noreferrer')
+      continue
+    }
+    if (pageMode === 'files') {
+      // Inert: no href means no navigation, no history entry and no `#` hash.
+      anchor.removeAttribute('href')
+      anchor.setAttribute('title', NO_SIBLING_TITLE)
       continue
     }
     let resolved = resolveRelative(baseDir, value)
