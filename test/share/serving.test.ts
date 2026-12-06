@@ -697,3 +697,133 @@ test('share /raw serves byte ranges without bypassing the key', async () => {
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('share recognises audio and video by extension when the upload declares no usable type', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Media'])
+  let secrets = {
+    adminKey: 'a_media_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    // A Buffer body makes fetch send no Content-Type at all, like `curl -T`.
+    let upload = async (
+      filename: string,
+      mime: string | null,
+      slug: string,
+      body: BodyInit,
+    ) => {
+      let headers: Record<string, string> = {
+        cookie,
+        'X-Filename': encodeURIComponent(filename),
+        'X-Slug': slug,
+      }
+      if (mime !== null) headers['Content-Type'] = mime
+      let response = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers,
+        body,
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as {
+        id: number
+        slug: string
+        viewer: string
+      }
+    }
+
+    let octets = 'application/octet-stream'
+
+    // the regression: curl -T song.m4a sends application/octet-stream
+    let m4a = await upload(
+      'mime-check.m4a',
+      octets,
+      'mime-m4a',
+      Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]),
+    )
+    assert.equal(m4a.viewer, 'audio')
+
+    // absent type is as unhelpful as application/octet-stream
+    let mp3 = await upload('track.mp3', null, 'mime-mp3', Buffer.alloc(32, 0x55))
+    assert.equal(mp3.viewer, 'audio')
+
+    let mp4 = await upload('clip.mp4', octets, 'mime-mp4', Buffer.alloc(32, 0x55))
+    assert.equal(mp4.viewer, 'video')
+
+    let webm = await upload('clip.webm', octets, 'mime-webm', Buffer.alloc(32, 0x55))
+    assert.equal(webm.viewer, 'video')
+
+    // raw bytes need a playable type, not octet-stream: the browser checks it
+    let rawM4a = await fetch(`${base}/raw/mime-m4a`, { headers: { cookie } })
+    assert.equal(rawM4a.status, 200)
+    assert.equal(rawM4a.headers.get('content-type'), 'audio/mp4')
+    assert.match(rawM4a.headers.get('content-disposition') ?? '', /^inline;/)
+
+    // active content must keep the byte probe and the containment headers
+    let html = await upload(
+      'page.html',
+      octets,
+      'mime-html',
+      Buffer.from('<!doctype html>\u0000<script>alert(1)</script>'),
+    )
+    assert.equal(html.viewer, 'download')
+    let rawHtml = await fetch(`${base}/raw/mime-html`, { headers: { cookie } })
+    assert.equal(rawHtml.status, 200)
+    assert.equal(rawHtml.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.match(rawHtml.headers.get('content-disposition') ?? '', /^attachment;/)
+
+    let svg = await upload(
+      'icon.svg',
+      octets,
+      'mime-svg',
+      Buffer.from('<svg xmlns="http://www.w3.org/2000/svg">\u0000</svg>'),
+    )
+    assert.notEqual(svg.viewer, 'image')
+    assert.equal(svg.viewer, 'download')
+    let rawSvg = await fetch(`${base}/raw/mime-svg`, { headers: { cookie } })
+    assert.equal(rawSvg.status, 200)
+    assert.equal(rawSvg.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.match(rawSvg.headers.get('content-disposition') ?? '', /^attachment;/)
+
+    // a real declared type still wins over the extension
+    let declared = await upload(
+      'clip-declared.mp4',
+      'text/plain',
+      'mime-declared',
+      Buffer.from('plain words'),
+    )
+    assert.equal(declared.viewer, 'text')
+    let declaredFile = (await (
+      await fetch(`${base}/api/files/mime-declared`, { headers: { cookie } })
+    ).json()) as { viewer: string; content?: string }
+    assert.equal(declaredFile.viewer, 'text')
+    assert.equal(declaredFile.content, 'plain words')
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
