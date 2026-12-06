@@ -2439,6 +2439,45 @@ export function createShareServer(
   })
 }
 
+export type BannerOptions = {
+  /** The address the server bound; null means every interface. */
+  host: string | null
+  port: number
+  dataDir: string
+  /** Printed after the program name; empty when the version is unknown. */
+  version: string
+}
+
+/** null, `0.0.0.0` and `::` all mean "bind every interface". */
+function isWildcardHost(
+  host: string | null,
+): host is null | '0.0.0.0' | '::' {
+  return host === null || host === '0.0.0.0' || host === '::'
+}
+
+function hostUrl(host: string, port: number): string {
+  let displayHost = host.includes(':') ? `[${host}]` : host
+  return `http://${displayHost}:${port}/`
+}
+
+/** The URL on the `url:` line: the bound host, or loopback for a wildcard. */
+function bannerUrl(host: string | null, port: number): string {
+  if (isWildcardHost(host)) return `http://localhost:${port}/`
+  return hostUrl(host, port)
+}
+
+/** Startup banner as plain lines. */
+export function formatBanner(options: BannerOptions): string[] {
+  let url = bannerUrl(options.host, options.port)
+  let lines = [
+    `md-share${options.version ? ` v${options.version}` : ''}`,
+    `  url:     ${url}`,
+    `  data:    ${options.dataDir}`,
+    'server ready.',
+  ]
+  return lines
+}
+
 export async function start(argv = process.argv.slice(2)): Promise<void> {
   let options: CliOptions
   try {
@@ -2542,25 +2581,17 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   let address = server.address()
   let port =
     typeof address === 'object' && address ? address.port : options.port
-  let displayHost = options.host && options.host !== '0.0.0.0' ? options.host : 'localhost'
-  let url = `http://${displayHost}:${port}/`
-
   console.log(
-    [
-      `md-share${PACKAGE_VERSION ? ` v${PACKAGE_VERSION}` : ''}`,
-      `  url:     ${url}`,
-      `  admin:   ${url}admin`,
-      `  data:    ${options.dataDir}`,
-      `  db:      ${path.join(options.dataDir, 'db.sqlite3')}`,
-      `  uploads: ${uploadsDir}`,
-      'server ready.',
-    ].join('\n'),
+    formatBanner({
+      host: options.host,
+      port,
+      dataDir: options.dataDir,
+      version: PACKAGE_VERSION,
+    }).join('\n'),
   )
   if (adminKey.created) {
     console.log(`admin key: ${adminKey.value}`)
     console.log(`  (generated ${adminKeyFile}, mode 0600)`)
-  } else {
-    console.log(`admin key: ${adminKeyFile} (0600)`)
   }
 
   let shutdown = () => {
