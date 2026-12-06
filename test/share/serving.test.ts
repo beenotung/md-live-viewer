@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { blobPath } from '../../src/share/blob.ts'
 import { createShareServer, parseShareArgs } from '../../src/share/server.ts'
 import { openStore } from '../../src/share/store.ts'
 
@@ -688,6 +689,87 @@ test('share /raw serves byte ranges without bypassing the key', async () => {
 
     let anonymous = await fetch(raw, { headers: { range: 'bytes=0-3' } })
     assert.equal(anonymous.status, 401)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share /raw answers 404 when the row exists but its blob is gone', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Lost blob'])
+  let secrets = {
+    adminKey: 'a_lost_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = async (slug: string, filename: string, body: string) => {
+      let response = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent(filename),
+          'X-Slug': slug,
+        },
+        body,
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as { id: number; slug: string }
+    }
+    let lost = await upload('lost', 'lost.txt', 'gone soon')
+    let kept = await upload('kept', 'kept.txt', 'kept!')
+
+    // Delete the payload but not the row: the same window as a row inserted
+    // before its atomic rename lands, or a purge that raced the request.
+    let version = store.getCurrentVersion(lost.id)
+    assert.ok(version, 'the upload must have a current version')
+    let blob = blobPath(path.join(dataDir, 'uploads'), version.id, version.filename)
+    assert.ok(fs.existsSync(blob), 'the upload must have written a blob')
+    fs.rmSync(blob)
+
+    let missing = await fetch(`${base}/raw/${lost.slug}`, { headers: { cookie } })
+    assert.equal(missing.status, 404)
+    assert.equal(await missing.text(), 'Not found')
+    assert.equal(store.getFileBySlug('lost')?.deleted_at, null)
+
+    // The same instance still serves the untouched blob, whole and ranged.
+    let healthy = await fetch(`${base}/raw/${kept.slug}`, { headers: { cookie } })
+    assert.equal(healthy.status, 200)
+    assert.equal(healthy.headers.get('content-length'), '5')
+    assert.equal(await healthy.text(), 'kept!')
+
+    let partial = await fetch(`${base}/raw/${kept.slug}`, {
+      headers: { cookie, range: 'bytes=1-3' },
+    })
+    assert.equal(partial.status, 206)
+    assert.equal(partial.headers.get('content-range'), 'bytes 1-3/5')
+    assert.equal(partial.headers.get('content-length'), '3')
+    assert.equal(await partial.text(), 'ept')
   } finally {
     store.close()
     await new Promise<void>(resolve => {

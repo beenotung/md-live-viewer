@@ -2319,19 +2319,24 @@ export function createShareServer(
         return
       }
       let blob = blobPath(uploadsDir, version.id, version.filename)
-      // The stream is opened before the headers so a missing blob can still
-      // answer 404; once they are out, a read error can only drop the socket.
+      // The blob is opened before the headers are written: the row can be
+      // inserted before the atomic rename lands, or the file can be purged in
+      // between, and only an unsent status can still answer 404. A failure
+      // after this point can only drop the socket.
       let stream = fs.createReadStream(
         blob,
         plan.status === 206 ? { start: plan.start, end: plan.end } : {},
       )
-      stream.on('error', () => {
-        if (response.headersSent) response.destroy()
-        else {
-          response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-          response.end('Not found')
-        }
-      })
+      try {
+        await once(stream, 'open')
+      } catch (error) {
+        stream.destroy()
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      stream.on('error', () => response.destroy())
       let headers: http.OutgoingHttpHeaders = {
         'Content-Type': active
           ? 'text/plain; charset=utf-8'
