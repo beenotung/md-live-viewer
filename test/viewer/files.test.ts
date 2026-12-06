@@ -40,7 +40,9 @@ test('listFiles finds markdown files and skips ignored directories', () => {
   fs.writeFileSync(path.join(root, '.git/y.md'), '# y')
 
   let files = listFiles(root)
-  assert.deepEqual(files, ['README.md', 'docs/guide.md'])
+  // Alphabetical collation: `docs/` before `README.md` (case is a tie-break,
+  // not the primary key, unlike code-point order).
+  assert.deepEqual(files, ['docs/guide.md', 'README.md'])
 
   let all = listFiles(root, { includeAllFiles: true })
   assert.ok(all.includes('docs/notes.txt'))

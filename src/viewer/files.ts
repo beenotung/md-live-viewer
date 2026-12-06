@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { compareNames } from '../shared/compare-names.ts'
 
 /** Directories that are noise for a markdown viewer and can be huge. */
 const IGNORED_DIRS = new Set([
@@ -77,7 +78,7 @@ export function listFiles(root: string, options: ListOptions = {}): string[] {
     }
   }
 
-  results.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  results.sort(compareNames)
   return results
 }
 
