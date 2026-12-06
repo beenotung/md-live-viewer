@@ -480,6 +480,37 @@ function validSlug(value: string): boolean {
   return /^[A-Za-z0-9_-]{1,64}$/.test(value)
 }
 
+/**
+ * Canonical media types by extension, for uploads whose declared type is
+ * useless. Only audio and video: active content must not be guessed here.
+ */
+const MEDIA_TYPES: Record<string, string> = {
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  wav: 'audio/wav',
+  flac: 'audio/flac',
+  weba: 'audio/webm',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  ogv: 'video/ogg',
+  mkv: 'video/x-matroska',
+}
+
+/** A declared type that carries no signal, so the extension may decide. */
+function isUnhelpfulMime(type: string): boolean {
+  return (
+    type === '' ||
+    type === 'application/octet-stream' ||
+    type === 'application/binary'
+  )
+}
+
 /** Which built-in viewer fits this payload; `other` means "let the bytes decide". */
 function viewerForMime(mime: string, filename: string): string {
   let type = mime.toLowerCase()
@@ -491,7 +522,24 @@ function viewerForMime(mime: string, filename: string): string {
   if (type.startsWith('image/') && type !== 'image/svg+xml') return 'image'
   if (type.startsWith('audio/')) return 'audio'
   if (type.startsWith('video/')) return 'video'
+  // A client that does not know the type (`curl -T song.m4a`) declares
+  // application/octet-stream, so fall back to the extension for media only.
+  // HTML/SVG/XML are deliberately excluded: they must keep landing on `other`,
+  // where the byte probe and the text/plain + attachment headers contain them,
+  // and a declared type still wins when it is a real one.
+  if (isUnhelpfulMime(type)) {
+    let media = MEDIA_TYPES[ext]
+    if (media) return media.startsWith('audio/') ? 'audio' : 'video'
+  }
   return 'other'
+}
+
+/** Content-Type for stored bytes: the declared one unless it says nothing. */
+function contentTypeFor(version: FileVersionRow): string {
+  if (!isUnhelpfulMime(version.mime_type.toLowerCase())) {
+    return version.mime_type
+  }
+  return MEDIA_TYPES[fileExtensionOf(version.filename)] || 'application/octet-stream'
 }
 
 /** Lower-case extension without the dot, or '' when there is none. */
@@ -2283,7 +2331,9 @@ export function createShareServer(
         }
       })
       let headers: http.OutgoingHttpHeaders = {
-        'Content-Type': active ? 'text/plain; charset=utf-8' : version.mime_type,
+        'Content-Type': active
+          ? 'text/plain; charset=utf-8'
+          : contentTypeFor(version),
         'Content-Length': plan.status === 206 ? plan.length : version.size,
         'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(version.filename)}`,
         'X-Content-Type-Options': 'nosniff',
