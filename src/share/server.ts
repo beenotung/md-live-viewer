@@ -1023,8 +1023,8 @@ function adminAppHtml(brand: string): string {
     </header>
     <main>
       <div id="drop" class="drop">
-        Drop a file here, or <label for="file"><u>choose a file</u></label>
-        <input id="file" type="file" hidden>
+        Drop one or more files here, or <label for="file"><u>choose files</u></label>
+        <input id="file" type="file" multiple hidden>
         <div id="progress" class="progress"></div>
       </div>
       <div id="uploadPanel" class="upload-panel" hidden>
@@ -1225,7 +1225,32 @@ function adminAppHtml(brand: string): string {
           uploadTitle.focus()
         }
 
-        function upload(file, meta) {
+        function shareLinkHtml(result) {
+          return '<a href="' + escapeText(result.share_url) + '" target="_blank" rel="noreferrer">' +
+            escapeText(result.share_url) + '</a> ' +
+            '<button type="button" data-copy="' + escapeText(result.share_url) + '">Copy</button>'
+        }
+
+        function pageLinkHtml(result) {
+          return '<a href="' + escapeText(result.url) + '" target="_blank" rel="noreferrer">' +
+            escapeText(result.url) + '</a> ' +
+            '<button type="button" data-copy="' + escapeText(result.url) + '">Copy</button>'
+        }
+
+        function failureText(xhr) {
+          var reason = ''
+          try {
+            var body = JSON.parse(xhr.responseText)
+            if (body && body.error) reason = String(body.error)
+          } catch (error) {
+            reason = String(xhr.responseText || '').slice(0, 200)
+          }
+          return xhr.status + ' ' + (reason || xhr.statusText || 'upload failed')
+        }
+
+        // One request, reported through callbacks so the single-file panel and
+        // the multi-file queue share it.
+        function sendUpload(file, meta, handlers) {
           var xhr = new XMLHttpRequest()
           xhr.open('POST', '/api/admin/files')
           xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
@@ -1238,45 +1263,125 @@ function adminAppHtml(brand: string): string {
           if (meta.view_key) xhr.setRequestHeader('X-View-Key', encodeURIComponent(meta.view_key))
           if (meta.edit_key) xhr.setRequestHeader('X-Edit-Key', encodeURIComponent(meta.edit_key))
           xhr.upload.onprogress = function (event) {
-            if (event.lengthComputable) {
-              progress.textContent = Math.round(event.loaded / event.total * 100) + '%'
+            if (event.lengthComputable && event.total > 0) {
+              handlers.onProgress(Math.round(event.loaded / event.total * 100))
             }
           }
           xhr.onload = function () {
-            progress.textContent = ''
             if (xhr.status !== 201) {
-              alert('Upload failed: ' + xhr.status + ' ' + xhr.responseText)
+              handlers.onResult({ error: failureText(xhr) })
               return
             }
-            var result = JSON.parse(xhr.responseText)
-            panel.hidden = true
-            pending = null
-            input.value = ''
-            links.innerHTML =
-              '<p>Share link: <a href="' + escapeText(result.share_url) + '" target="_blank" rel="noreferrer">' +
-                escapeText(result.share_url) + '</a> ' +
-                '<button type="button" data-copy="' + escapeText(result.share_url) + '">Copy</button></p>' +
-              '<p>Page (admin): <a href="' + escapeText(result.url) + '" target="_blank" rel="noreferrer">' +
-                escapeText(result.url) + '</a> ' +
-                '<button type="button" data-copy="' + escapeText(result.url) + '">Copy</button></p>'
-            load()
+            var result
+            try {
+              result = JSON.parse(xhr.responseText)
+            } catch (error) {
+              handlers.onResult({ error: xhr.status + ' unreadable response' })
+              return
+            }
+            handlers.onResult({ result: result })
           }
           xhr.onerror = function () {
-            progress.textContent = ''
-            alert('Upload failed')
+            handlers.onResult({ error: 'network error' })
           }
-          xhr.send(file)
+          try {
+            xhr.send(file)
+          } catch (error) {
+            handlers.onResult({ error: 'could not start the upload' })
+          }
         }
 
-        document.querySelector('#uploadStart').addEventListener('click', function () {
+        function uploadPending() {
           if (!pending) return
-          upload(pending, {
+          sendUpload(pending, {
             title: uploadTitle.value.trim(),
             slug: uploadSlug.value.trim(),
             view_key: uploadViewKey.value.trim(),
             edit_key: uploadEditKey.value.trim(),
+          }, {
+            onProgress: function (percent) {
+              progress.textContent = percent + '%'
+            },
+            onResult: function (outcome) {
+              progress.textContent = ''
+              if (outcome.error) {
+                alert('Upload failed: ' + outcome.error)
+                return
+              }
+              var result = outcome.result
+              panel.hidden = true
+              pending = null
+              input.value = ''
+              links.innerHTML =
+                '<p>Share link: ' + shareLinkHtml(result) + '</p>' +
+                '<p>Page (admin): ' + pageLinkHtml(result) + '</p>'
+              load()
+            },
           })
-        })
+        }
+
+        // Several files: no panel (a shared title makes no sense, and the slug
+        // must stay inferred so the server can add -2, -3), and one at a time
+        // because each upload is a streamed write of up to --max-upload.
+        var batchActive = false
+        function uploadBatch(files) {
+          var total = files.length
+          var results = []
+          batchActive = true
+          pending = null
+          panel.hidden = true
+          links.innerHTML = ''
+          function finish() {
+            links.innerHTML = results
+              .map(function (item) {
+                if (item.error) {
+                  return '<p class="error">' + escapeText(item.name) +
+                    ' failed (' + escapeText(item.error) + ')</p>'
+                }
+                return '<p>' + escapeText(item.name) + ': ' +
+                  shareLinkHtml(item.result) + '</p>'
+              })
+              .join('')
+            progress.textContent = ''
+            input.value = ''
+            batchActive = false
+            load()
+          }
+          function next(index) {
+            if (index >= total) {
+              finish()
+              return
+            }
+            var file = files[index]
+            var label = 'Uploading ' + (index + 1) + ' of ' + total + ': ' + file.name
+            progress.textContent = label
+            sendUpload(file, {}, {
+              onProgress: function (percent) {
+                progress.textContent = label + ' \u2014 ' + percent + '%'
+              },
+              onResult: function (outcome) {
+                results.push({
+                  name: file.name,
+                  result: outcome.result,
+                  error: outcome.error,
+                })
+                next(index + 1)
+              },
+            })
+          }
+          next(0)
+        }
+
+        function chooseFiles(files) {
+          if (!files || !files.length || batchActive) return
+          if (files.length === 1) {
+            chooseFile(files[0])
+            return
+          }
+          uploadBatch(files)
+        }
+
+        document.querySelector('#uploadStart').addEventListener('click', uploadPending)
         document.querySelector('#uploadCancel').addEventListener('click', function () {
           pending = null
           panel.hidden = true
@@ -1292,12 +1397,10 @@ function adminAppHtml(brand: string): string {
         drop.addEventListener('drop', function (event) {
           event.preventDefault()
           drop.classList.remove('over')
-          var file = event.dataTransfer.files[0]
-          if (file) chooseFile(file)
+          chooseFiles(event.dataTransfer.files)
         })
         input.addEventListener('change', function () {
-          var file = input.files[0]
-          if (file) chooseFile(file)
+          chooseFiles(input.files)
         })
         links.addEventListener('click', function (event) {
           var target = event.target.closest('[data-copy]')

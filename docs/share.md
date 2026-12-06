@@ -36,6 +36,8 @@ admin key: a_x1Y2...
 
 On `/admin`, drop a file on the page (or choose one), set a title or slug if you want, and upload it. The file page then offers a view link and an edit link.
 
+Drop or choose several files at once and each becomes its own file — the title/slug panel is skipped, every slug is inferred (so a collision gets `-2`, `-3`), and every file gets fresh keys. They upload one after another, and the results list each link; a file that fails (`413` too large, a network drop) is reported under its own name and the rest still upload.
+
 The **view key** is the read-only link: whoever has it can read that file and its versions, nothing else. The **edit key** can also upload a new version, retitle, delete the file, delete and restore versions, and rotate either key.
 
 Send the view link to readers. The edit link is a management credential — anyone holding it can replace or delete what you shared — so keep it for a collaborator and never paste it into a chat room or a public channel.

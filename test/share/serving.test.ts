@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import vm from 'node:vm'
 import { blobPath } from '../../src/share/blob.ts'
 import { createShareServer, parseShareArgs } from '../../src/share/server.ts'
 import { openStore } from '../../src/share/store.ts'
@@ -81,7 +82,25 @@ test('share server serves the admin shell and file page', async () => {
 
     let app = await fetch(`${base}/admin`, { headers: { cookie } })
     assert.equal(app.status, 200)
-    assert.match(await app.text(), /Drop a file here/)
+    let appHtml = await app.text()
+    // The drop area takes several files, and the batch path uploads them one
+    // at a time through the same request helper as the single-file panel.
+    assert.match(appHtml, /id="file"[^>]*\bmultiple\b/)
+    assert.match(appHtml, /function chooseFiles/)
+    assert.match(appHtml, /function uploadBatch/)
+    assert.match(appHtml, /function sendUpload/)
+    assert.match(appHtml, /Drop one or more files here/)
+    assert.match(appHtml, /id="uploadPanel"/)
+    assert.match(appHtml, /function chooseFile/)
+    assert.match(appHtml, /function uploadPending/)
+    // The app script is a template string, so tsc never parses it: a syntax
+    // slip in the batch code would leave the page dead with the suite green.
+    let appScript = [...appHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].find(
+      (match) => match[1].includes('function uploadBatch'),
+    )
+    assert.ok(appScript, 'the admin page should carry the upload script')
+    let scriptSource: string = appScript[1]
+    assert.doesNotThrow(() => new vm.Script(scriptSource))
 
     let files = await fetch(`${base}/api/admin/files`, { headers: { cookie } })
     assert.equal(files.status, 200)
