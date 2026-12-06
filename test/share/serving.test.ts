@@ -791,6 +791,112 @@ test('share /raw sends a strong ETag per version, and answers 304', async () => 
   }
 })
 
+test('share /raw answers a stale If-Range with the whole new version', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'If-Range'])
+  let secrets = {
+    adminKey: 'a_ifrange_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('resume.txt'),
+        'X-Slug': 'resume',
+      },
+      body: 'first version',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+    let old = (await fetch(`${base}/raw/resume`, { headers: { cookie } }))
+      .headers.get('etag')!
+    assert.match(old, /^"v\d+"$/)
+
+    // A new upload of the same slug: the bytes behind the URL changed.
+    let versionUpload = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent('resume.txt'),
+          'X-Expected-Version': '1',
+        },
+        body: 'second version, longer',
+      },
+    )
+    assert.equal(versionUpload.status, 200)
+    let current = 'second version, longer'
+    let fresh = (await fetch(`${base}/raw/resume`, { headers: { cookie } }))
+      .headers.get('etag')!
+    assert.notEqual(fresh, old)
+
+    // The current validator honours the range.
+    let matched = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, range: 'bytes=0-5', 'if-range': fresh },
+    })
+    assert.equal(matched.status, 206)
+    assert.equal(matched.headers.get('content-range'), `bytes 0-5/${current.length}`)
+    assert.equal(matched.headers.get('content-length'), '6')
+    assert.equal(await matched.text(), 'second')
+
+    // The validator from before the upload must not splice: whole body, 200.
+    let stale = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, range: 'bytes=0-5', 'if-range': old },
+    })
+    assert.equal(stale.status, 200)
+    assert.equal(stale.headers.get('content-range'), null)
+    assert.equal(stale.headers.get('content-length'), String(current.length))
+    assert.equal(await stale.text(), current)
+
+    // A stale validator wins over an unsatisfiable range too: 200, not 416.
+    let unsatisfiable = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, range: 'bytes=999999-', 'if-range': old },
+    })
+    assert.equal(unsatisfiable.status, 200)
+    assert.equal(unsatisfiable.headers.get('content-range'), null)
+    assert.equal(await unsatisfiable.text(), current)
+
+    // Without a Range, If-Range is meaningless and changes nothing.
+    let plain = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, 'if-range': old },
+    })
+    assert.equal(plain.status, 200)
+    assert.equal(await plain.text(), current)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('share /raw answers 404 when the row exists but its blob is gone', async () => {
   let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
   let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Lost blob'])

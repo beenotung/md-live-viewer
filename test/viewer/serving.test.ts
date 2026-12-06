@@ -380,6 +380,69 @@ test('HEAD mirrors GET, including range headers, with no body', async () => {
   })
 })
 
+test('an If-Range matching the ETag keeps the range', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url }) => {
+    let full = await request(`${url}raw/ten.txt`)
+    let etag = full.headers['etag']
+    assert.ok(etag, 'expected an ETag')
+
+    let response = await request(`${url}raw/ten.txt`, {
+      range: 'bytes=2-5',
+      'if-range': etag,
+    })
+    assert.equal(response.status, 206)
+    assert.equal(response.headers['content-range'], 'bytes 2-5/10')
+    assert.equal(response.headers['content-length'], '4')
+    assert.equal(response.body.toString(), 'cdef')
+  })
+})
+
+test('a stale If-Range ignores the range and sends the whole changed file', async () => {
+  await withServer({ 'ten.txt': 'abcdefghij' }, async ({ url, root }) => {
+    let first = await request(`${url}raw/ten.txt`)
+    let stale = first.headers['etag']
+    assert.ok(stale, 'expected an ETag')
+
+    // A newer, longer version, as an editor or an upload would produce.
+    let changed = 'ABCDEFGHIJKLMNOP'
+    let filePath = path.join(root, 'ten.txt')
+    fs.writeFileSync(filePath, changed)
+    let future = new Date(Date.now() + 2000)
+    fs.utimesSync(filePath, future, future)
+
+    let spliced = await request(`${url}raw/ten.txt`, {
+      range: 'bytes=2-',
+      'if-range': stale,
+    })
+    assert.equal(spliced.status, 200)
+    assert.equal(spliced.headers['content-range'], undefined)
+    assert.equal(spliced.headers['content-length'], String(changed.length))
+    assert.equal(spliced.body.toString(), changed)
+
+    // The stale validator must beat the range check: no 416 either.
+    let unsatisfiable = await request(`${url}raw/ten.txt`, {
+      range: 'bytes=999-',
+      'if-range': stale,
+    })
+    assert.equal(unsatisfiable.status, 200)
+    assert.equal(unsatisfiable.headers['content-range'], undefined)
+    assert.equal(unsatisfiable.body.toString(), changed)
+
+    // Without a Range, If-Range is meaningless and changes nothing.
+    let plain = await request(`${url}raw/ten.txt`, { 'if-range': stale })
+    assert.equal(plain.status, 200)
+    assert.equal(plain.body.toString(), changed)
+
+    // The new ETag still works for a resume.
+    let fresh = await request(`${url}raw/ten.txt`, {
+      range: 'bytes=0-3',
+      'if-range': spliced.headers['etag'] as string,
+    })
+    assert.equal(fresh.status, 206)
+    assert.equal(fresh.body.toString(), 'ABCD')
+  })
+})
+
 test('a file the viewer cannot open is a 500, and the viewer keeps serving', async () => {
   await withServer(
     { 'locked.txt': 'secret', 'ten.txt': 'abcdefghij' },

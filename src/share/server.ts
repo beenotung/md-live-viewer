@@ -13,7 +13,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
 import { planByteRange } from '../shared/byte-range.ts'
-import { matchesETag } from '../shared/etag.ts'
+import { ifRangeMatches, matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import {
   answerRequestError,
@@ -2322,7 +2322,15 @@ export function createShareServer(
         response.end()
         return
       }
-      let plan = planByteRange(request.headers.range, version.size)
+      let plan = planByteRange(
+        // `If-Range` is resolved before the range is planned, so a stale
+        // validator turns even an unsatisfiable range into a full `200`, never
+        // a `416` of the new bytes.
+        ifRangeMatches(request.headers['if-range'], etag)
+          ? request.headers.range
+          : undefined,
+        version.size,
+      )
       if (plan.status === 416) {
         response.writeHead(416, {
           'Accept-Ranges': 'bytes',

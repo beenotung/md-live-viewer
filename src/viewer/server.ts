@@ -12,7 +12,7 @@ import {
   gzipSync,
 } from 'node:zlib'
 import { planByteRange } from '../shared/byte-range.ts'
-import { matchesETag } from '../shared/etag.ts'
+import { ifRangeMatches, matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import {
   answerRequestError,
@@ -541,7 +541,17 @@ async function sendFile(
     CONTENT_TYPES[path.extname(filePath).toLowerCase()] ??
     'application/octet-stream'
   let version = fileVersion(stats)
-  let plan = planByteRange(request.headers.range, stats.size)
+  // A range always selects the unencoded bytes, so the validator a resuming
+  // client echoes is the identity ETag. `If-Range` is resolved before the
+  // range is planned: a stale validator must produce a full `200`, not a
+  // `416` of the changed file.
+  let identityEtag = `"${version}"`
+  let plan = planByteRange(
+    ifRangeMatches(request.headers['if-range'], identityEtag)
+      ? request.headers.range
+      : undefined,
+    stats.size,
+  )
   // A range counts bytes of the unencoded file, so compression is skipped for
   // it. That also keeps the identity ETag valid for the slice.
   let compressible =
