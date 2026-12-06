@@ -2360,10 +2360,21 @@ function showKeyPrompt() {
         body: 'key=' + encodeURIComponent(key),
       })
       if (!response.ok) {
-        error.textContent =
-          response.status === 410
-            ? 'This access key has expired.'
-            : 'Wrong access key.'
+        // A rate-limited attempt is not a wrong key, so it keeps its own text
+        // (the same wording the server's own login page uses).
+        if (response.status === 429) {
+          error.textContent = 'Too many wrong keys. Try again later.'
+          return
+        }
+        // Surface the server's reason ("Link not found.", "This link has
+        // expired.") instead of claiming every failure is a wrong key.
+        let detail = ''
+        try {
+          detail = ((await response.json()) as { error?: string }).error ?? ''
+        } catch {
+          // body was not JSON
+        }
+        error.textContent = detail || 'Wrong access key.'
         return
       }
       let data = (await response.json()) as { slug?: string; admin?: boolean }
