@@ -1,10 +1,16 @@
+import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 
 /**
- * Forward-only migrations, tracked with `PRAGMA user_version`.
+ * Forward-only migrations, recorded in `schema_migration` and mirrored into
+ * `PRAGMA user_version` for old databases and for the newer-build guard.
  *
  * Rules:
  * - never edit a migration that has shipped — append version N+1;
+ * - every migration has a stable slug, so two branches cannot silently claim
+ *   the same position: the ledger catches a different slug at the same seq;
+ * - the schema after each step is fingerprinted, so an edited migration is
+ *   caught on the next open instead of drifting quietly;
  * - the whole run is one `BEGIN IMMEDIATE`, so a crash rolls back;
  * - a database newer than this build refuses to start (an old binary must not
  *   write a schema it does not understand).
@@ -12,12 +18,14 @@ import type { DatabaseSync } from 'node:sqlite'
 
 export type Migration = {
   version: number
+  id: string
   up: (db: DatabaseSync) => void
 }
 
 export const MIGRATIONS: Migration[] = [
   {
     version: 1,
+    id: 'initial-schema',
     /**
      * `file_version.id` is the blob name (`<uploads>/<id groups>.<ext>`), so it
      * carries AUTOINCREMENT: an id must never be reused after a purge, or a new
@@ -57,6 +65,7 @@ export const MIGRATIONS: Migration[] = [
   },
   {
     version: 2,
+    id: 'denormalise-current-version',
     /**
      * `file.current_version` is the version *number* of the live version, so
      * the admin list can join one row per file instead of scanning every
@@ -86,6 +95,215 @@ export function userVersion(db: DatabaseSync): number {
   return row ? Number(row.user_version) : 0
 }
 
+type SqlObject = {
+  type: string
+  name: string
+  sql: string | null
+}
+
+type LedgerRow = {
+  seq: number
+  id: string
+  fingerprint: string | null
+  applied_at: string
+}
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function quoteIdentifier(name: string): string {
+  return '"' + name.replaceAll('"', '""') + '"'
+}
+
+function schemaObjects(db: DatabaseSync): SqlObject[] {
+  let rows = db
+    .prepare(/* sql */ `SELECT type, name, sql FROM sqlite_master`)
+    .all() as unknown as SqlObject[]
+  return rows
+    .filter(row => !row.name.startsWith('sqlite_'))
+    .sort(
+      (a, b) => compareText(a.type, b.type) || compareText(a.name, b.name),
+    )
+}
+
+/**
+ * A description of the schema derived from pragmas, not from the stored
+ * `sqlite_master.sql` text. The stored text is verbatim (and `ALTER TABLE`
+ * appends to it and re-quotes the table name), so reformatting or squashing a
+ * migration would produce a false alarm.
+ */
+export function canonicalSchema(db: DatabaseSync): string {
+  let objects = schemaObjects(db)
+  let lines: string[] = []
+
+  for (let object of objects) {
+    if (object.type !== 'table') continue
+    lines.push(`table ${object.name}`)
+
+    let columns = db
+      .prepare(`PRAGMA table_info(${quoteIdentifier(object.name)})`)
+      .all() as unknown as {
+      cid: number
+      name: string
+      type: string
+      notnull: number
+      dflt_value: string | null
+      pk: number
+    }[]
+    for (let column of columns) {
+      lines.push(
+        `  column ${column.cid} ${column.name} ${column.type} notnull=${column.notnull} default=${JSON.stringify(column.dflt_value)} pk=${column.pk}`,
+      )
+    }
+
+    let foreignKeys = db
+      .prepare(`PRAGMA foreign_key_list(${quoteIdentifier(object.name)})`)
+      .all() as unknown as {
+      id: number
+      seq: number
+      table: string
+      from: string
+      to: string | null
+      on_update: string
+      on_delete: string
+    }[]
+    foreignKeys.sort((a, b) => a.id - b.id || a.seq - b.seq)
+    for (let foreignKey of foreignKeys) {
+      lines.push(
+        `  foreign-key ${foreignKey.id}.${foreignKey.seq} ${foreignKey.from} -> ${foreignKey.table}.${foreignKey.to} on-update=${foreignKey.on_update} on-delete=${foreignKey.on_delete}`,
+      )
+    }
+
+    let indexes = db
+      .prepare(`PRAGMA index_list(${quoteIdentifier(object.name)})`)
+      .all() as unknown as {
+      seq: number
+      name: string
+      unique: number
+      origin: string
+    }[]
+    indexes.sort((a, b) => compareText(a.name, b.name))
+    for (let index of indexes) {
+      let indexColumns = db
+        .prepare(`PRAGMA index_info(${quoteIdentifier(index.name)})`)
+        .all() as unknown as { seqno: number; cid: number; name: string | null }[]
+      indexColumns.sort((a, b) => a.seqno - b.seqno)
+      let columnNames = indexColumns
+        .map(column => column.name ?? `<expression ${column.cid}>`)
+        .join(', ')
+      lines.push(
+        `  index ${index.name} unique=${index.unique} origin=${index.origin} columns=${columnNames}`,
+      )
+    }
+  }
+
+  for (let object of objects) {
+    if (object.type !== 'view' && object.type !== 'trigger') continue
+    let body = (object.sql ?? '').replace(/\s+/g, ' ').trim()
+    lines.push(`${object.type} ${object.name} ${body}`)
+  }
+
+  return lines.join('\n')
+}
+
+export function schemaFingerprint(db: DatabaseSync): string {
+  return createHash('sha256').update(canonicalSchema(db)).digest('hex')
+}
+
+function createLedger(db: DatabaseSync): void {
+  db.exec(/* sql */ `
+    CREATE TABLE IF NOT EXISTS schema_migration (
+      seq         INTEGER PRIMARY KEY,
+      id          TEXT NOT NULL UNIQUE,
+      fingerprint TEXT,
+      applied_at  TEXT NOT NULL
+    )
+  `)
+}
+
+function readLedger(db: DatabaseSync): LedgerRow[] {
+  return db
+    .prepare(
+      /* sql */ `SELECT seq, id, fingerprint, applied_at
+         FROM schema_migration ORDER BY seq`,
+    )
+    .all() as unknown as LedgerRow[]
+}
+
+/**
+ * An existing database has no ledger, and its intermediate schemas are gone.
+ * Record one row per migration `user_version` says has run; only the top row
+ * can be checked against the current schema, so the rest stay NULL
+ * ("adopted, unverified") and must not be treated as a mismatch.
+ */
+function backfillLedger(
+  db: DatabaseSync,
+  currentVersion: number,
+  appliedAt: string,
+): void {
+  let topFingerprint = schemaFingerprint(db)
+  let applied = MIGRATIONS.map((migration, index) => ({
+    migration,
+    seq: index + 1,
+  })).filter(entry => entry.migration.version <= currentVersion)
+
+  let insert = db.prepare(
+    /* sql */ `INSERT INTO schema_migration (seq, id, fingerprint, applied_at)
+       VALUES (?, ?, ?, ?)`,
+  )
+  for (let index = 0; index < applied.length; index++) {
+    let entry = applied[index]
+    let isTop = index === applied.length - 1
+    insert.run(
+      entry.seq,
+      entry.migration.id,
+      isTop ? topFingerprint : null,
+      appliedAt,
+    )
+  }
+}
+
+function dumpSchemaSql(db: DatabaseSync): void {
+  for (let object of schemaObjects(db)) {
+    if (!object.sql) continue
+    console.error(`-- ${object.type} ${object.name}`)
+    console.error(`${object.sql};`)
+  }
+}
+
+function verifyLedger(db: DatabaseSync, rows: LedgerRow[]): void {
+  for (let index = 0; index < rows.length; index++) {
+    let row = rows[index]
+    let expected = MIGRATIONS[index]
+    if (row.seq !== index + 1) {
+      throw new Error(
+        `schema_migration is missing version ${index + 1}; the next row is "${row.id}" at version ${row.seq}`,
+      )
+    }
+    if (!expected) {
+      throw new Error(
+        `schema_migration records "${row.id}" at version ${row.seq}, but this build has no such migration`,
+      )
+    }
+    if (row.id !== expected.id) {
+      throw new Error(
+        `schema_migration records "${row.id}" at version ${row.seq}, but this build expects "${expected.id}" at version ${expected.version}`,
+      )
+    }
+  }
+
+  let top = rows[rows.length - 1]
+  if (!top || !top.fingerprint) return
+  let actual = schemaFingerprint(db)
+  if (top.fingerprint === actual) return
+
+  dumpSchemaSql(db)
+  throw new Error(
+    `schema fingerprint for "${top.id}" at version ${top.seq} does not match the current schema (stored ${top.fingerprint}, current ${actual}); a migration may have been edited after it ran`,
+  )
+}
+
 export function migrate(db: DatabaseSync): void {
   // Per-connection settings: `foreign_keys` is not persisted in the file.
   db.exec('PRAGMA foreign_keys = ON')
@@ -100,11 +318,34 @@ export function migrate(db: DatabaseSync): void {
         `database is v${current}, this build supports v${LATEST_VERSION}`,
       )
     }
-    for (let migration of MIGRATIONS) {
-      if (migration.version <= current) continue
-      migration.up(db)
-      db.exec(`PRAGMA user_version = ${migration.version}`)
+
+    createLedger(db)
+    let rows = readLedger(db)
+    if (rows.length === 0 && current > 0) {
+      backfillLedger(db, current, new Date().toISOString())
+      rows = readLedger(db)
     }
+    verifyLedger(db, rows)
+
+    let appliedSeq = rows.length
+    let insert = db.prepare(
+      /* sql */ `INSERT INTO schema_migration (seq, id, fingerprint, applied_at)
+         VALUES (?, ?, ?, ?)`,
+    )
+    for (let index = appliedSeq; index < MIGRATIONS.length; index++) {
+      let migration = MIGRATIONS[index]
+      migration.up(db)
+      appliedSeq = index + 1
+      insert.run(
+        appliedSeq,
+        migration.id,
+        schemaFingerprint(db),
+        new Date().toISOString(),
+      )
+      db.exec(`PRAGMA user_version = ${appliedSeq}`)
+    }
+    db.exec(`PRAGMA user_version = ${appliedSeq}`)
+
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
