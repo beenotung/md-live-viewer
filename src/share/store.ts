@@ -28,6 +28,10 @@ export type FileVersionRow = {
   size: number
   title: string
   mime_type: string
+  /** Lines this version added over its predecessor; null when not computed. */
+  lines_added: number | null
+  /** Lines this version removed from its predecessor; null when not computed. */
+  lines_removed: number | null
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -56,6 +60,9 @@ export type NewVersion = {
   size: number
   title: string
   mime_type: string
+  /** Diff against the predecessor, when the upload path could compute it. */
+  lines_added?: number | null
+  lines_removed?: number | null
   now: string
 }
 
@@ -129,6 +136,10 @@ function text(value: unknown): string | null {
   return value === null || value === undefined ? null : String(value)
 }
 
+function numberOrNull(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value)
+}
+
 function fileFromRow(row: Row): FileRow {
   return {
     id: Number(row.id),
@@ -155,6 +166,8 @@ function versionFromRow(row: Row): FileVersionRow {
     size: Number(row.size),
     title: String(row.title),
     mime_type: String(row.mime_type),
+    lines_added: numberOrNull(row.lines_added),
+    lines_removed: numberOrNull(row.lines_removed),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     deleted_at: text(row.deleted_at),
@@ -290,8 +303,8 @@ export async function openStore(options: StoreOptions): Promise<Store> {
         .prepare(
           /* sql */ `INSERT INTO file_version (
              file_id, version, filename, size, title, mime_type,
-             created_at, updated_at
-           ) VALUES (?, 1, ?, ?, ?, ?, ?, ?)`,
+             lines_added, lines_removed, created_at, updated_at
+           ) VALUES (?, 1, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
         )
         .run(
           file_id,
@@ -339,8 +352,8 @@ export async function openStore(options: StoreOptions): Promise<Store> {
         .prepare(
           /* sql */ `INSERT INTO file_version (
              file_id, version, filename, size, title, mime_type,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+             lines_added, lines_removed, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           input.file_id,
@@ -349,6 +362,8 @@ export async function openStore(options: StoreOptions): Promise<Store> {
           input.version.size,
           input.version.title,
           input.version.mime_type,
+          input.version.lines_added ?? null,
+          input.version.lines_removed ?? null,
           input.version.now,
           input.version.now,
         )

@@ -84,6 +84,22 @@ export const MIGRATIONS: Migration[] = [
       `)
     },
   },
+  {
+    version: 3,
+    id: 'add-version-line-counts',
+    /**
+     * Line counts for the step each version introduced, so the version list
+     * can show a badge without downloading two payloads per row. Nullable:
+     * versions uploaded before this migration have no counts, and binary,
+     * oversized or first versions never will.
+     */
+    up(db) {
+      db.exec(/* sql */ `
+        ALTER TABLE file_version ADD COLUMN lines_added INTEGER;
+        ALTER TABLE file_version ADD COLUMN lines_removed INTEGER;
+      `)
+    },
+  },
 ]
 
 export const LATEST_VERSION =
