@@ -2502,6 +2502,13 @@ type VersionRow = {
   viewer: SharedFile['viewer']
 }
 
+/** The other side of a comparison: the live version or a numbered one. */
+type CompareTarget = 'current' | number
+
+function isTextVersion(row: VersionRow): boolean {
+  return row.viewer === 'text' || row.viewer === 'markdown'
+}
+
 /** Auto picks split on a wide screen; the other two are explicit overrides. */
 type CompareLayout = 'auto' | 'unified' | 'split'
 
@@ -2517,9 +2524,13 @@ async function fetchSharedFileVersion(
   file: SharedFile,
   share_key: string | null,
   version: number | null,
+  options: { allowDeleted?: boolean } = {},
 ): Promise<SharedFile> {
   let url = `/api/files/${encodeURIComponent(file.slug)}`
-  if (version !== null) url += `?version=${version}`
+  if (version !== null) {
+    url += `?version=${version}`
+    if (options.allowDeleted) url += '&allow_deleted=1'
+  }
   let response = await fetch(url, {
     headers: share_key ? { 'X-Page-Key': share_key } : {},
   })
@@ -2549,13 +2560,14 @@ async function liveSourceText(
 }
 
 /**
- * Compare a version's raw text against the live version's. The panel is a
- * source-line diff on purpose: diffing rendered HTML breaks on tables, fences
- * and math, and the reader wants to see what changed in the Markdown. Every
- * line goes in through `textContent` — this renders untrusted text.
+ * Compare any two versions of the shared file. The panel is a source-line
+ * diff on purpose: diffing rendered HTML breaks on tables, fences and math,
+ * and the reader wants the Markdown source. Every line goes in through
+ * `textContent` — this renders untrusted text.
  *
- * The default direction answers "what changed since this version"; the swap
- * answers "what would restoring it remove". The swap is per-view, not a
+ * The base is the row that was clicked; the picker chooses the other side
+ * (current first, then every other version newest first). The swap flips the
+ * pair's orientation without changing the chosen pair. It is per-view, not a
  * preference: it is a question asked about this comparison, not a setting.
  */
 function setupComparePanel(options: {
@@ -2567,6 +2579,9 @@ function setupComparePanel(options: {
   let counts = document.querySelector<HTMLElement>('#compareCounts')
   let body = document.querySelector<HTMLElement>('#compareBody')
   let close = document.querySelector<HTMLButtonElement>('#compareClose')
+  let baseLabel = document.querySelector<HTMLElement>('#compareBase')
+  let targetPicker =
+    document.querySelector<HTMLSelectElement>('#compareTarget')
   let deleteToggle =
     document.querySelector<HTMLButtonElement>('#compareDeleteToggle')
   let directionButton =
@@ -2581,6 +2596,8 @@ function setupComparePanel(options: {
     !counts ||
     !body ||
     !close ||
+    !baseLabel ||
+    !targetPicker ||
     !deleteToggle ||
     !directionButton ||
     !layoutAuto ||
@@ -2595,10 +2612,12 @@ function setupComparePanel(options: {
   let layoutMode = readCompareLayout()
   let renderedLayout: 'unified' | 'split' | null = null
   let direction: 'forward' | 'reverse' = 'forward'
-  let versionNumber: number | null = null
-  let versionText: string | null = null
-  let liveText: string | null = null
+  let baseVersion: number | null = null
+  let target: CompareTarget | null = null
+  let baseText: string | null = null
+  let targetText: string | null = null
   let diff: LineDiff | null = null
+  let loadToken = 0
 
   close.addEventListener('click', () => (panel!.hidden = true))
 
@@ -2622,21 +2641,31 @@ function setupComparePanel(options: {
     renderDiff()
   })
 
+  function targetLabel(chosen: CompareTarget | null): string {
+    if (chosen === null) return 'selected'
+    return chosen === 'current' ? 'current' : `v${chosen}`
+  }
+
+  /** The two column labels in the order the diff is rendered. */
+  function pairLabels(): [string, string] {
+    if (baseVersion === null || target === null) return ['old', 'new']
+    return direction === 'forward'
+      ? [`v${baseVersion}`, targetLabel(target)]
+      : [targetLabel(target), `v${baseVersion}`]
+  }
+
   function applyDirection() {
-    directionButton!.hidden = versionNumber === null
-    if (versionNumber === null) return
+    directionButton!.hidden = baseVersion === null || target === null
+    if (baseVersion === null || target === null) return
     directionButton!.textContent =
       direction === 'forward'
-        ? `Switch to current → v${versionNumber}`
-        : `Switch to v${versionNumber} → current`
-    directionButton!.title =
-      direction === 'forward'
-        ? 'Show what restoring this version would remove'
-        : 'Show what changed since this version'
+        ? `Switch to ${targetLabel(target)} → v${baseVersion}`
+        : `Switch to v${baseVersion} → ${targetLabel(target)}`
+    directionButton!.title = 'Swap the two sides of this comparison'
   }
 
   directionButton.addEventListener('click', () => {
-    if (versionNumber === null) return
+    if (baseVersion === null || target === null) return
     direction = direction === 'forward' ? 'reverse' : 'forward'
     applyDirection()
     rebuildDiff()
@@ -2673,6 +2702,58 @@ function setupComparePanel(options: {
   window.addEventListener('resize', () => {
     applyLayout()
     if (diff && effectiveLayout() !== renderedLayout) renderDiff()
+  })
+
+  /**
+   * Fill the picker: Current pinned first, then every other version in the
+   * list's newest-first order, excluding the base. A non-text version stays
+   * visible but disabled with the reason, so its absence is explained rather
+   * than silent.
+   */
+  function fillTargetPicker(
+    base: VersionRow,
+    versions: VersionRow[],
+  ): CompareTarget | null {
+    let current = versions.find(row => row.current)
+    let choices: { value: string; label: string; disabled: boolean }[] = []
+    if (current && current.version !== base.version) {
+      let text = isTextVersion(current)
+      choices.push({
+        value: 'current',
+        label: text ? 'Current' : 'Current (binary)',
+        disabled: !text,
+      })
+    }
+    for (let row of versions) {
+      if (row.version === base.version || row.current) continue
+      let text = isTextVersion(row)
+      let label = `v${row.version}`
+      if (row.deleted) label += ' (deleted)'
+      if (!text) label += ' (binary)'
+      choices.push({ value: String(row.version), label, disabled: !text })
+    }
+    targetPicker!.replaceChildren(
+      ...choices.map(choice => {
+        let option = document.createElement('option')
+        option.value = choice.value
+        option.textContent = choice.label
+        option.disabled = choice.disabled
+        return option
+      }),
+    )
+    let first = choices.find(choice => !choice.disabled)
+    if (!first) return null
+    return first.value === 'current' ? 'current' : Number(first.value)
+  }
+
+  targetPicker.addEventListener('change', () => {
+    if (baseVersion === null) return
+    let value = targetPicker!.value
+    if (!value) return
+    let chosen: CompareTarget =
+      value === 'current' ? 'current' : Number(value)
+    if (chosen === target) return
+    void loadPair(baseVersion, chosen)
   })
 
   function empty(message: string) {
@@ -2755,10 +2836,6 @@ function setupComparePanel(options: {
     return nodes
   }
 
-  function versionLabel(): string {
-    return versionNumber === null ? 'selected' : `v${versionNumber}`
-  }
-
   function splitCell(
     row: DiffLine,
     kind: DiffLine['kind'],
@@ -2796,10 +2873,7 @@ function setupComparePanel(options: {
   function splitRows(rows: DiffRow[]): HTMLElement[] {
     let columns = document.createElement('div')
     columns.className = 'diff-columns'
-    let labels =
-      direction === 'forward'
-        ? [versionLabel(), 'current']
-        : ['current', versionLabel()]
+    let labels = pairLabels()
     for (let label of labels) {
       let span = document.createElement('span')
       span.textContent = label
@@ -2872,18 +2946,21 @@ function setupComparePanel(options: {
     )
   }
 
-  /** Recompute from the cached texts; used by the direction swap and toggle. */
+  /** Recompute the diff from the cached texts for the chosen direction. */
   function rebuildDiff() {
-    if (versionNumber === null || versionText === null || liveText === null) {
+    if (
+      baseVersion === null ||
+      target === null ||
+      baseText === null ||
+      targetText === null
+    ) {
       return
     }
-    let before = direction === 'forward' ? versionText : liveText
-    let after = direction === 'forward' ? liveText : versionText
+    let before = direction === 'forward' ? baseText : targetText
+    let after = direction === 'forward' ? targetText : baseText
+    let [fromLabel, toLabel] = pairLabels()
     diff = diffLines(before, after)
-    title!.textContent =
-      direction === 'forward'
-        ? `v${versionNumber} → current`
-        : `current → v${versionNumber}`
+    title!.textContent = `${fromLabel} → ${toLabel}`
     counts!.replaceChildren(
       countNode('added', diff.added),
       document.createTextNode(' · '),
@@ -2892,33 +2969,62 @@ function setupComparePanel(options: {
     renderDiff()
   }
 
-  async function open(version: number) {
-    panel!.hidden = false
-    versionNumber = version
-    versionText = null
-    liveText = null
+  /**
+   * Load one chosen pair. Both loaders cache, so changing the target or the
+   * base only fetches a version the panel has not seen yet.
+   */
+  async function loadPair(base: number, chosen: CompareTarget) {
+    let token = ++loadToken
+    baseVersion = base
+    target = chosen
+    baseText = null
+    targetText = null
     diff = null
     direction = 'forward'
+    baseLabel!.textContent = `v${base}`
+    targetPicker!.value = chosen === 'current' ? 'current' : String(chosen)
     applyDirection()
-    applyLayout()
-    title!.textContent = `v${version} → current`
+    title!.textContent = `v${base} → ${targetLabel(chosen)}`
     counts!.replaceChildren()
     empty('Loading…')
     try {
-      let [before, after] = await Promise.all([
-        options.loadVersionText(version),
-        options.loadLiveText(),
+      let [fromText, toText] = await Promise.all([
+        options.loadVersionText(base),
+        chosen === 'current'
+          ? options.loadLiveText()
+          : options.loadVersionText(chosen),
       ])
-      if (before === null || after === null) {
-        empty('This version has no source text to compare.')
+      if (token !== loadToken) return
+      if (fromText === null || toText === null) {
+        empty('One side of this pair has no source text to compare.')
         return
       }
-      versionText = before
-      liveText = after
+      baseText = fromText
+      targetText = toText
       rebuildDiff()
     } catch (error) {
+      if (token !== loadToken) return
       empty(error instanceof Error ? error.message : 'Could not load the diff')
     }
+  }
+
+  async function open(base: number, versions: VersionRow[]) {
+    panel!.hidden = false
+    applyLayout()
+    let baseRow = versions.find(row => row.version === base)
+    if (!baseRow) {
+      empty('This version is no longer in the list.')
+      return
+    }
+    let chosen = fillTargetPicker(baseRow, versions)
+    if (chosen === null) {
+      baseLabel!.textContent = `v${base}`
+      title!.textContent = ''
+      counts!.replaceChildren()
+      empty('No other version has source text to compare with.')
+      return
+    }
+    await loadPair(base, chosen)
   }
 
   applyDeleteToggle()
@@ -2952,7 +3058,12 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
     if (loading) return loading
     let loadingPromise = (async () => {
       try {
-        let versionFile = await fetchSharedFileVersion(file, share_key, version)
+        let versionFile = await fetchSharedFileVersion(
+          file,
+          share_key,
+          version,
+          { allowDeleted: true },
+        )
         if (typeof versionFile.content !== 'string') return null
         versionTextCache.set(version, versionFile.content)
         return versionFile.content
@@ -3018,16 +3129,11 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
       return
     }
     let active = rows.filter(row => !row.deleted)
-    let live = rows.find(row => row.current)
-    let liveViewer = live?.viewer
-    let isTextRow = (row: VersionRow) =>
-      row.viewer === 'text' || row.viewer === 'markdown'
-    // Compare needs source text on both sides. A binary version — and a pair
-    // whose live side is binary — gets no compare control.
+    // Any text version can be the base; the picker supplies the other side.
+    let hasTextTarget = (row: VersionRow) =>
+      rows.some(other => other.version !== row.version && isTextVersion(other))
     let canCompare = (row: VersionRow) =>
-      !row.current &&
-      isTextRow(row) &&
-      (liveViewer === 'text' || liveViewer === 'markdown')
+      !row.deleted && isTextVersion(row) && hasTextTarget(row)
 
     // Each row's href carries the view key, so a long-press (mobile) or
     // right-click "copy link address" yields a link that works for anyone.
@@ -3115,9 +3221,9 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
             compareBtn.type = 'button'
             compareBtn.className = 'open'
             compareBtn.textContent = 'Compare'
-            compareBtn.title = `Compare v${row.version} with the live version`
+            compareBtn.title = `Compare v${row.version} with another version`
             compareBtn.addEventListener('click', () => {
-              void compare!.open(row.version)
+              void compare!.open(row.version, rows)
             })
             line.append(compareBtn)
           }

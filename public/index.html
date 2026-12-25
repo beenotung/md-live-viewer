@@ -443,6 +443,27 @@
       .compare-heading strong {
         white-space: nowrap;
       }
+      .compare-base {
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .compare-with {
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      #compareTarget {
+        max-width: 18rem;
+        padding: 0.25rem 0.4rem;
+        border: 1px solid var(--border);
+        border-radius: 0.35rem;
+        background: var(--bg);
+        color: var(--fg);
+        font: inherit;
+        font-size: 0.85rem;
+      }
+      .compare-arrow {
+        white-space: nowrap;
+      }
       .compare-counts {
         color: var(--muted);
         font-size: 0.8rem;
@@ -1588,7 +1609,11 @@
       <div class="panel-head compare-head">
         <div class="compare-head-row">
           <div class="compare-heading">
-            <strong id="compareTitle">Compare</strong>
+            <strong>Compare</strong>
+            <span id="compareBase" class="compare-base">v1</span>
+            <span class="compare-with">with</span>
+            <select id="compareTarget" aria-label="Compare with version"></select>
+            <strong id="compareTitle" class="compare-arrow">v1 → current</strong>
             <span id="compareCounts" class="compare-counts"></span>
           </div>
           <button id="compareClose" type="button" title="Close">✕</button>

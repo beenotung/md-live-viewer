@@ -976,6 +976,22 @@ test('share version uploads store their line counts against the predecessor', as
       { method: 'DELETE', headers: { cookie } },
     )
     assert.equal(deleted.status, 204)
+
+    // A deleted version's link still 404s, but the compare picker opts in to
+    // its bytes: the blob is kept, and that step may be what the reader wants.
+    let hidden = await fetch(`${base}/api/files/counts?version=3`, {
+      headers: { cookie },
+    })
+    assert.equal(hidden.status, 404)
+    let peek = await fetch(
+      `${base}/api/files/counts?version=3&allow_deleted=1`,
+      { headers: { cookie } },
+    )
+    assert.equal(peek.status, 200)
+    let peeked = (await peek.json()) as { version: number; content?: string }
+    assert.equal(peeked.version, 3)
+    assert.equal(peeked.content, 'a\nB\nc\nd\ne\n')
+
     await addVersion('a\nB\nc\nd\nE\n', 2)
 
     assert.deepEqual(await counts(), [
