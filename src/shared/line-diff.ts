@@ -137,20 +137,8 @@ function diffMiddle(oldLines: string[], newLines: string[]): Step[] {
   return steps
 }
 
-/**
- * Diff two texts line by line, with line numbers and unchanged context
- * collapsed. An identical pair produces no rows at all.
- */
-export function diffLines(
-  oldText: string,
-  newText: string,
-  options: { context?: number } = {},
-): LineDiff {
-  let context = options.context ?? DEFAULT_CONTEXT
-  if (!Number.isInteger(context) || context < 0) {
-    throw new Error('context must be a non-negative integer')
-  }
-
+/** The diff as ordered steps, before line numbers and hunk collapsing. */
+function diffSteps(oldText: string, newText: string): Step[] {
   let oldLines = splitLines(oldText)
   let newLines = splitLines(newText)
 
@@ -184,6 +172,24 @@ export function diffLines(
   for (let line = oldLines.length - suffix; line < oldLines.length; line++) {
     steps.push({ kind: 'context', text: oldLines[line] })
   }
+  return steps
+}
+
+/**
+ * Diff two texts line by line, with line numbers and unchanged context
+ * collapsed. An identical pair produces no rows at all.
+ */
+export function diffLines(
+  oldText: string,
+  newText: string,
+  options: { context?: number } = {},
+): LineDiff {
+  let context = options.context ?? DEFAULT_CONTEXT
+  if (!Number.isInteger(context) || context < 0) {
+    throw new Error('context must be a non-negative integer')
+  }
+
+  let steps = diffSteps(oldText, newText)
 
   let added = 0
   let removed = 0
@@ -240,4 +246,24 @@ export function diffLines(
   }
 
   return { rows, added, removed }
+}
+
+export type LineCounts = {
+  added: number
+  removed: number
+}
+
+/**
+ * Count changed lines without building rows or collapsing context. The upload
+ * path stores this against the version so the list can show a badge without
+ * downloading a single payload.
+ */
+export function countLineDiff(oldText: string, newText: string): LineCounts {
+  let added = 0
+  let removed = 0
+  for (let step of diffSteps(oldText, newText)) {
+    if (step.kind === 'add') added++
+    else if (step.kind === 'remove') removed++
+  }
+  return { added, removed }
 }

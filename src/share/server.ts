@@ -15,6 +15,7 @@ import { blobPath } from './blob.ts'
 import { planByteRange } from '../shared/byte-range.ts'
 import { ifRangeMatches, matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
+import { countLineDiff } from '../shared/line-diff.ts'
 import {
   answerRequestError,
   parseRequestUrl,
@@ -515,6 +516,13 @@ function isUnhelpfulMime(type: string): boolean {
     type === 'application/binary'
   )
 }
+
+/**
+ * Above this size on either side, an upload stores no line counts. Reading two
+ * multi-megabyte payloads to count lines would slow the save for a badge that
+ * can be left blank; the compare panel still diffs on demand.
+ */
+const MAX_DIFF_BYTES = 2 * 1024 * 1024
 
 /** Which built-in viewer fits this payload; `other` means "let the bytes decide". */
 function viewerForMime(mime: string, filename: string): string {
@@ -1695,6 +1703,56 @@ export function createShareServer(
   }
 
   /**
+   * The line counts for the step a new upload introduces: its text against the
+   * highest version below it, deleted or not (a deleted version's blob is kept,
+   * and the step it introduced is still what happened). Null when there is no
+   * predecessor, either side is binary or too large, or the diff itself fails:
+   * a version without a badge is fine; a failed upload is not.
+   */
+  function lineCountsForUpload(input: {
+    fileId: number
+    tmpFile: string
+    filename: string
+    mime: string
+    size: number
+  }): { lines_added: number | null; lines_removed: number | null } {
+    let none = { lines_added: null, lines_removed: null }
+    try {
+      let versions = store.listVersions(input.fileId)
+      let predecessor = versions[0]
+      if (!predecessor) return none
+      if (input.size > MAX_DIFF_BYTES || predecessor.size > MAX_DIFF_BYTES) {
+        return none
+      }
+      let beforeViewer = resolveViewer(uploadsDir, predecessor)
+      if (beforeViewer !== 'markdown' && beforeViewer !== 'text') return none
+
+      let newViewer = viewerForMime(input.mime, input.filename)
+      if (newViewer === 'other') {
+        newViewer = isBinary(readHead(input.tmpFile)) ? 'download' : 'text'
+      }
+      if (newViewer !== 'markdown' && newViewer !== 'text') return none
+
+      let before = fs.readFileSync(
+        blobPath(uploadsDir, predecessor.id, predecessor.filename),
+        'utf8',
+      )
+      let after = fs.readFileSync(input.tmpFile, 'utf8')
+      let counts = countLineDiff(before, after)
+      return {
+        lines_added: counts.added,
+        lines_removed: counts.removed,
+      }
+    } catch (error) {
+      console.error(
+        'could not compute line counts for the new version; storing none',
+        error,
+      )
+      return none
+    }
+  }
+
+  /**
    * The share page for a key holder: a 200 shell carrying OpenGraph tags, so
    * chat/Slack unfurls see the title. The tags are only emitted on the keyed
    * routes, never on a bare `/f/<slug>`, so knowing the slug is not enough to
@@ -2006,6 +2064,8 @@ export function createShareServer(
           created_at: version.created_at,
           deleted: version.deleted_at !== null,
           current: version.version === current?.version,
+          lines_added: version.lines_added,
+          lines_removed: version.lines_removed,
           // The panel needs this to offer compare only for text/markdown —
           // a binary version has no source text to diff.
           viewer: resolveViewer(uploadsDir, version),
@@ -2110,6 +2170,14 @@ export function createShareServer(
         )
         if (!upload) return
 
+        let counts = lineCountsForUpload({
+          fileId: id,
+          tmpFile: upload.tmpFile,
+          filename: upload.filename,
+          mime: upload.mime,
+          size: upload.size,
+        })
+
         let target: string | null = null
         try {
           let result = store.insertVersion({
@@ -2120,6 +2188,8 @@ export function createShareServer(
               size: upload.size,
               title: upload.title,
               mime_type: upload.mime,
+              lines_added: counts.lines_added,
+              lines_removed: counts.lines_removed,
               now: new Date().toISOString(),
             },
             onBlobReady: versionId => {

@@ -1,6 +1,10 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { diffLines, MAX_LCS_CELLS } from '../../src/shared/line-diff.ts'
+import {
+  countLineDiff,
+  diffLines,
+  MAX_LCS_CELLS,
+} from '../../src/shared/line-diff.ts'
 
 test('a pure addition is one new line at the end', () => {
   let diff = diffLines('a\nb\n', 'a\nb\nc\n')
@@ -165,4 +169,30 @@ test('an oversized middle falls back to one replaced region', () => {
   assert.equal(diff.rows.length, count * 2)
   assert.equal(diff.rows[0].kind, 'remove')
   assert.equal(diff.rows[count].kind, 'add')
+})
+
+test('counting is the same diff reduced to the two numbers', () => {
+  assert.deepEqual(countLineDiff('a\nb\n', 'a\nb\nc\n'), {
+    added: 1,
+    removed: 0,
+  })
+  assert.deepEqual(countLineDiff('a\nb\nc\n', 'a\nb\n'), {
+    added: 0,
+    removed: 1,
+  })
+  assert.deepEqual(countLineDiff('a\nb\nc\n', 'a\nB\nc\n'), {
+    added: 1,
+    removed: 1,
+  })
+  assert.deepEqual(countLineDiff('a\nb\n', 'a\nb\n'), {
+    added: 0,
+    removed: 0,
+  })
+  assert.deepEqual(countLineDiff('', 'a\nb\n'), { added: 2, removed: 0 })
+  assert.deepEqual(countLineDiff('a\nb\n', ''), { added: 0, removed: 2 })
+  assert.deepEqual(countLineDiff('a\r\nb\r\n', 'a\nb\n'), {
+    added: 0,
+    removed: 0,
+  })
+  assert.deepEqual(countLineDiff('a\nb', 'a\nc'), { added: 1, removed: 1 })
 })
