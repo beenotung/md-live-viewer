@@ -376,21 +376,13 @@
         flex: none;
         white-space: nowrap;
       }
-      /* Change size per row: bounded, filled in after the list is on screen. */
+      /* The step each version introduced; NULL rows render no badge. */
       .version-badge {
         flex: none;
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 0.8rem;
         font-variant-numeric: tabular-nums;
         white-space: nowrap;
-      }
-      .version-badge[hidden] {
-        display: none;
-      }
-      .version-badge.pending,
-      .version-badge.clean {
-        color: var(--muted);
-        font-family: inherit;
       }
       .version-badge .badge-add {
         color: #22863a;
