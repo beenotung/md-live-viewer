@@ -24,7 +24,7 @@ import 'prismjs/components/prism-diff'
 
 import { compareNames } from '../shared/compare-names.ts'
 import { diffLines } from '../shared/line-diff.ts'
-import type { DiffLine, LineDiff } from '../shared/line-diff.ts'
+import type { DiffLine, DiffRow, LineDiff } from '../shared/line-diff.ts'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -2505,6 +2505,16 @@ type VersionRow = {
  */
 const BADGE_LIMIT = 10
 
+/** Auto picks split on a wide screen; the other two are explicit overrides. */
+type CompareLayout = 'auto' | 'unified' | 'split'
+
+function readCompareLayout(): CompareLayout {
+  let value = localStorage.getItem('md-live-viewer:diff-layout')
+  return value === 'auto' || value === 'unified' || value === 'split'
+    ? value
+    : 'auto'
+}
+
 /** Fetch one version (or the live one) of the file this page is showing. */
 async function fetchSharedFileVersion(
   file: SharedFile,
@@ -2564,6 +2574,10 @@ function setupComparePanel(options: {
     document.querySelector<HTMLButtonElement>('#compareDeleteToggle')
   let directionButton =
     document.querySelector<HTMLButtonElement>('#compareDirection')
+  let layoutAuto = document.querySelector<HTMLButtonElement>('#layoutAuto')
+  let layoutUnified =
+    document.querySelector<HTMLButtonElement>('#layoutUnified')
+  let layoutSplit = document.querySelector<HTMLButtonElement>('#layoutSplit')
   if (
     !panel ||
     !title ||
@@ -2571,13 +2585,18 @@ function setupComparePanel(options: {
     !body ||
     !close ||
     !deleteToggle ||
-    !directionButton
+    !directionButton ||
+    !layoutAuto ||
+    !layoutUnified ||
+    !layoutSplit
   ) {
     return null
   }
 
   let showDeletions =
     localStorage.getItem('md-live-viewer:diff-deletions') !== 'off'
+  let layoutMode = readCompareLayout()
+  let renderedLayout: 'unified' | 'split' | null = null
   let direction: 'forward' | 'reverse' = 'forward'
   let versionNumber: number | null = null
   let versionText: string | null = null
@@ -2624,6 +2643,39 @@ function setupComparePanel(options: {
     direction = direction === 'forward' ? 'reverse' : 'forward'
     applyDirection()
     rebuildDiff()
+  })
+
+  function effectiveLayout(): 'unified' | 'split' {
+    if (layoutMode === 'split') return 'split'
+    if (layoutMode === 'unified') return 'unified'
+    // Auto: two columns only where each gets a usable width.
+    return window.innerWidth >= 900 ? 'split' : 'unified'
+  }
+
+  function applyLayout() {
+    layoutAuto!.setAttribute('aria-pressed', String(layoutMode === 'auto'))
+    layoutUnified!.setAttribute(
+      'aria-pressed',
+      String(layoutMode === 'unified'),
+    )
+    layoutSplit!.setAttribute('aria-pressed', String(layoutMode === 'split'))
+    panel!.classList.toggle('split', effectiveLayout() === 'split')
+  }
+
+  function setLayout(mode: CompareLayout) {
+    layoutMode = mode
+    localStorage.setItem('md-live-viewer:diff-layout', mode)
+    applyLayout()
+    renderDiff()
+  }
+
+  layoutAuto.addEventListener('click', () => setLayout('auto'))
+  layoutUnified.addEventListener('click', () => setLayout('unified'))
+  layoutSplit.addEventListener('click', () => setLayout('split'))
+
+  window.addEventListener('resize', () => {
+    applyLayout()
+    if (diff && effectiveLayout() !== renderedLayout) renderDiff()
   })
 
   function empty(message: string) {
@@ -2681,37 +2733,146 @@ function setupComparePanel(options: {
     return node
   }
 
-  function renderDiff() {
-    if (!diff) return
-    if (diff.rows.length === 0) {
-      empty('No changes in this direction.')
-      return
-    }
-    let rows: HTMLElement[] = []
+  function unifiedRows(rows: DiffRow[]): HTMLElement[] {
+    let nodes: HTMLElement[] = []
     let index = 0
-    while (index < diff.rows.length) {
-      let row = diff.rows[index]
+    while (index < rows.length) {
+      let row = rows[index]
       if (row.kind === 'gap') {
-        rows.push(gapRow(row.skipped))
+        nodes.push(gapRow(row.skipped))
         index++
         continue
       }
       if (row.kind === 'remove' && !showDeletions) {
         let count = 0
-        while (
-          index < diff.rows.length &&
-          diff.rows[index].kind === 'remove'
-        ) {
+        while (index < rows.length && rows[index].kind === 'remove') {
           count++
           index++
         }
-        rows.push(removedMarker(count))
+        nodes.push(removedMarker(count))
         continue
       }
-      rows.push(lineRow(row))
+      nodes.push(lineRow(row))
       index++
     }
-    body!.replaceChildren(...rows)
+    return nodes
+  }
+
+  function versionLabel(): string {
+    return versionNumber === null ? 'selected' : `v${versionNumber}`
+  }
+
+  function splitCell(
+    row: DiffLine,
+    kind: DiffLine['kind'],
+    side: 'left' | 'right',
+  ): HTMLElement {
+    let cell = document.createElement('div')
+    cell.className = 'diff-cell ' + kind
+    let number = document.createElement('span')
+    number.className = 'diff-no'
+    let line = side === 'left' ? row.oldLine : row.newLine
+    number.textContent = line === null ? '' : String(line)
+    let sign = document.createElement('span')
+    sign.className = 'diff-sign'
+    sign.textContent = kind === 'add' ? '+' : kind === 'remove' ? '-' : ''
+    let text = document.createElement('span')
+    text.className = 'diff-text'
+    text.textContent = row.text
+    cell.append(number, sign, text)
+    return cell
+  }
+
+  function blankCell(): HTMLElement {
+    let cell = document.createElement('div')
+    cell.className = 'diff-cell blank'
+    return cell
+  }
+
+  function removedMarkerCell(count: number): HTMLElement {
+    let cell = document.createElement('div')
+    cell.className = 'diff-cell removed-marker'
+    cell.textContent = `… ${count} ${count === 1 ? 'line' : 'lines'} removed`
+    return cell
+  }
+
+  function splitRows(rows: DiffRow[]): HTMLElement[] {
+    let columns = document.createElement('div')
+    columns.className = 'diff-columns'
+    let labels =
+      direction === 'forward'
+        ? [versionLabel(), 'current']
+        : ['current', versionLabel()]
+    for (let label of labels) {
+      let span = document.createElement('span')
+      span.textContent = label
+      columns.append(span)
+    }
+
+    let grid = document.createElement('div')
+    grid.className = 'diff-split'
+    let index = 0
+    while (index < rows.length) {
+      let row = rows[index]
+      if (row.kind === 'gap') {
+        grid.append(gapRow(row.skipped))
+        index++
+        continue
+      }
+      if (row.kind === 'context') {
+        grid.append(splitCell(row, 'context', 'left'))
+        grid.append(splitCell(row, 'context', 'right'))
+        index++
+        continue
+      }
+      // A change block: pair removals with additions row by row and fill the
+      // shorter side with blanks, so a 3-removal/1-addition change reads as
+      // one paired row plus two removal-only rows rather than two lists.
+      let removes: DiffLine[] = []
+      let adds: DiffLine[] = []
+      while (index < rows.length) {
+        let change = rows[index]
+        if (change.kind === 'context' || change.kind === 'gap') break
+        if (change.kind === 'remove') removes.push(change)
+        else adds.push(change)
+        index++
+      }
+      if (removes.length > 0 && !showDeletions) {
+        // Hidden deletions still explain the left column; the right stays
+        // blank rather than becoming an unexplained empty half.
+        grid.append(removedMarkerCell(removes.length))
+        grid.append(blankCell())
+        for (let add of adds) {
+          grid.append(blankCell())
+          grid.append(splitCell(add, 'add', 'right'))
+        }
+        continue
+      }
+      let pairCount = Math.max(removes.length, adds.length)
+      for (let pair = 0; pair < pairCount; pair++) {
+        let removed = removes[pair]
+        let added = adds[pair]
+        grid.append(
+          removed ? splitCell(removed, 'remove', 'left') : blankCell(),
+        )
+        grid.append(added ? splitCell(added, 'add', 'right') : blankCell())
+      }
+    }
+    return [columns, grid]
+  }
+
+  function renderDiff() {
+    if (!diff) return
+    if (diff.rows.length === 0) {
+      renderedLayout = null
+      empty('No changes in this direction.')
+      return
+    }
+    let layout = effectiveLayout()
+    renderedLayout = layout
+    body!.replaceChildren(
+      ...(layout === 'split' ? splitRows(diff.rows) : unifiedRows(diff.rows)),
+    )
   }
 
   /** Recompute from the cached texts; used by the direction swap and toggle. */
@@ -2742,6 +2903,7 @@ function setupComparePanel(options: {
     diff = null
     direction = 'forward'
     applyDirection()
+    applyLayout()
     title!.textContent = `v${version} → current`
     counts!.replaceChildren()
     empty('Loading…')
@@ -2764,6 +2926,7 @@ function setupComparePanel(options: {
 
   applyDeleteToggle()
   applyDirection()
+  applyLayout()
   return { open }
 }
 
