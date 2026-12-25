@@ -376,6 +376,42 @@
         flex: none;
         white-space: nowrap;
       }
+      /* Change size per row: bounded, filled in after the list is on screen. */
+      .version-badge {
+        flex: none;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .version-badge[hidden] {
+        display: none;
+      }
+      .version-badge.pending,
+      .version-badge.clean {
+        color: var(--muted);
+        font-family: inherit;
+      }
+      .version-badge .badge-add {
+        color: #22863a;
+      }
+      .version-badge .badge-remove {
+        color: #b31d28;
+      }
+      :root[data-theme='dark'] .version-badge .badge-add {
+        color: #85e89d;
+      }
+      :root[data-theme='dark'] .version-badge .badge-remove {
+        color: #f97583;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) .version-badge .badge-add {
+          color: #85e89d;
+        }
+        :root:not([data-theme]) .version-badge .badge-remove {
+          color: #f97583;
+        }
+      }
       .version-row button.open,
       .version-row a.open {
         border-color: var(--accent);
@@ -386,6 +422,139 @@
       #wrapBtn.active {
         background: var(--accent-soft);
         border-color: var(--accent);
+      }
+      /* Compare-with-live panel: a diff of source lines, not rendered markdown. */
+      .compare-panel {
+        width: min(52rem, 94vw);
+        max-height: 80vh;
+      }
+      .compare-panel .panel-head {
+        flex-wrap: wrap;
+        gap: 0.5rem;
+      }
+      .compare-heading {
+        display: flex;
+        align-items: baseline;
+        gap: 0.6rem;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+      .compare-heading strong {
+        white-space: nowrap;
+      }
+      .compare-counts {
+        color: var(--muted);
+        font-size: 0.8rem;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .compare-counts .count-add {
+        color: #22863a;
+      }
+      .compare-counts .count-remove {
+        color: #b31d28;
+      }
+      .compare-head-actions {
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+      }
+      #compareDirection,
+      #compareDeleteToggle {
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
+      #compareDeleteToggle[aria-pressed='false'] {
+        border-color: var(--border);
+        color: var(--muted);
+      }
+      .compare-body {
+        padding: 0.4rem 0;
+        gap: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.82rem;
+        line-height: 1.5;
+      }
+      .compare-empty {
+        padding: 0.5rem 0.9rem 0.7rem;
+        color: var(--muted);
+      }
+      .diff-line {
+        display: flex;
+        align-items: baseline;
+        padding: 0 0.8rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .diff-no {
+        flex: none;
+        width: 3.2em;
+        padding-right: 0.5em;
+        color: var(--muted);
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        user-select: none;
+      }
+      .diff-sign {
+        flex: none;
+        width: 1.4em;
+        text-align: center;
+        user-select: none;
+      }
+      .diff-text {
+        flex: 1;
+        min-width: 0;
+      }
+      .diff-line.add {
+        background: #f0fff4;
+        color: #22863a;
+      }
+      .diff-line.remove {
+        background: #ffeef0;
+        color: #b31d28;
+      }
+      .diff-gap,
+      .diff-removed-marker {
+        padding: 0.25rem 0.9rem;
+        color: var(--muted);
+        font-size: 0.78rem;
+      }
+      .diff-gap {
+        text-align: center;
+        letter-spacing: 0.15em;
+      }
+      :root[data-theme='dark'] .compare-counts .count-add {
+        color: #85e89d;
+      }
+      :root[data-theme='dark'] .compare-counts .count-remove {
+        color: #f97583;
+      }
+      :root[data-theme='dark'] .diff-line.add {
+        background: rgba(46, 160, 67, 0.15);
+        color: #85e89d;
+      }
+      :root[data-theme='dark'] .diff-line.remove {
+        background: rgba(248, 81, 73, 0.15);
+        color: #f97583;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) .compare-counts .count-add {
+          color: #85e89d;
+        }
+        :root:not([data-theme]) .compare-counts .count-remove {
+          color: #f97583;
+        }
+        :root:not([data-theme]) .diff-line.add {
+          background: rgba(46, 160, 67, 0.15);
+          color: #85e89d;
+        }
+        :root:not([data-theme]) .diff-line.remove {
+          background: rgba(248, 81, 73, 0.15);
+          color: #f97583;
+        }
       }
       #themeBtn:hover,
       #copyRawBtn:hover:not(:disabled),
@@ -1343,6 +1512,20 @@
         <button id="versionsClose" type="button" title="Close">✕</button>
       </div>
       <div id="versionsList" class="panel-body"></div>
+    </div>
+    <div id="comparePanel" class="panel compare-panel" hidden>
+      <div class="panel-head">
+        <div class="compare-heading">
+          <strong id="compareTitle">Compare</strong>
+          <span id="compareCounts" class="compare-counts"></span>
+        </div>
+        <div class="compare-head-actions">
+          <button id="compareDirection" type="button" hidden>Switch direction</button>
+          <button id="compareDeleteToggle" type="button" title="Show or hide removed lines" aria-pressed="true">Hide deletions</button>
+          <button id="compareClose" type="button" title="Close">✕</button>
+        </div>
+      </div>
+      <div id="compareBody" class="panel-body compare-body"></div>
     </div>
     <button id="copyPlainBtn" type="button" hidden title="Copy as plain text" aria-label="Copy as plain text">Copy plain text</button>
     <div id="lightbox" hidden>

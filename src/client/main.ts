@@ -23,6 +23,8 @@ import 'prismjs/components/prism-css'
 import 'prismjs/components/prism-diff'
 
 import { compareNames } from '../shared/compare-names.ts'
+import { diffLines } from '../shared/line-diff.ts'
+import type { DiffLine, LineDiff } from '../shared/line-diff.ts'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -2496,6 +2498,275 @@ type VersionRow = {
   viewer: SharedFile['viewer']
 }
 
+/**
+ * How many versions get an eager change badge when the panel opens. Beyond
+ * this the rows stay blank: a file with a hundred versions must not fire a
+ * hundred content fetches just because someone opened the history.
+ */
+const BADGE_LIMIT = 10
+
+/** Fetch one version (or the live one) of the file this page is showing. */
+async function fetchSharedFileVersion(
+  file: SharedFile,
+  share_key: string | null,
+  version: number | null,
+): Promise<SharedFile> {
+  let url = `/api/files/${encodeURIComponent(file.slug)}`
+  if (version !== null) url += `?version=${version}`
+  let response = await fetch(url, {
+    headers: share_key ? { 'X-Page-Key': share_key } : {},
+  })
+  if (!response.ok) {
+    throw new Error(`Could not load the version (${response.status})`)
+  }
+  return (await response.json()) as SharedFile
+}
+
+/**
+ * The live version's source text. A page that already shows the live version
+ * has it in memory, so the panel and the per-row badges do not re-download it.
+ */
+async function liveSourceText(
+  file: SharedFile,
+  share_key: string | null,
+): Promise<string | null> {
+  if (file.is_current !== false && typeof file.content === 'string') {
+    return file.content
+  }
+  try {
+    let liveFile = await fetchSharedFileVersion(file, share_key, null)
+    return typeof liveFile.content === 'string' ? liveFile.content : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Compare a version's raw text against the live version's. The panel is a
+ * source-line diff on purpose: diffing rendered HTML breaks on tables, fences
+ * and math, and the reader wants to see what changed in the Markdown. Every
+ * line goes in through `textContent` — this renders untrusted text.
+ *
+ * The default direction answers "what changed since this version"; the swap
+ * answers "what would restoring it remove". The swap is per-view, not a
+ * preference: it is a question asked about this comparison, not a setting.
+ */
+function setupComparePanel(options: {
+  loadVersionText: (version: number) => Promise<string | null>
+  loadLiveText: () => Promise<string | null>
+}) {
+  let panel = document.querySelector<HTMLElement>('#comparePanel')
+  let title = document.querySelector<HTMLElement>('#compareTitle')
+  let counts = document.querySelector<HTMLElement>('#compareCounts')
+  let body = document.querySelector<HTMLElement>('#compareBody')
+  let close = document.querySelector<HTMLButtonElement>('#compareClose')
+  let deleteToggle =
+    document.querySelector<HTMLButtonElement>('#compareDeleteToggle')
+  let directionButton =
+    document.querySelector<HTMLButtonElement>('#compareDirection')
+  if (
+    !panel ||
+    !title ||
+    !counts ||
+    !body ||
+    !close ||
+    !deleteToggle ||
+    !directionButton
+  ) {
+    return null
+  }
+
+  let showDeletions =
+    localStorage.getItem('md-live-viewer:diff-deletions') !== 'off'
+  let direction: 'forward' | 'reverse' = 'forward'
+  let versionNumber: number | null = null
+  let versionText: string | null = null
+  let liveText: string | null = null
+  let diff: LineDiff | null = null
+
+  close.addEventListener('click', () => (panel!.hidden = true))
+
+  function applyDeleteToggle() {
+    deleteToggle!.setAttribute('aria-pressed', String(showDeletions))
+    deleteToggle!.textContent = showDeletions
+      ? 'Hide deletions'
+      : 'Show deletions'
+    deleteToggle!.title = showDeletions
+      ? 'Removed lines are shown — click to hide them'
+      : 'Removed lines are hidden — a marker keeps each removal visible'
+  }
+
+  deleteToggle.addEventListener('click', () => {
+    showDeletions = !showDeletions
+    localStorage.setItem(
+      'md-live-viewer:diff-deletions',
+      showDeletions ? 'on' : 'off',
+    )
+    applyDeleteToggle()
+    renderDiff()
+  })
+
+  function applyDirection() {
+    directionButton!.hidden = versionNumber === null
+    if (versionNumber === null) return
+    directionButton!.textContent =
+      direction === 'forward'
+        ? `Switch to current → v${versionNumber}`
+        : `Switch to v${versionNumber} → current`
+    directionButton!.title =
+      direction === 'forward'
+        ? 'Show what restoring this version would remove'
+        : 'Show what changed since this version'
+  }
+
+  directionButton.addEventListener('click', () => {
+    if (versionNumber === null) return
+    direction = direction === 'forward' ? 'reverse' : 'forward'
+    applyDirection()
+    rebuildDiff()
+  })
+
+  function empty(message: string) {
+    let node = document.createElement('div')
+    node.className = 'compare-empty'
+    node.textContent = message
+    body!.replaceChildren(node)
+  }
+
+  function lineRow(row: DiffLine): HTMLElement {
+    let line = document.createElement('div')
+    line.className =
+      'diff-line' +
+      (row.kind === 'add' ? ' add' : row.kind === 'remove' ? ' remove' : '')
+
+    let oldNumber = document.createElement('span')
+    oldNumber.className = 'diff-no'
+    oldNumber.textContent = row.oldLine === null ? '' : String(row.oldLine)
+
+    let newNumber = document.createElement('span')
+    newNumber.className = 'diff-no'
+    newNumber.textContent = row.newLine === null ? '' : String(row.newLine)
+
+    let sign = document.createElement('span')
+    sign.className = 'diff-sign'
+    sign.textContent =
+      row.kind === 'add' ? '+' : row.kind === 'remove' ? '-' : ''
+
+    let text = document.createElement('span')
+    text.className = 'diff-text'
+    text.textContent = row.text
+
+    line.append(oldNumber, newNumber, sign, text)
+    return line
+  }
+
+  function gapRow(skipped: number): HTMLElement {
+    let row = document.createElement('div')
+    row.className = 'diff-gap'
+    row.textContent = `⋯ ${skipped} unchanged ${skipped === 1 ? 'line' : 'lines'}`
+    return row
+  }
+
+  function removedMarker(count: number): HTMLElement {
+    let row = document.createElement('div')
+    row.className = 'diff-removed-marker'
+    row.textContent = `… ${count} ${count === 1 ? 'line' : 'lines'} removed`
+    return row
+  }
+
+  function countNode(kind: 'added' | 'removed', value: number): HTMLElement {
+    let node = document.createElement('span')
+    node.className = kind === 'added' ? 'count-add' : 'count-remove'
+    node.textContent = `${value} ${kind}`
+    return node
+  }
+
+  function renderDiff() {
+    if (!diff) return
+    if (diff.rows.length === 0) {
+      empty('No changes in this direction.')
+      return
+    }
+    let rows: HTMLElement[] = []
+    let index = 0
+    while (index < diff.rows.length) {
+      let row = diff.rows[index]
+      if (row.kind === 'gap') {
+        rows.push(gapRow(row.skipped))
+        index++
+        continue
+      }
+      if (row.kind === 'remove' && !showDeletions) {
+        let count = 0
+        while (
+          index < diff.rows.length &&
+          diff.rows[index].kind === 'remove'
+        ) {
+          count++
+          index++
+        }
+        rows.push(removedMarker(count))
+        continue
+      }
+      rows.push(lineRow(row))
+      index++
+    }
+    body!.replaceChildren(...rows)
+  }
+
+  /** Recompute from the cached texts; used by the direction swap and toggle. */
+  function rebuildDiff() {
+    if (versionNumber === null || versionText === null || liveText === null) {
+      return
+    }
+    let before = direction === 'forward' ? versionText : liveText
+    let after = direction === 'forward' ? liveText : versionText
+    diff = diffLines(before, after)
+    title!.textContent =
+      direction === 'forward'
+        ? `v${versionNumber} → current`
+        : `current → v${versionNumber}`
+    counts!.replaceChildren(
+      countNode('added', diff.added),
+      document.createTextNode(' · '),
+      countNode('removed', diff.removed),
+    )
+    renderDiff()
+  }
+
+  async function open(version: number) {
+    panel!.hidden = false
+    versionNumber = version
+    versionText = null
+    liveText = null
+    diff = null
+    direction = 'forward'
+    applyDirection()
+    title!.textContent = `v${version} → current`
+    counts!.replaceChildren()
+    empty('Loading…')
+    try {
+      let [before, after] = await Promise.all([
+        options.loadVersionText(version),
+        options.loadLiveText(),
+      ])
+      if (before === null || after === null) {
+        empty('This version has no source text to compare.')
+        return
+      }
+      versionText = before
+      liveText = after
+      rebuildDiff()
+    } catch (error) {
+      empty(error instanceof Error ? error.message : 'Could not load the diff')
+    }
+  }
+
+  applyDeleteToggle()
+  applyDirection()
+  return { open }
+}
+
 /** Version history and file deletion, for edit-key (or admin) sessions. */
 function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
   let versionsBtn = document.querySelector<HTMLButtonElement>('#versionsBtn')
@@ -2504,6 +2775,84 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
   let list = document.querySelector<HTMLElement>('#versionsList')
   let close = document.querySelector<HTMLButtonElement>('#versionsClose')
   if (!versionsBtn || !deleteBtn || !panel || !list || !close) return
+
+  let badgeSlots = new Map<number, HTMLElement>()
+  let versionTextCache = new Map<number, string>()
+  let versionTextLoading = new Map<number, Promise<string | null>>()
+  let liveTextPromise: Promise<string | null> | null = null
+
+  /**
+   * One version's source text, shared by the badges and the compare panel.
+   * Versions are immutable, so a success is cached for the page's lifetime;
+   * a failure is not, so a transient error can be retried.
+   */
+  function loadVersionText(version: number): Promise<string | null> {
+    let cached = versionTextCache.get(version)
+    if (cached !== undefined) return Promise.resolve(cached)
+    let loading = versionTextLoading.get(version)
+    if (loading) return loading
+    let loadingPromise = (async () => {
+      try {
+        let versionFile = await fetchSharedFileVersion(file, share_key, version)
+        if (typeof versionFile.content !== 'string') return null
+        versionTextCache.set(version, versionFile.content)
+        return versionFile.content
+      } catch {
+        return null
+      } finally {
+        versionTextLoading.delete(version)
+      }
+    })()
+    versionTextLoading.set(version, loadingPromise)
+    return loadingPromise
+  }
+
+  function loadLiveText(): Promise<string | null> {
+    if (!liveTextPromise) liveTextPromise = liveSourceText(file, share_key)
+    return liveTextPromise
+  }
+
+  /**
+   * Fill one row's badge. It measures the step the version introduced: the
+   * version against its nearest active predecessor, never against live. A
+   * column of "distance to the tip" would shrink towards the newest file and
+   * read as what is left, not as what happened.
+   */
+  function setBadge(
+    version: number,
+    diff: LineDiff | null,
+    predecessorVersion: number | null,
+  ) {
+    let slot = badgeSlots.get(version)
+    if (!slot) return
+    slot.classList.remove('pending', 'counts', 'clean')
+    if (!diff) {
+      slot.hidden = true
+      slot.replaceChildren()
+      slot.removeAttribute('title')
+      return
+    }
+    slot.hidden = false
+    slot.title =
+      predecessorVersion === null
+        ? 'vs an empty document'
+        : `vs v${predecessorVersion}`
+    if (diff.added === 0 && diff.removed === 0) {
+      slot.textContent = 'no change'
+      slot.classList.add('clean')
+      return
+    }
+    let added = document.createElement('span')
+    added.className = 'badge-add'
+    added.textContent = `+${diff.added}`
+    let removed = document.createElement('span')
+    removed.className = 'badge-remove'
+    removed.textContent = `−${diff.removed}`
+    slot.replaceChildren(added, document.createTextNode(' '), removed)
+    slot.classList.add('counts')
+  }
+
+  let compare = setupComparePanel({ loadVersionText, loadLiveText })
 
   versionsBtn.hidden = false
   deleteBtn.hidden = !file.editable
@@ -2550,6 +2899,20 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
       return
     }
     let active = rows.filter(row => !row.deleted)
+    let live = rows.find(row => row.current)
+    let liveViewer = live?.viewer
+    let isTextRow = (row: VersionRow) =>
+      row.viewer === 'text' || row.viewer === 'markdown'
+    // Compare needs source text on both sides. A binary version — and a pair
+    // whose live side is binary — gets no compare control.
+    let canCompare = (row: VersionRow) =>
+      !row.current &&
+      isTextRow(row) &&
+      (liveViewer === 'text' || liveViewer === 'markdown')
+    // Badges measure a version against its predecessor, so the live side's
+    // viewer does not matter here; only the row itself must be text.
+    let canBadge = (row: VersionRow) => !row.current && isTextRow(row)
+    badgeSlots.clear()
 
     // Each row's href carries the view key, so a long-press (mobile) or
     // right-click "copy link address" yields a link that works for anyone.
@@ -2579,6 +2942,58 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
     }
     return share_key
   }
+    /**
+     * Fill the badges for a bounded slice of rows. Each badge is the diff
+     * against the nearest active predecessor; consecutive rows share that
+     * content, so a window of N rows fetches at most N + 1 versions (the last
+     * row's predecessor may sit just past the window). No live fetch, and a
+     * failure clears that row's badge rather than lying with `+0 −0`.
+     */
+    async function fillBadges(
+      badgeRows: VersionRow[],
+      activeRows: VersionRow[],
+    ) {
+      for (let row of badgeRows) {
+        let slot = badgeSlots.get(row.version)
+        if (!slot) continue
+        slot.hidden = false
+        slot.textContent = '…'
+        slot.classList.add('pending')
+      }
+      let positions = new Map<number, number>()
+      activeRows.forEach((row, index) => positions.set(row.version, index))
+      await Promise.all(
+        badgeRows.map(async row => {
+          let index = positions.get(row.version)
+          if (index === undefined) return setBadge(row.version, null, null)
+          let predecessor = activeRows[index + 1]
+          if (!predecessor) {
+            // The oldest live version starts from an empty document, but only
+            // if it really is the file's first version. If earlier versions
+            // were all deleted, the content before it is unknown: no badge.
+            if (row.version !== 1) return setBadge(row.version, null, null)
+            let after = await loadVersionText(row.version)
+            if (after === null) return setBadge(row.version, null, null)
+            setBadge(row.version, diffLines('', after), null)
+            return
+          }
+          // A binary predecessor has no source text to diff against; do not
+          // reach further back, which would describe a different step.
+          if (!isTextRow(predecessor)) {
+            return setBadge(row.version, null, null)
+          }
+          let [before, after] = await Promise.all([
+            loadVersionText(predecessor.version),
+            loadVersionText(row.version),
+          ])
+          if (before === null || after === null) {
+            return setBadge(row.version, null, null)
+          }
+          setBadge(row.version, diffLines(before, after), predecessor.version)
+        }),
+      )
+    }
+
     list!.replaceChildren(
       ...rows.map(row => {
         let line = document.createElement('div')
@@ -2604,6 +3019,16 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
         text.append(name, meta)
         line.append(text)
 
+        // The badge is computed after the rows are on screen; it is hidden
+        // until `fillBadges` marks it pending or its compare is opened.
+        if (compare && canBadge(row)) {
+          let badge = document.createElement('span')
+          badge.className = 'version-badge'
+          badge.hidden = true
+          badgeSlots.set(row.version, badge)
+          line.append(badge)
+        }
+
         if (!row.deleted) {
           let open = document.createElement('a')
           open.className = 'open'
@@ -2612,6 +3037,22 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
           // A real link: middle-click opens a tab, right-click copies the URL.
           open.href = versionUrl(row.version, row_key)
           line.append(open)
+
+          if (compare && canCompare(row)) {
+            let compareBtn = document.createElement('button')
+            compareBtn.type = 'button'
+            compareBtn.className = 'open'
+            compareBtn.textContent = 'Compare'
+            compareBtn.title = `Compare v${row.version} with the live version`
+            compareBtn.addEventListener('click', () => {
+              void compare!.open(row.version)
+              // A row past the badge window gets its badge now: the step it
+              // introduced is still the question, not the live comparison.
+              let badge = badgeSlots.get(row.version)
+              if (badge && badge.hidden) void fillBadges([row], active)
+            })
+            line.append(compareBtn)
+          }
 
           let copyVersion = document.createElement('button')
           copyVersion.type = 'button'
@@ -2681,6 +3122,12 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
         return line
       }),
     )
+
+    // Render first, then compute at most ten badges. A window of N rows
+    // fetches at most N + 1 versions for its predecessor chain; rows past the
+    // cap stay blank until their own compare is opened.
+    let badgeRows = active.filter(canBadge).slice(0, BADGE_LIMIT)
+    if (badgeRows.length > 0) void fillBadges(badgeRows, active)
   }
 }
 
