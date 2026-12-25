@@ -2006,6 +2006,9 @@ export function createShareServer(
           created_at: version.created_at,
           deleted: version.deleted_at !== null,
           current: version.version === current?.version,
+          // The panel needs this to offer compare only for text/markdown —
+          // a binary version has no source text to diff.
+          viewer: resolveViewer(uploadsDir, version),
         }))
         sendJson(response, 200, versions)
         return

@@ -2492,6 +2492,8 @@ type VersionRow = {
   created_at: string
   deleted: boolean
   current: boolean
+  /** What the version's bytes render as; only text/markdown can be diffed. */
+  viewer: SharedFile['viewer']
 }
 
 /** Version history and file deletion, for edit-key (or admin) sessions. */

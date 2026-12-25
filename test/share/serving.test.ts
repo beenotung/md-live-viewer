@@ -810,6 +810,87 @@ test('share /raw sends a strong ETag per version, and answers 304', async () => 
   }
 })
 
+test('share version list names each version viewer', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Viewers'])
+  let secrets = {
+    adminKey: 'a_viewer_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('notes.txt'),
+        'X-Slug': 'notes',
+      },
+      body: 'first version',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+
+    // A later version can be binary; the row must say so, or the panel would
+    // offer a diff of bytes that are not text.
+    let binary = await fetch(`${base}/api/admin/files/${created.id}/versions`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'image/png',
+        'X-Filename': encodeURIComponent('chart.png'),
+        'X-Expected-Version': '1',
+      },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]),
+    })
+    assert.equal(binary.status, 200)
+
+    let list = await fetch(`${base}/api/admin/files/${created.id}/versions`, {
+      headers: { cookie },
+    })
+    assert.equal(list.status, 200)
+    let rows = (await list.json()) as {
+      version: number
+      viewer: string
+      current: boolean
+    }[]
+    assert.deepEqual(
+      rows.map(row => [row.version, row.viewer, row.current]),
+      [
+        [2, 'image', true],
+        [1, 'text', false],
+      ],
+    )
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('share /raw answers a stale If-Range with the whole new version', async () => {
   let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
   let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'If-Range'])
