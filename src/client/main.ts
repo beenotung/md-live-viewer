@@ -3838,7 +3838,7 @@ function offerText(text: string, message: string) {
   window.prompt(message, text)
 }
 
-/** Forget this browser's key for the file, so the key prompt can be tested. */
+/** Clear this browser's copy of the key, so the next visit asks for one again. */
 function setupForgetKey(file: SharedFile) {
   let btn = document.querySelector<HTMLButtonElement>('#forgetKeyBtn')
   if (!btn) return
