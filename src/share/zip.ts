@@ -59,16 +59,87 @@ export function crc32(data: Uint8Array): number {
   return checksum.digest()
 }
 
+const MAX_ENTRY_NAME_BYTES = 255
+const WINDOWS_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g
+const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
+
+// Lookalikes follow paper-title's fixWindowsFilename. Separators are already
+// stripped as the basename before this runs, so they never map here.
+function replaceInvalidWindowsChars(name: string): string {
+  return name
+    .replace(/:/g, '\uA789')
+    .replace(/</g, '\u27E8')
+    .replace(/>/g, '\u27E9')
+    .replace(/\|/g, '\u2223')
+    .replace(/\?/g, '\uFF1F')
+    .replace(/\*/g, '\uFF0A')
+    .replace(/"/g, (_match: string, offset: number, value: string) => {
+      let prev = value[offset - 1]
+      return prev && /\w/.test(prev) ? '\u201D' : '\u201C'
+    })
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) return value
+  let result = ''
+  let bytes = 0
+  for (let char of value) {
+    let size = Buffer.byteLength(char, 'utf8')
+    if (bytes + size > maxBytes) break
+    result += char
+    bytes += size
+  }
+  return result
+}
+
+function splitZipName(name: string): { stem: string; ext: string } {
+  let dot = name.lastIndexOf('.')
+  if (dot <= 0) return { stem: name, ext: '' }
+  return { stem: name.slice(0, dot), ext: name.slice(dot) }
+}
+
+function capZipEntryName(name: string): string {
+  if (Buffer.byteLength(name, 'utf8') <= MAX_ENTRY_NAME_BYTES) return name
+  let { stem, ext } = splitZipName(name)
+  let extBytes = Buffer.byteLength(ext, 'utf8')
+  if (ext && extBytes < MAX_ENTRY_NAME_BYTES) {
+    let cappedStem = truncateUtf8(stem, MAX_ENTRY_NAME_BYTES - extBytes)
+    if (cappedStem) return cappedStem + ext
+  }
+  return truncateUtf8(name, MAX_ENTRY_NAME_BYTES)
+}
+
+function suffixZipEntryName(name: string, counter: number): string {
+  let suffix = ` (${counter})`
+  let { stem, ext } = splitZipName(name)
+  let extBytes = Buffer.byteLength(ext, 'utf8')
+  let suffixBytes = Buffer.byteLength(suffix, 'utf8')
+  let stemLimit = MAX_ENTRY_NAME_BYTES - extBytes - suffixBytes
+  if (stemLimit >= 0) {
+    let cappedStem = truncateUtf8(stem, stemLimit)
+    if (cappedStem) return cappedStem + suffix + ext
+  }
+  return truncateUtf8(name + suffix, MAX_ENTRY_NAME_BYTES)
+}
+
 /**
- * The last path component, with both slash kinds treated as separators and
- * control characters removed. Returns '' when nothing safe remains, so the
- * caller can substitute its own fallback.
+ * The last path component, sanitised for Windows and POSIX filesystems: both
+ * slash kinds are separators, Windows-invalid characters become readable
+ * lookalikes and control characters are dropped, trailing dots/spaces are
+ * trimmed, reserved device names gain a leading '_', and the UTF-8 result is
+ * capped at 255 bytes preserving its extension. Returns '' when nothing usable
+ * remains.
  */
 export function sanitizeZipEntryName(name: string): string {
   let base = name.replace(/\\/g, '/').split('/').pop() ?? ''
-  base = base.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+  base = base.replace(WINDOWS_CONTROL_CHARS, '')
+  base = replaceInvalidWindowsChars(base)
+  base = base.replace(/[. ]+$/, '')
   if (base === '' || base === '.' || base === '..') return ''
-  return base
+  let stem = base.split('.')[0].replace(/[. ]+$/, '')
+  if (WINDOWS_RESERVED_NAME.test(stem)) base = `_${base}`
+  return capZipEntryName(base)
 }
 
 function dosDateTime(date: Date): { dosTime: number; dosDate: number } {
@@ -175,17 +246,14 @@ export async function* zipStream(
       throw new Error(`zip entry name is empty after sanitisation: ${source.name}`)
     }
     let entryName = safeName
-    if (usedNames.has(entryName)) {
-      let dot = safeName.lastIndexOf('.')
-      let stem = dot > 0 ? safeName.slice(0, dot) : safeName
-      let ext = dot > 0 ? safeName.slice(dot) : ''
+    if (usedNames.has(entryName.toLowerCase())) {
       let counter = 2
       do {
-        entryName = `${stem} (${counter})${ext}`
+        entryName = suffixZipEntryName(safeName, counter)
         counter++
-      } while (usedNames.has(entryName))
+      } while (usedNames.has(entryName.toLowerCase()))
     }
-    usedNames.add(entryName)
+    usedNames.add(entryName.toLowerCase())
     if (!Number.isSafeInteger(source.size) || source.size < 0) {
       throw new Error(`zip entry has invalid size: ${entryName}`)
     }

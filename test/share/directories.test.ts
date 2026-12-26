@@ -41,6 +41,8 @@ test('directories share one key pair, list, serve members and revoke on rotation
     let adminHtml = await adminPage.text()
     assert.match(adminHtml, /id="dirTitle"/)
     assert.match(adminHtml, /id="dirSlug"/)
+    assert.doesNotMatch(adminHtml, /<select id="uploadTarget"/)
+    assert.doesNotMatch(adminHtml, /Upload into/)
     assert.match(adminHtml, /id="uploadTarget"/)
     assert.match(adminHtml, /X-Directory/)
     assert.match(adminHtml, /function renderDirectoryView/)
@@ -85,9 +87,17 @@ test('directories share one key pair, list, serve members and revoke on rotation
       await fetch(`${base}/api/admin/directories`, {
         headers: { cookie: adminCookie },
       })
-    ).json()) as { id: number; slug: string; file_count: number }[]
+    ).json()) as {
+      directories: { id: number; slug: string; file_count: number }[]
+      total: number
+      limit: number
+      offset: number
+    }
+    assert.equal(dirs.total, 1)
+    assert.equal(dirs.limit, 50)
+    assert.equal(dirs.offset, 0)
     assert.deepEqual(
-      dirs.map(item => [item.id, item.slug, item.file_count]),
+      dirs.directories.map(item => [item.id, item.slug, item.file_count]),
       [[directory.id, 'team-handbook', 0]],
     )
 
@@ -190,18 +200,23 @@ test('directories share one key pair, list, serve members and revoke on rotation
     assert.equal(missingDir.status, 404)
 
     // admin listing can filter to one directory and reports membership
-    let members = (await (
+    let membersResponse = (await (
       await fetch(`${base}/api/admin/files?directory_id=${directory.id}`, {
         headers: { cookie: adminCookie },
       })
     ).json()) as {
-      id: number
-      slug: string
-      directory_id: number
-      directory_slug: string
-      view_key: string | null
-      edit_key: string | null
-    }[]
+      files: {
+        id: number
+        slug: string
+        directory_id: number
+        directory_slug: string
+        view_key: string | null
+        edit_key: string | null
+      }[]
+      total: number
+    }
+    let members = membersResponse.files
+    assert.equal(membersResponse.total, 4)
     assert.equal(members.length, 4)
     assert.ok(members.every(item => item.directory_id === directory.id))
     assert.ok(members.every(item => item.directory_slug === 'team-handbook'))
