@@ -1163,6 +1163,15 @@ function adminAppHtml(brand: string): string {
         <div class="filter-row">
           <input id="dirFilter" type="search" placeholder="Filter by title or slug" autocomplete="off">
           <span id="dirFilterCount" class="muted"></span>
+          <label class="page-size">Per page
+            <select id="dirPageSize">
+              <option value="10" selected>10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </label>
         </div>
         <div class="table-wrap">
           <ul id="directories" class="dir-list"></ul>
@@ -1225,6 +1234,7 @@ function adminAppHtml(brand: string): string {
         var pageInfo = document.querySelector('#pageInfo')
         var dirFilter = document.querySelector('#dirFilter')
         var dirFilterCount = document.querySelector('#dirFilterCount')
+        var dirPageSizeSelect = document.querySelector('#dirPageSize')
         var dirPrevPageBtn = document.querySelector('#prevDirPage')
         var dirNextPageBtn = document.querySelector('#nextDirPage')
         var dirPageInfo = document.querySelector('#dirPageInfo')
@@ -1267,6 +1277,7 @@ function adminAppHtml(brand: string): string {
         var fileOffset = 0
         var fileLimit = readFilePageSize()
         pageSizeSelect.value = String(fileLimit)
+        dirPageSizeSelect.value = String(fileLimit)
         var fileTotal = 0
         var fileRequest = 0
         var filterTimer = null
@@ -1455,16 +1466,23 @@ function adminAppHtml(brand: string): string {
           if (fileOffset + fileLimit >= fileTotal) return
           loadFiles(fileOffset + fileLimit).catch(showLoadError)
         })
-        pageSizeSelect.addEventListener('change', function () {
-          var next = Number(pageSizeSelect.value)
+        function setPageSize(next) {
           if (FILE_PAGE_SIZES.indexOf(next) === -1) return
           fileLimit = next
           dirLimit = next
+          pageSizeSelect.value = String(next)
+          dirPageSizeSelect.value = String(next)
           try { localStorage.setItem(FILE_PAGE_SIZE_KEY, String(next)) } catch (error) {}
           fileOffset = 0
           dirOffset = 0
           loadFiles(0).catch(showLoadError)
           if (!directoryPageId) loadDirectories(0).catch(showLoadError)
+        }
+        pageSizeSelect.addEventListener('change', function () {
+          setPageSize(Number(pageSizeSelect.value))
+        })
+        dirPageSizeSelect.addEventListener('change', function () {
+          setPageSize(Number(dirPageSizeSelect.value))
         })
         function renderDirectories(list) {
           if (!list.length) {
