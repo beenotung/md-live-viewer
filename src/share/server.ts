@@ -10,6 +10,8 @@ import fs from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
 import { planByteRange } from '../shared/byte-range.ts'
@@ -21,6 +23,8 @@ import {
   parseRequestUrl,
 } from '../shared/request.ts'
 import { openStore } from './store.ts'
+import { sanitizeZipEntryName, zipStream } from './zip.ts'
+import type { ZipSource } from './zip.ts'
 import { memberSlugFromPath } from '../shared/directory-paths.ts'
 import type {
   DirectoryRow,
@@ -1392,7 +1396,10 @@ function adminAppHtml(brand: string): string {
           directoryLinks.innerHTML =
             '<p>Directory link: ' + shareLinkHtml({ share_url: current.share_url }) + '</p>' +
             '<p>Edit link: <a href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer">' +
-              escapeText(editUrl) + '</a> <button type="button" data-copy="' + escapeText(editUrl) + '">Copy</button></p>'
+              escapeText(editUrl) + '</a> <button type="button" data-copy="' + escapeText(editUrl) + '">Copy</button></p>' +
+            (current.file_count > 0
+              ? '<p>Archive: <a href="/d/' + encodeURIComponent(current.slug) + '/archive" download="' + escapeText(current.slug) + '.zip">Download .zip</a></p>'
+              : '')
         }
         function loadDirectories() {
           return fetch('/api/admin/directories')
@@ -3714,6 +3721,106 @@ export function createShareServer(
         return
       }
       await serveRawVersion(request, response, version, method)
+      return
+    }
+
+    let directoryArchiveRoute = /^\/d\/([^/]+)\/archive$/.exec(pathname)
+    if (
+      directoryArchiveRoute &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
+      let directorySlug = decodeId(directoryArchiveRoute[1])
+      let directory = directorySlug
+        ? store.getDirectoryBySlug(directorySlug)
+        : null
+      if (!directory || directory.deleted_at) {
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      let key = url.searchParams.get('key')
+      if (key) {
+        let retryAfter = retryAfterSeconds('redeem', request)
+        if (retryAfter) {
+          response.writeHead(429, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Retry-After': String(retryAfter),
+          })
+          response.end('Too many wrong keys')
+          return
+        }
+        let lookup = resolveDirectoryViewKey(store, key)
+        if (!lookup.ok) {
+          recordFailure('redeem', request)
+          response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+          response.end('Not found')
+          return
+        }
+        if (lookup.directory.id !== directory.id) {
+          response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+          response.end('Not found')
+          return
+        }
+        clearFailures('redeem', request)
+      } else {
+        let retryAfter = bearerRetryAfter(store, request)
+        if (retryAfter) {
+          response.writeHead(429, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Retry-After': String(retryAfter),
+          })
+          response.end('Too many wrong keys')
+          return
+        }
+        if (!isDirectoryViewer(request, secrets, store, directory)) {
+          response.writeHead(401, { 'Content-Type': 'text/plain; charset=utf-8' })
+          response.end('Unauthorized')
+          return
+        }
+      }
+
+      let sources: ZipSource[] = []
+      for (let item of store.listDirectoryFiles(directory.id)) {
+        let version = item.version
+        if (!version) continue
+        let name = sanitizeZipEntryName(version.filename)
+        if (!name) {
+          let ext = path.extname(version.filename)
+          name =
+            item.file.slug + (/^\.[A-Za-z0-9]{1,10}$/.test(ext) ? ext : '')
+        }
+        let filePath = blobPath(uploadsDir, version.id, version.filename)
+        try {
+          let stats = await fs.promises.stat(filePath)
+          if (!stats.isFile()) throw new Error('not a file')
+        } catch {
+          response.writeHead(500, {
+            'Content-Type': 'text/plain; charset=utf-8',
+          })
+          response.end('Archive member missing')
+          return
+        }
+        sources.push({
+          name,
+          size: version.size,
+          mtime: new Date(version.updated_at),
+          open: () => fs.createReadStream(filePath),
+        })
+      }
+      response.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="${directory.slug}.zip"`,
+        'Cache-Control': 'no-store',
+      })
+      if (method === 'HEAD') {
+        response.end()
+        return
+      }
+      try {
+        await pipeline(Readable.from(zipStream(sources)), response)
+      } catch {
+        response.destroy()
+      }
       return
     }
 

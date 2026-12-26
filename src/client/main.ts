@@ -53,6 +53,7 @@ let themeIcon = document.querySelector<HTMLElement>('#themeIcon')!
 let copyPathBtn = document.querySelector<HTMLButtonElement>('#copyPathBtn')!
 /** Share mode's own button: the viewer keeps `copyPathBtn` for paths. */
 let copyLinkBtn = document.querySelector<HTMLButtonElement>('#copyLinkBtn')!
+let archiveLink = document.querySelector<HTMLAnchorElement>('#archiveLink')!
 let copyRawBtn = document.querySelector<HTMLButtonElement>('#copyRawBtn')!
 let printBtn = document.querySelector<HTMLButtonElement>('#printBtn')!
 let wrapBtn = document.querySelector<HTMLButtonElement>('#wrapBtn')!
@@ -3879,6 +3880,10 @@ function renderDirectoryPage(
   document.title = `${directory.title} - ${brand}`
   copyRawBtn.disabled = true
   printBtn.disabled = true
+  archiveLink.hidden = directory.files.length === 0
+  archiveLink.href = `/d/${encodeURIComponent(directory.slug)}/archive`
+  archiveLink.download = `${directory.slug}.zip`
+  archiveLink.title = 'Download every file in this directory as a zip'
   copyLinkBtn.disabled = false
   copyLinkBtn.textContent = COPY_URL_ICON
   copyLinkBtn.title = 'Copy directory link (view key — read-only)'
@@ -3992,6 +3997,7 @@ function renderDirectoryPage(
 async function bootFiles(config: ServerConfig) {
   pageMode = 'files'
   document.documentElement.dataset.mode = 'files'
+  archiveLink.hidden = true
   if (config.brand) brandNode.textContent = config.brand
 
   currentDirectorySlug = null
@@ -4020,6 +4026,7 @@ async function bootFiles(config: ServerConfig) {
     showFileError('No file selected')
     return
   }
+  if (route.kind !== 'directory') archiveLink.remove()
   if (shareSlug || shareDirectory) {
     try {
       let clean =

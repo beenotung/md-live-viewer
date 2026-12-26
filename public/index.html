@@ -173,6 +173,23 @@
         padding: 0 0.6rem;
         font-size: 0.8rem;
       }
+      #archiveLink {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 2rem;
+        padding: 0 0.55rem;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+        background: transparent;
+        color: inherit;
+        text-decoration: none;
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
+      #archiveLink:hover {
+        background: var(--accent-soft);
+      }
       /* The editing actions read better as words than as emoji at 16px. */
       #newVersionBtn,
       #versionsBtn,
@@ -1599,6 +1616,7 @@
       <button id="copyRawBtn" title="Copy raw Markdown" disabled>📄</button>
       <button id="copyPathBtn" title="Copy path" disabled>📁</button>
       <button id="copyLinkBtn" title="Copy link" disabled>🔗</button>
+      <a id="archiveLink" href="#" title="Download this directory as a zip" download hidden>Download .zip</a>
       <button id="keysBtn" type="button" title="View or change the keys" hidden>🔑</button>
       <button id="newVersionBtn" type="button" title="Upload a new version — the current one stays in the history" hidden>Update</button>
       <button id="versionsBtn" type="button" title="Version history" hidden>Versions</button>
