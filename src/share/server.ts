@@ -1048,13 +1048,12 @@ function adminPage(brand: string, body: string): string {
   #themeBtn { margin-top: 0; padding: .3rem .5rem; background: transparent; color: var(--fg); border: 1px solid var(--border); }
   .muted { color: var(--muted); font-size: .8rem; margin-top: .15rem; }
   code.copy:hover { background: var(--accent-soft); }
-  select { width: 100%; box-sizing: border-box; padding: .45rem .55rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); font: inherit; }
   .dir-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
   .dir-create label { margin-bottom: 0; }
   .dir-create button { margin-top: 0; }
   .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
+  .upload-target[hidden] { display: none; }
   .upload-target label { margin-bottom: 0; white-space: nowrap; }
-  .upload-target select { flex: 1 1 14rem; width: auto; }
   .dir-list { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
   .dir-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); }
   .dir-list .grow { flex: 1 1 auto; }
@@ -1123,11 +1122,8 @@ function adminAppHtml(brand: string): string {
         <input id="file" type="file" multiple hidden>
         <div id="progress" class="progress"></div>
       </div>
-      <div class="upload-target">
-        <label for="uploadTarget">Upload into</label>
-        <select id="uploadTarget">
-          <option value="">Loose files (one share each)</option>
-        </select>
+      <div id="uploadTarget" class="upload-target" hidden>
+        <span id="uploadTargetLabel"></span>
       </div>
       <div id="uploadPanel" class="upload-panel" hidden>
         <div class="upload-file"><strong id="uploadName"></strong> <span id="uploadSize" class="muted"></span></div>
@@ -1207,6 +1203,8 @@ function adminAppHtml(brand: string): string {
         var dirError = document.querySelector('#dirError')
         var directoriesList = document.querySelector('#directories')
         var uploadTarget = document.querySelector('#uploadTarget')
+        var uploadTargetLabel = document.querySelector('#uploadTargetLabel')
+        var uploadDirectory = ''
         var adminHome = document.querySelector('#adminHome')
         var directoryView = document.querySelector('#directoryView')
         var directoryHeading = document.querySelector('#directoryHeading')
@@ -1427,25 +1425,21 @@ function adminAppHtml(brand: string): string {
           }).join('')
         }
         function populateUploadTarget(list) {
-          var previous = uploadTarget.value
-          uploadTarget.innerHTML = '<option value="">Loose files (one share each)</option>' +
-            list.map(function (item) {
-              return '<option value="' + escapeText(item.slug) + '">Directory: ' +
-                escapeText(item.title) + ' (' + escapeText(item.slug) + ')</option>'
-            }).join('')
-          if (directoryPageId) {
-            for (var i = 0; i < list.length; i++) {
-              if (list[i].id === directoryPageId) uploadTarget.value = list[i].slug
-            }
-            uploadTarget.disabled = true
+          if (!directoryPageId) {
+            uploadDirectory = ''
+            uploadTarget.hidden = true
+            uploadTargetLabel.textContent = ''
             return
           }
-          uploadTarget.disabled = false
-          var found = false
-          for (var j = 0; j < list.length; j++) {
-            if (list[j].slug === previous) found = true
+          var current = null
+          for (var i = 0; i < list.length; i++) {
+            if (list[i].id === directoryPageId) current = list[i]
           }
-          if (found) uploadTarget.value = previous
+          uploadDirectory = current ? current.slug : ''
+          uploadTarget.hidden = !current
+          uploadTargetLabel.textContent = current
+            ? 'Uploading into ' + current.title + ' (' + current.slug + ')'
+            : ''
         }
         function renderDirectoryView() {
           var current = null
@@ -1561,11 +1555,7 @@ function adminAppHtml(brand: string): string {
               links.innerHTML =
                 '<p>Directory link: ' + shareLinkHtml(result) + '</p>' +
                 '<p>Admin page: ' + pageLinkHtml({ url: '/admin/directories/' + result.id }) + '</p>'
-              load()
-                .then(function () {
-                  if (!directoryPageId) uploadTarget.value = result.slug
-                })
-                .catch(showLoadError)
+              load().catch(showLoadError)
             })
             .catch(function (error) {
               dirError.textContent = error.message
@@ -1590,7 +1580,7 @@ function adminAppHtml(brand: string): string {
           uploadViewKey.value = ''
           uploadEditKey.value = ''
           uploadTitle.focus()
-          var directory = uploadTarget.value
+          var directory = uploadDirectory
           uploadViewKeyRow.hidden = Boolean(directory)
           uploadEditKeyRow.hidden = Boolean(directory)
         }
@@ -1669,7 +1659,7 @@ function adminAppHtml(brand: string): string {
 
         function uploadPending() {
           if (!pending) return
-          var directory = uploadTarget.value
+          var directory = uploadDirectory
           sendUpload(pending, {
             directory: directory,
             title: uploadTitle.value.trim(),
@@ -1705,7 +1695,7 @@ function adminAppHtml(brand: string): string {
         function uploadBatch(files) {
           var total = files.length
           var results = []
-          var directory = uploadTarget.value || ''
+          var directory = uploadDirectory
           batchActive = true
           pending = null
           panel.hidden = true

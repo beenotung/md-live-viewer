@@ -41,6 +41,8 @@ test('directories share one key pair, list, serve members and revoke on rotation
     let adminHtml = await adminPage.text()
     assert.match(adminHtml, /id="dirTitle"/)
     assert.match(adminHtml, /id="dirSlug"/)
+    assert.doesNotMatch(adminHtml, /<select id="uploadTarget"/)
+    assert.doesNotMatch(adminHtml, /Upload into/)
     assert.match(adminHtml, /id="uploadTarget"/)
     assert.match(adminHtml, /X-Directory/)
     assert.match(adminHtml, /function renderDirectoryView/)
