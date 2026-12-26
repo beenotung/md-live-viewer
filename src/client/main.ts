@@ -3932,6 +3932,24 @@ function renderDirectoryPreview(
   return preview
 }
 
+function directoryFileLines(entry: SharedDirectoryFile): {
+  name: string
+  meta: string
+} {
+  let baseName = entry.filename.replace(/\.[^.]+$/, '')
+  let title = entry.title?.trim() ?? ''
+  let showTitle = Boolean(title) && title !== baseName
+  let name = showTitle ? title : entry.filename || entry.slug
+  let meta = (
+    showTitle
+      ? [entry.filename, formatBytes(entry.size), `v${entry.version}`]
+      : [formatBytes(entry.size), `v${entry.version}`]
+  )
+    .filter(Boolean)
+    .join(' · ')
+  return { name, meta }
+}
+
 function renderDirectoryList(directory: SharedDirectory): HTMLElement {
   let list = document.createElement('ul')
   list.className = 'directory-list'
@@ -3940,18 +3958,13 @@ function renderDirectoryList(directory: SharedDirectory): HTMLElement {
     let link = document.createElement('a')
     link.className = 'directory-file'
     link.href = entry.url
+    let lines = directoryFileLines(entry)
     let name = document.createElement('span')
     name.className = 'name'
-    name.textContent = entry.title || entry.filename || entry.slug
+    name.textContent = lines.name
     let meta = document.createElement('span')
     meta.className = 'meta'
-    meta.textContent = [
-      entry.filename,
-      formatBytes(entry.size),
-      `v${entry.version}`,
-    ]
-      .filter(Boolean)
-      .join(' · ')
+    meta.textContent = lines.meta
     link.append(name, meta)
     item.append(link)
     list.append(item)
@@ -3970,18 +3983,13 @@ function renderDirectoryGrid(directory: SharedDirectory): HTMLElement {
     link.append(renderDirectoryPreview(directory, entry))
     let info = document.createElement('div')
     info.className = 'directory-card-info'
+    let lines = directoryFileLines(entry)
     let name = document.createElement('span')
     name.className = 'name'
-    name.textContent = entry.title || entry.filename || entry.slug
+    name.textContent = lines.name
     let meta = document.createElement('span')
     meta.className = 'meta'
-    meta.textContent = [
-      entry.filename,
-      formatBytes(entry.size),
-      `v${entry.version}`,
-    ]
-      .filter(Boolean)
-      .join(' · ')
+    meta.textContent = lines.meta
     info.append(name, meta)
     link.append(info)
     item.append(link)
