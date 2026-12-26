@@ -376,6 +376,34 @@
         flex: none;
         white-space: nowrap;
       }
+      /* The step each version introduced; NULL rows render no badge. */
+      .version-badge {
+        flex: none;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .version-badge .badge-add {
+        color: #22863a;
+      }
+      .version-badge .badge-remove {
+        color: #b31d28;
+      }
+      :root[data-theme='dark'] .version-badge .badge-add {
+        color: #85e89d;
+      }
+      :root[data-theme='dark'] .version-badge .badge-remove {
+        color: #f97583;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) .version-badge .badge-add {
+          color: #85e89d;
+        }
+        :root:not([data-theme]) .version-badge .badge-remove {
+          color: #f97583;
+        }
+      }
       .version-row button.open,
       .version-row a.open {
         border-color: var(--accent);
@@ -386,6 +414,239 @@
       #wrapBtn.active {
         background: var(--accent-soft);
         border-color: var(--accent);
+      }
+      /* Compare-with-live panel: a diff of source lines, not rendered markdown. */
+      .compare-panel {
+        width: min(52rem, 94vw);
+        max-height: 80vh;
+      }
+      /* Split needs two readable columns; Auto only picks it on a wide screen. */
+      .compare-panel.split {
+        width: min(72rem, 96vw);
+      }
+      .compare-head {
+        display: block;
+      }
+      .compare-head-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .compare-heading {
+        display: flex;
+        align-items: baseline;
+        gap: 0.6rem;
+        min-width: 0;
+        flex-wrap: wrap;
+      }
+      .compare-heading strong {
+        white-space: nowrap;
+      }
+      .compare-base {
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .compare-with {
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      #compareTarget {
+        max-width: 18rem;
+        padding: 0.25rem 0.4rem;
+        border: 1px solid var(--border);
+        border-radius: 0.35rem;
+        background: var(--bg);
+        color: var(--fg);
+        font: inherit;
+        font-size: 0.85rem;
+      }
+      .compare-arrow {
+        white-space: nowrap;
+      }
+      .compare-counts {
+        color: var(--muted);
+        font-size: 0.8rem;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .compare-counts .count-add {
+        color: #22863a;
+      }
+      .compare-counts .count-remove {
+        color: #b31d28;
+      }
+      .compare-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.4rem;
+        margin-top: 0.5rem;
+      }
+      .compare-layout {
+        display: inline-flex;
+      }
+      .compare-layout button {
+        border-radius: 0;
+      }
+      .compare-layout button:first-child {
+        border-top-left-radius: 0.3rem;
+        border-bottom-left-radius: 0.3rem;
+      }
+      .compare-layout button:last-child {
+        border-top-right-radius: 0.3rem;
+        border-bottom-right-radius: 0.3rem;
+      }
+      .compare-layout button + button {
+        border-left: 0;
+      }
+      .compare-layout button[aria-pressed='true'] {
+        background: var(--accent-soft);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      #compareDirection,
+      #compareDeleteToggle {
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
+      #compareDeleteToggle[aria-pressed='false'] {
+        border-color: var(--border);
+        color: var(--muted);
+      }
+      .compare-body {
+        padding: 0.4rem 0;
+        gap: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.82rem;
+        line-height: 1.5;
+      }
+      .compare-empty {
+        padding: 0.5rem 0.9rem 0.7rem;
+        color: var(--muted);
+      }
+      .diff-line {
+        display: flex;
+        align-items: baseline;
+        padding: 0 0.8rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .diff-no {
+        flex: none;
+        width: 3.2em;
+        padding-right: 0.5em;
+        color: var(--muted);
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        user-select: none;
+      }
+      .diff-sign {
+        flex: none;
+        width: 1.4em;
+        text-align: center;
+        user-select: none;
+      }
+      .diff-text {
+        flex: 1;
+        min-width: 0;
+      }
+      .diff-line.add,
+      .diff-cell.add {
+        background: #f0fff4;
+        color: #22863a;
+      }
+      .diff-line.remove,
+      .diff-cell.remove {
+        background: #ffeef0;
+        color: #b31d28;
+      }
+      .diff-gap,
+      .diff-removed-marker {
+        padding: 0.25rem 0.9rem;
+        color: var(--muted);
+        font-size: 0.78rem;
+      }
+      .diff-gap {
+        text-align: center;
+        letter-spacing: 0.15em;
+      }
+      /* Split view: paired cells share one grid so the columns stay aligned. */
+      .diff-columns {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 0.75rem;
+      }
+      .diff-columns span {
+        padding: 0.3rem 0.6rem;
+      }
+      .diff-columns span + span {
+        border-left: 1px solid var(--border);
+      }
+      .diff-split {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+      }
+      .diff-cell {
+        display: flex;
+        align-items: baseline;
+        min-width: 0;
+        padding: 0 0.5rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .diff-cell + .diff-cell {
+        border-left: 1px solid var(--border);
+      }
+      .diff-cell .diff-no {
+        width: 2.8em;
+      }
+      .diff-cell.removed-marker {
+        color: var(--muted);
+        font-size: 0.78rem;
+      }
+      .diff-split .diff-gap {
+        grid-column: 1 / -1;
+      }
+      :root[data-theme='dark'] .compare-counts .count-add {
+        color: #85e89d;
+      }
+      :root[data-theme='dark'] .compare-counts .count-remove {
+        color: #f97583;
+      }
+      :root[data-theme='dark'] .diff-line.add,
+      :root[data-theme='dark'] .diff-cell.add {
+        background: rgba(46, 160, 67, 0.15);
+        color: #85e89d;
+      }
+      :root[data-theme='dark'] .diff-line.remove,
+      :root[data-theme='dark'] .diff-cell.remove {
+        background: rgba(248, 81, 73, 0.15);
+        color: #f97583;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) .compare-counts .count-add {
+          color: #85e89d;
+        }
+        :root:not([data-theme]) .compare-counts .count-remove {
+          color: #f97583;
+        }
+        :root:not([data-theme]) .diff-line.add,
+        :root:not([data-theme]) .diff-cell.add {
+          background: rgba(46, 160, 67, 0.15);
+          color: #85e89d;
+        }
+        :root:not([data-theme]) .diff-line.remove,
+        :root:not([data-theme]) .diff-cell.remove {
+          background: rgba(248, 81, 73, 0.15);
+          color: #f97583;
+        }
       }
       #themeBtn:hover,
       #copyRawBtn:hover:not(:disabled),
@@ -1343,6 +1604,31 @@
         <button id="versionsClose" type="button" title="Close">✕</button>
       </div>
       <div id="versionsList" class="panel-body"></div>
+    </div>
+    <div id="comparePanel" class="panel compare-panel" hidden>
+      <div class="panel-head compare-head">
+        <div class="compare-head-row">
+          <div class="compare-heading">
+            <strong>Compare</strong>
+            <span id="compareBase" class="compare-base">v1</span>
+            <span class="compare-with">with</span>
+            <select id="compareTarget" aria-label="Compare with version"></select>
+            <strong id="compareTitle" class="compare-arrow">v1 → current</strong>
+            <span id="compareCounts" class="compare-counts"></span>
+          </div>
+          <button id="compareClose" type="button" title="Close">✕</button>
+        </div>
+        <div class="compare-toolbar">
+          <div class="compare-layout" role="group" aria-label="Diff layout">
+            <button id="layoutAuto" type="button" aria-pressed="true" title="Split on a wide screen, unified when narrow">Auto</button>
+            <button id="layoutUnified" type="button" aria-pressed="false" title="One column, even on a wide screen">Unified</button>
+            <button id="layoutSplit" type="button" aria-pressed="false" title="Two columns, even on a narrow screen">Split</button>
+          </div>
+          <button id="compareDirection" type="button" hidden>Switch direction</button>
+          <button id="compareDeleteToggle" type="button" title="Show or hide removed lines" aria-pressed="true">Hide deletions</button>
+        </div>
+      </div>
+      <div id="compareBody" class="panel-body compare-body"></div>
     </div>
     <button id="copyPlainBtn" type="button" hidden title="Copy as plain text" aria-label="Copy as plain text">Copy plain text</button>
     <div id="lightbox" hidden>

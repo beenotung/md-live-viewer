@@ -23,6 +23,8 @@ import 'prismjs/components/prism-css'
 import 'prismjs/components/prism-diff'
 
 import { compareNames } from '../shared/compare-names.ts'
+import { diffLines } from '../shared/line-diff.ts'
+import type { DiffLine, DiffRow, LineDiff } from '../shared/line-diff.ts'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -2492,6 +2494,543 @@ type VersionRow = {
   created_at: string
   deleted: boolean
   current: boolean
+  /** Lines this version added over its predecessor; null when not computed. */
+  lines_added: number | null
+  /** Lines this version removed from its predecessor; null when not computed. */
+  lines_removed: number | null
+  /** What the version's bytes render as; only text/markdown can be diffed. */
+  viewer: SharedFile['viewer']
+}
+
+/** The other side of a comparison: the live version or a numbered one. */
+type CompareTarget = 'current' | number
+
+function isTextVersion(row: VersionRow): boolean {
+  return row.viewer === 'text' || row.viewer === 'markdown'
+}
+
+/** Auto picks split on a wide screen; the other two are explicit overrides. */
+type CompareLayout = 'auto' | 'unified' | 'split'
+
+function readCompareLayout(): CompareLayout {
+  let value = localStorage.getItem('md-live-viewer:diff-layout')
+  return value === 'auto' || value === 'unified' || value === 'split'
+    ? value
+    : 'auto'
+}
+
+/** Fetch one version (or the live one) of the file this page is showing. */
+async function fetchSharedFileVersion(
+  file: SharedFile,
+  share_key: string | null,
+  version: number | null,
+  options: { allowDeleted?: boolean } = {},
+): Promise<SharedFile> {
+  let url = `/api/files/${encodeURIComponent(file.slug)}`
+  if (version !== null) {
+    url += `?version=${version}`
+    if (options.allowDeleted) url += '&allow_deleted=1'
+  }
+  let response = await fetch(url, {
+    headers: share_key ? { 'X-Page-Key': share_key } : {},
+  })
+  if (!response.ok) {
+    throw new Error(`Could not load the version (${response.status})`)
+  }
+  return (await response.json()) as SharedFile
+}
+
+/**
+ * The live version's source text. A page that already shows the live version
+ * has it in memory, so the panel and the per-row badges do not re-download it.
+ */
+async function liveSourceText(
+  file: SharedFile,
+  share_key: string | null,
+): Promise<string | null> {
+  if (file.is_current !== false && typeof file.content === 'string') {
+    return file.content
+  }
+  try {
+    let liveFile = await fetchSharedFileVersion(file, share_key, null)
+    return typeof liveFile.content === 'string' ? liveFile.content : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Compare any two versions of the shared file. The panel is a source-line
+ * diff on purpose: diffing rendered HTML breaks on tables, fences and math,
+ * and the reader wants the Markdown source. Every line goes in through
+ * `textContent` — this renders untrusted text.
+ *
+ * The base is the row that was clicked; the picker chooses the other side
+ * (current first, then every other version newest first). The swap flips the
+ * pair's orientation without changing the chosen pair. It is per-view, not a
+ * preference: it is a question asked about this comparison, not a setting.
+ */
+function setupComparePanel(options: {
+  loadVersionText: (version: number) => Promise<string | null>
+  loadLiveText: () => Promise<string | null>
+}) {
+  let panel = document.querySelector<HTMLElement>('#comparePanel')
+  let title = document.querySelector<HTMLElement>('#compareTitle')
+  let counts = document.querySelector<HTMLElement>('#compareCounts')
+  let body = document.querySelector<HTMLElement>('#compareBody')
+  let close = document.querySelector<HTMLButtonElement>('#compareClose')
+  let baseLabel = document.querySelector<HTMLElement>('#compareBase')
+  let targetPicker =
+    document.querySelector<HTMLSelectElement>('#compareTarget')
+  let deleteToggle =
+    document.querySelector<HTMLButtonElement>('#compareDeleteToggle')
+  let directionButton =
+    document.querySelector<HTMLButtonElement>('#compareDirection')
+  let layoutAuto = document.querySelector<HTMLButtonElement>('#layoutAuto')
+  let layoutUnified =
+    document.querySelector<HTMLButtonElement>('#layoutUnified')
+  let layoutSplit = document.querySelector<HTMLButtonElement>('#layoutSplit')
+  if (
+    !panel ||
+    !title ||
+    !counts ||
+    !body ||
+    !close ||
+    !baseLabel ||
+    !targetPicker ||
+    !deleteToggle ||
+    !directionButton ||
+    !layoutAuto ||
+    !layoutUnified ||
+    !layoutSplit
+  ) {
+    return null
+  }
+
+  let showDeletions =
+    localStorage.getItem('md-live-viewer:diff-deletions') !== 'off'
+  let layoutMode = readCompareLayout()
+  let renderedLayout: 'unified' | 'split' | null = null
+  let direction: 'forward' | 'reverse' = 'forward'
+  let baseVersion: number | null = null
+  let target: CompareTarget | null = null
+  let baseText: string | null = null
+  let targetText: string | null = null
+  let diff: LineDiff | null = null
+  let loadToken = 0
+
+  close.addEventListener('click', () => (panel!.hidden = true))
+
+  function applyDeleteToggle() {
+    deleteToggle!.setAttribute('aria-pressed', String(showDeletions))
+    deleteToggle!.textContent = showDeletions
+      ? 'Hide deletions'
+      : 'Show deletions'
+    deleteToggle!.title = showDeletions
+      ? 'Removed lines are shown — click to hide them'
+      : 'Removed lines are hidden — a marker keeps each removal visible'
+  }
+
+  deleteToggle.addEventListener('click', () => {
+    showDeletions = !showDeletions
+    localStorage.setItem(
+      'md-live-viewer:diff-deletions',
+      showDeletions ? 'on' : 'off',
+    )
+    applyDeleteToggle()
+    renderDiff()
+  })
+
+  function targetLabel(chosen: CompareTarget | null): string {
+    if (chosen === null) return 'selected'
+    return chosen === 'current' ? 'current' : `v${chosen}`
+  }
+
+  /** The two column labels in the order the diff is rendered. */
+  function pairLabels(): [string, string] {
+    if (baseVersion === null || target === null) return ['old', 'new']
+    return direction === 'forward'
+      ? [`v${baseVersion}`, targetLabel(target)]
+      : [targetLabel(target), `v${baseVersion}`]
+  }
+
+  function applyDirection() {
+    directionButton!.hidden = baseVersion === null || target === null
+    if (baseVersion === null || target === null) return
+    directionButton!.textContent =
+      direction === 'forward'
+        ? `Switch to ${targetLabel(target)} → v${baseVersion}`
+        : `Switch to v${baseVersion} → ${targetLabel(target)}`
+    directionButton!.title = 'Swap the two sides of this comparison'
+  }
+
+  directionButton.addEventListener('click', () => {
+    if (baseVersion === null || target === null) return
+    direction = direction === 'forward' ? 'reverse' : 'forward'
+    applyDirection()
+    rebuildDiff()
+  })
+
+  function effectiveLayout(): 'unified' | 'split' {
+    if (layoutMode === 'split') return 'split'
+    if (layoutMode === 'unified') return 'unified'
+    // Auto: two columns only where each gets a usable width.
+    return window.innerWidth >= 900 ? 'split' : 'unified'
+  }
+
+  function applyLayout() {
+    layoutAuto!.setAttribute('aria-pressed', String(layoutMode === 'auto'))
+    layoutUnified!.setAttribute(
+      'aria-pressed',
+      String(layoutMode === 'unified'),
+    )
+    layoutSplit!.setAttribute('aria-pressed', String(layoutMode === 'split'))
+    panel!.classList.toggle('split', effectiveLayout() === 'split')
+  }
+
+  function setLayout(mode: CompareLayout) {
+    layoutMode = mode
+    localStorage.setItem('md-live-viewer:diff-layout', mode)
+    applyLayout()
+    renderDiff()
+  }
+
+  layoutAuto.addEventListener('click', () => setLayout('auto'))
+  layoutUnified.addEventListener('click', () => setLayout('unified'))
+  layoutSplit.addEventListener('click', () => setLayout('split'))
+
+  window.addEventListener('resize', () => {
+    applyLayout()
+    if (diff && effectiveLayout() !== renderedLayout) renderDiff()
+  })
+
+  /**
+   * Fill the picker: Current pinned first, then every other version in the
+   * list's newest-first order, excluding the base. A non-text version stays
+   * visible but disabled with the reason, so its absence is explained rather
+   * than silent.
+   */
+  function fillTargetPicker(
+    base: VersionRow,
+    versions: VersionRow[],
+  ): CompareTarget | null {
+    let current = versions.find(row => row.current)
+    let choices: { value: string; label: string; disabled: boolean }[] = []
+    if (current && current.version !== base.version) {
+      let text = isTextVersion(current)
+      choices.push({
+        value: 'current',
+        label: text ? 'Current' : 'Current (binary)',
+        disabled: !text,
+      })
+    }
+    for (let row of versions) {
+      if (row.version === base.version || row.current) continue
+      let text = isTextVersion(row)
+      let label = `v${row.version}`
+      if (row.deleted) label += ' (deleted)'
+      if (!text) label += ' (binary)'
+      choices.push({ value: String(row.version), label, disabled: !text })
+    }
+    targetPicker!.replaceChildren(
+      ...choices.map(choice => {
+        let option = document.createElement('option')
+        option.value = choice.value
+        option.textContent = choice.label
+        option.disabled = choice.disabled
+        return option
+      }),
+    )
+    let first = choices.find(choice => !choice.disabled)
+    if (!first) return null
+    return first.value === 'current' ? 'current' : Number(first.value)
+  }
+
+  targetPicker.addEventListener('change', () => {
+    if (baseVersion === null) return
+    let value = targetPicker!.value
+    if (!value) return
+    let chosen: CompareTarget =
+      value === 'current' ? 'current' : Number(value)
+    if (chosen === target) return
+    void loadPair(baseVersion, chosen)
+  })
+
+  function empty(message: string) {
+    let node = document.createElement('div')
+    node.className = 'compare-empty'
+    node.textContent = message
+    body!.replaceChildren(node)
+  }
+
+  function lineRow(row: DiffLine): HTMLElement {
+    let line = document.createElement('div')
+    line.className =
+      'diff-line' +
+      (row.kind === 'add' ? ' add' : row.kind === 'remove' ? ' remove' : '')
+
+    let oldNumber = document.createElement('span')
+    oldNumber.className = 'diff-no'
+    oldNumber.textContent = row.oldLine === null ? '' : String(row.oldLine)
+
+    let newNumber = document.createElement('span')
+    newNumber.className = 'diff-no'
+    newNumber.textContent = row.newLine === null ? '' : String(row.newLine)
+
+    let sign = document.createElement('span')
+    sign.className = 'diff-sign'
+    sign.textContent =
+      row.kind === 'add' ? '+' : row.kind === 'remove' ? '-' : ''
+
+    let text = document.createElement('span')
+    text.className = 'diff-text'
+    text.textContent = row.text
+
+    line.append(oldNumber, newNumber, sign, text)
+    return line
+  }
+
+  function gapRow(skipped: number): HTMLElement {
+    let row = document.createElement('div')
+    row.className = 'diff-gap'
+    row.textContent = `⋯ ${skipped} unchanged ${skipped === 1 ? 'line' : 'lines'}`
+    return row
+  }
+
+  function removedMarker(count: number): HTMLElement {
+    let row = document.createElement('div')
+    row.className = 'diff-removed-marker'
+    row.textContent = `… ${count} ${count === 1 ? 'line' : 'lines'} removed`
+    return row
+  }
+
+  function countNode(kind: 'added' | 'removed', value: number): HTMLElement {
+    let node = document.createElement('span')
+    node.className = kind === 'added' ? 'count-add' : 'count-remove'
+    node.textContent = `${value} ${kind}`
+    return node
+  }
+
+  function unifiedRows(rows: DiffRow[]): HTMLElement[] {
+    let nodes: HTMLElement[] = []
+    let index = 0
+    while (index < rows.length) {
+      let row = rows[index]
+      if (row.kind === 'gap') {
+        nodes.push(gapRow(row.skipped))
+        index++
+        continue
+      }
+      if (row.kind === 'remove' && !showDeletions) {
+        let count = 0
+        while (index < rows.length && rows[index].kind === 'remove') {
+          count++
+          index++
+        }
+        nodes.push(removedMarker(count))
+        continue
+      }
+      nodes.push(lineRow(row))
+      index++
+    }
+    return nodes
+  }
+
+  function splitCell(
+    row: DiffLine,
+    kind: DiffLine['kind'],
+    side: 'left' | 'right',
+  ): HTMLElement {
+    let cell = document.createElement('div')
+    cell.className = 'diff-cell ' + kind
+    let number = document.createElement('span')
+    number.className = 'diff-no'
+    let line = side === 'left' ? row.oldLine : row.newLine
+    number.textContent = line === null ? '' : String(line)
+    let sign = document.createElement('span')
+    sign.className = 'diff-sign'
+    sign.textContent = kind === 'add' ? '+' : kind === 'remove' ? '-' : ''
+    let text = document.createElement('span')
+    text.className = 'diff-text'
+    text.textContent = row.text
+    cell.append(number, sign, text)
+    return cell
+  }
+
+  function blankCell(): HTMLElement {
+    let cell = document.createElement('div')
+    cell.className = 'diff-cell blank'
+    return cell
+  }
+
+  function removedMarkerCell(count: number): HTMLElement {
+    let cell = document.createElement('div')
+    cell.className = 'diff-cell removed-marker'
+    cell.textContent = `… ${count} ${count === 1 ? 'line' : 'lines'} removed`
+    return cell
+  }
+
+  function splitRows(rows: DiffRow[]): HTMLElement[] {
+    let columns = document.createElement('div')
+    columns.className = 'diff-columns'
+    let labels = pairLabels()
+    for (let label of labels) {
+      let span = document.createElement('span')
+      span.textContent = label
+      columns.append(span)
+    }
+
+    let grid = document.createElement('div')
+    grid.className = 'diff-split'
+    let index = 0
+    while (index < rows.length) {
+      let row = rows[index]
+      if (row.kind === 'gap') {
+        grid.append(gapRow(row.skipped))
+        index++
+        continue
+      }
+      if (row.kind === 'context') {
+        grid.append(splitCell(row, 'context', 'left'))
+        grid.append(splitCell(row, 'context', 'right'))
+        index++
+        continue
+      }
+      // A change block: pair removals with additions row by row and fill the
+      // shorter side with blanks, so a 3-removal/1-addition change reads as
+      // one paired row plus two removal-only rows rather than two lists.
+      let removes: DiffLine[] = []
+      let adds: DiffLine[] = []
+      while (index < rows.length) {
+        let change = rows[index]
+        if (change.kind === 'context' || change.kind === 'gap') break
+        if (change.kind === 'remove') removes.push(change)
+        else adds.push(change)
+        index++
+      }
+      if (removes.length > 0 && !showDeletions) {
+        // Hidden deletions still explain the left column; the right stays
+        // blank rather than becoming an unexplained empty half.
+        grid.append(removedMarkerCell(removes.length))
+        grid.append(blankCell())
+        for (let add of adds) {
+          grid.append(blankCell())
+          grid.append(splitCell(add, 'add', 'right'))
+        }
+        continue
+      }
+      let pairCount = Math.max(removes.length, adds.length)
+      for (let pair = 0; pair < pairCount; pair++) {
+        let removed = removes[pair]
+        let added = adds[pair]
+        grid.append(
+          removed ? splitCell(removed, 'remove', 'left') : blankCell(),
+        )
+        grid.append(added ? splitCell(added, 'add', 'right') : blankCell())
+      }
+    }
+    return [columns, grid]
+  }
+
+  function renderDiff() {
+    if (!diff) return
+    if (diff.rows.length === 0) {
+      renderedLayout = null
+      empty('No changes in this direction.')
+      return
+    }
+    let layout = effectiveLayout()
+    renderedLayout = layout
+    body!.replaceChildren(
+      ...(layout === 'split' ? splitRows(diff.rows) : unifiedRows(diff.rows)),
+    )
+  }
+
+  /** Recompute the diff from the cached texts for the chosen direction. */
+  function rebuildDiff() {
+    if (
+      baseVersion === null ||
+      target === null ||
+      baseText === null ||
+      targetText === null
+    ) {
+      return
+    }
+    let before = direction === 'forward' ? baseText : targetText
+    let after = direction === 'forward' ? targetText : baseText
+    let [fromLabel, toLabel] = pairLabels()
+    diff = diffLines(before, after)
+    title!.textContent = `${fromLabel} → ${toLabel}`
+    counts!.replaceChildren(
+      countNode('added', diff.added),
+      document.createTextNode(' · '),
+      countNode('removed', diff.removed),
+    )
+    renderDiff()
+  }
+
+  /**
+   * Load one chosen pair. Both loaders cache, so changing the target or the
+   * base only fetches a version the panel has not seen yet.
+   */
+  async function loadPair(base: number, chosen: CompareTarget) {
+    let token = ++loadToken
+    baseVersion = base
+    target = chosen
+    baseText = null
+    targetText = null
+    diff = null
+    direction = 'forward'
+    baseLabel!.textContent = `v${base}`
+    targetPicker!.value = chosen === 'current' ? 'current' : String(chosen)
+    applyDirection()
+    title!.textContent = `v${base} → ${targetLabel(chosen)}`
+    counts!.replaceChildren()
+    empty('Loading…')
+    try {
+      let [fromText, toText] = await Promise.all([
+        options.loadVersionText(base),
+        chosen === 'current'
+          ? options.loadLiveText()
+          : options.loadVersionText(chosen),
+      ])
+      if (token !== loadToken) return
+      if (fromText === null || toText === null) {
+        empty('One side of this pair has no source text to compare.')
+        return
+      }
+      baseText = fromText
+      targetText = toText
+      rebuildDiff()
+    } catch (error) {
+      if (token !== loadToken) return
+      empty(error instanceof Error ? error.message : 'Could not load the diff')
+    }
+  }
+
+  async function open(base: number, versions: VersionRow[]) {
+    panel!.hidden = false
+    applyLayout()
+    let baseRow = versions.find(row => row.version === base)
+    if (!baseRow) {
+      empty('This version is no longer in the list.')
+      return
+    }
+    let chosen = fillTargetPicker(baseRow, versions)
+    if (chosen === null) {
+      baseLabel!.textContent = `v${base}`
+      title!.textContent = ''
+      counts!.replaceChildren()
+      empty('No other version has source text to compare with.')
+      return
+    }
+    await loadPair(base, chosen)
+  }
+
+  applyDeleteToggle()
+  applyDirection()
+  applyLayout()
+  return { open }
 }
 
 /** Version history and file deletion, for edit-key (or admin) sessions. */
@@ -2502,6 +3041,48 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
   let list = document.querySelector<HTMLElement>('#versionsList')
   let close = document.querySelector<HTMLButtonElement>('#versionsClose')
   if (!versionsBtn || !deleteBtn || !panel || !list || !close) return
+
+  let versionTextCache = new Map<number, string>()
+  let versionTextLoading = new Map<number, Promise<string | null>>()
+  let liveTextPromise: Promise<string | null> | null = null
+
+  /**
+   * One version's source text for the compare panel. Versions are immutable,
+   * so a success is cached for the page's lifetime; a failure is not, so a
+   * transient error can be retried.
+   */
+  function loadVersionText(version: number): Promise<string | null> {
+    let cached = versionTextCache.get(version)
+    if (cached !== undefined) return Promise.resolve(cached)
+    let loading = versionTextLoading.get(version)
+    if (loading) return loading
+    let loadingPromise = (async () => {
+      try {
+        let versionFile = await fetchSharedFileVersion(
+          file,
+          share_key,
+          version,
+          { allowDeleted: true },
+        )
+        if (typeof versionFile.content !== 'string') return null
+        versionTextCache.set(version, versionFile.content)
+        return versionFile.content
+      } catch {
+        return null
+      } finally {
+        versionTextLoading.delete(version)
+      }
+    })()
+    versionTextLoading.set(version, loadingPromise)
+    return loadingPromise
+  }
+
+  function loadLiveText(): Promise<string | null> {
+    if (!liveTextPromise) liveTextPromise = liveSourceText(file, share_key)
+    return liveTextPromise
+  }
+
+  let compare = setupComparePanel({ loadVersionText, loadLiveText })
 
   versionsBtn.hidden = false
   deleteBtn.hidden = !file.editable
@@ -2548,6 +3129,11 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
       return
     }
     let active = rows.filter(row => !row.deleted)
+    // Any text version can be the base; the picker supplies the other side.
+    let hasTextTarget = (row: VersionRow) =>
+      rows.some(other => other.version !== row.version && isTextVersion(other))
+    let canCompare = (row: VersionRow) =>
+      !row.deleted && isTextVersion(row) && hasTextTarget(row)
 
     // Each row's href carries the view key, so a long-press (mobile) or
     // right-click "copy link address" yields a link that works for anyone.
@@ -2578,7 +3164,7 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
     return share_key
   }
     list!.replaceChildren(
-      ...rows.map(row => {
+      ...rows.map((row, index) => {
         let line = document.createElement('div')
         line.className = 'version-row'
 
@@ -2602,6 +3188,25 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
         text.append(name, meta)
         line.append(text)
 
+        // Every version that has stored counts shows the step it introduced.
+        // NULL (first version, binary, oversized, pre-migration) shows nothing.
+        if (row.lines_added !== null && row.lines_removed !== null) {
+          let badge = document.createElement('span')
+          badge.className = 'version-badge'
+          let predecessor = rows[index + 1]
+          badge.title = predecessor
+            ? `vs v${predecessor.version}`
+            : 'vs an empty document'
+          let added = document.createElement('span')
+          added.className = 'badge-add'
+          added.textContent = `+${row.lines_added}`
+          let removed = document.createElement('span')
+          removed.className = 'badge-remove'
+          removed.textContent = `−${row.lines_removed}`
+          badge.append(added, document.createTextNode(' '), removed)
+          line.append(badge)
+        }
+
         if (!row.deleted) {
           let open = document.createElement('a')
           open.className = 'open'
@@ -2610,6 +3215,18 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
           // A real link: middle-click opens a tab, right-click copies the URL.
           open.href = versionUrl(row.version, row_key)
           line.append(open)
+
+          if (compare && canCompare(row)) {
+            let compareBtn = document.createElement('button')
+            compareBtn.type = 'button'
+            compareBtn.className = 'open'
+            compareBtn.textContent = 'Compare'
+            compareBtn.title = `Compare v${row.version} with another version`
+            compareBtn.addEventListener('click', () => {
+              void compare!.open(row.version, rows)
+            })
+            line.append(compareBtn)
+          }
 
           let copyVersion = document.createElement('button')
           copyVersion.type = 'button'

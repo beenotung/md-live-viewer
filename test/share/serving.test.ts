@@ -810,6 +810,310 @@ test('share /raw sends a strong ETag per version, and answers 304', async () => 
   }
 })
 
+test('share version list names each version viewer', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Viewers'])
+  let secrets = {
+    adminKey: 'a_viewer_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('notes.txt'),
+        'X-Slug': 'notes',
+      },
+      body: 'first version',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+
+    // A later version can be binary; the row must say so, or the panel would
+    // offer a diff of bytes that are not text.
+    let binary = await fetch(`${base}/api/admin/files/${created.id}/versions`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'image/png',
+        'X-Filename': encodeURIComponent('chart.png'),
+        'X-Expected-Version': '1',
+      },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]),
+    })
+    assert.equal(binary.status, 200)
+
+    let list = await fetch(`${base}/api/admin/files/${created.id}/versions`, {
+      headers: { cookie },
+    })
+    assert.equal(list.status, 200)
+    let rows = (await list.json()) as {
+      version: number
+      viewer: string
+      current: boolean
+    }[]
+    assert.deepEqual(
+      rows.map(row => [row.version, row.viewer, row.current]),
+      [
+        [2, 'image', true],
+        [1, 'text', false],
+      ],
+    )
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share version uploads store their line counts against the predecessor', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Counts'])
+  let secrets = {
+    adminKey: 'a_counts_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('notes.md'),
+        'X-Slug': 'counts',
+      },
+      body: 'a\nb\nc\n',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+
+    async function addVersion(body: string, expected: number) {
+      let response = await fetch(
+        `${base}/api/admin/files/${created.id}/versions`,
+        {
+          method: 'POST',
+          headers: {
+            cookie,
+            'Content-Type': 'text/markdown',
+            'X-Filename': encodeURIComponent('notes.md'),
+            'X-Expected-Version': String(expected),
+          },
+          body,
+        },
+      )
+      assert.equal(response.status, 200)
+    }
+
+    async function counts() {
+      let response = await fetch(
+        `${base}/api/admin/files/${created.id}/versions`,
+        { headers: { cookie } },
+      )
+      assert.equal(response.status, 200)
+      let rows = (await response.json()) as {
+        version: number
+        lines_added: number | null
+        lines_removed: number | null
+      }[]
+      return rows.map(row => [row.version, row.lines_added, row.lines_removed])
+    }
+
+    // The first version has nothing to compare against.
+    assert.deepEqual(await counts(), [[1, null, null]])
+
+    // v2 removes `b` and adds `B` + `d`; v3 adds `e`.
+    await addVersion('a\nB\nc\nd\n', 1)
+    await addVersion('a\nB\nc\nd\ne\n', 2)
+
+    // A deleted version keeps its blob, so the step into v4 is still v3 → v4.
+    let deleted = await fetch(
+      `${base}/api/admin/files/${created.id}/versions/3`,
+      { method: 'DELETE', headers: { cookie } },
+    )
+    assert.equal(deleted.status, 204)
+
+    // A deleted version's link still 404s, but the compare picker opts in to
+    // its bytes: the blob is kept, and that step may be what the reader wants.
+    let hidden = await fetch(`${base}/api/files/counts?version=3`, {
+      headers: { cookie },
+    })
+    assert.equal(hidden.status, 404)
+    let peek = await fetch(
+      `${base}/api/files/counts?version=3&allow_deleted=1`,
+      { headers: { cookie } },
+    )
+    assert.equal(peek.status, 200)
+    let peeked = (await peek.json()) as { version: number; content?: string }
+    assert.equal(peeked.version, 3)
+    assert.equal(peeked.content, 'a\nB\nc\nd\ne\n')
+
+    await addVersion('a\nB\nc\nd\nE\n', 2)
+
+    assert.deepEqual(await counts(), [
+      [4, 1, 1],
+      [3, 1, 0],
+      [2, 2, 1],
+      [1, null, null],
+    ])
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share version uploads store no line counts when either side is binary', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Binary counts'])
+  let secrets = {
+    adminKey: 'a_binary_counts_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('notes.md'),
+        'X-Slug': 'binary-counts',
+      },
+      body: 'a\nb\n',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+
+    async function addVersion(input: {
+      expected: number
+      filename: string
+      mime: string
+      body: string | ArrayBuffer
+    }) {
+      let response = await fetch(
+        `${base}/api/admin/files/${created.id}/versions`,
+        {
+          method: 'POST',
+          headers: {
+            cookie,
+            'Content-Type': input.mime,
+            'X-Filename': encodeURIComponent(input.filename),
+            'X-Expected-Version': String(input.expected),
+          },
+          body: input.body,
+        },
+      )
+      assert.equal(response.status, 200)
+    }
+
+    // Text → binary stores nothing, and binary → text stores nothing either.
+    await addVersion({
+      expected: 1,
+      filename: 'shot.png',
+      mime: 'image/png',
+      body: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]).buffer,
+    })
+    await addVersion({
+      expected: 2,
+      filename: 'notes.md',
+      mime: 'text/markdown',
+      body: 'a\nb\nc\n',
+    })
+
+    let response = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      { headers: { cookie } },
+    )
+    let rows = (await response.json()) as {
+      version: number
+      lines_added: number | null
+      lines_removed: number | null
+    }[]
+    assert.deepEqual(
+      rows.map(row => [row.version, row.lines_added, row.lines_removed]),
+      [
+        [3, null, null],
+        [2, null, null],
+        [1, null, null],
+      ],
+    )
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('share /raw answers a stale If-Range with the whole new version', async () => {
   let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
   let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'If-Range'])

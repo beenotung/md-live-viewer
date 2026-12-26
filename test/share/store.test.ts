@@ -1,7 +1,11 @@
 import { strict as assert } from 'node:assert'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import {
   LATEST_VERSION,
+  MIGRATIONS,
   migrate,
   userVersion,
 } from '../../src/share/migrations.ts'
@@ -16,6 +20,75 @@ test('migrate is idempotent and reaches the latest version', async () => {
     assert.equal(userVersion(db), LATEST_VERSION)
   } finally {
     db.close()
+  }
+})
+
+test('migration 3 adds line counts, leaving old versions null', async () => {
+  let { DatabaseSync } = await import('node:sqlite')
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-migrate-'))
+  let dbFile = path.join(dataDir, 'db.sqlite3')
+  let now = '2026-12-06T00:00:00.000Z'
+  try {
+    // Build the v2 schema by hand, with one version that predates the counts.
+    let db = new DatabaseSync(dbFile)
+    db.exec('PRAGMA foreign_keys = ON')
+    db.exec('BEGIN')
+    for (let migration of MIGRATIONS) {
+      if (migration.version > 2) break
+      migration.up(db)
+      db.exec(`PRAGMA user_version = ${migration.version}`)
+    }
+    let file = db
+      .prepare(
+        /* sql */ `INSERT INTO file (
+           slug, view_key, edit_key, created_at, updated_at, current_version
+         ) VALUES ('old', 'v_old', 'e_old', ?, ?, 1)`,
+      )
+      .run(now, now)
+    db.prepare(
+      /* sql */ `INSERT INTO file_version (
+         file_id, version, filename, size, title, mime_type, created_at, updated_at
+       ) VALUES (?, 1, 'old.md', 5, 'Old', 'text/markdown', ?, ?)`,
+    ).run(Number(file.lastInsertRowid), now, now)
+    db.exec('COMMIT')
+    db.close()
+
+    let store = await openStore({ dbFile })
+    try {
+      let check = new DatabaseSync(dbFile)
+      try {
+        assert.equal(userVersion(check), LATEST_VERSION)
+      } finally {
+        check.close()
+      }
+      let versions = store.listVersions(Number(file.lastInsertRowid))
+      assert.equal(versions.length, 1)
+      assert.equal(versions[0].lines_added, null)
+      assert.equal(versions[0].lines_removed, null)
+
+      let added = store.insertVersion({
+        file_id: Number(file.lastInsertRowid),
+        expectedVersion: 1,
+        version: {
+          filename: 'old.md',
+          size: 6,
+          title: 'Old 2',
+          mime_type: 'text/markdown',
+          lines_added: 2,
+          lines_removed: 1,
+          now,
+        },
+      })
+      assert.equal(added.ok, true)
+      if (added.ok) {
+        assert.equal(added.version.lines_added, 2)
+        assert.equal(added.version.lines_removed, 1)
+      }
+    } finally {
+      store.close()
+    }
+  } finally {
+    fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
 
