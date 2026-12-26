@@ -115,6 +115,19 @@ export type FilePage = {
   total: number
 }
 
+export type DirectoryListOptions = {
+  includeDeleted?: boolean
+  /** Case-insensitive substring matched against slug or title. */
+  query?: string
+  limit?: number
+  offset?: number
+}
+
+export type DirectoryPage = {
+  directories: DirectoryRow[]
+  total: number
+}
+
 export type Store = {
   close(): void
   /**
@@ -146,6 +159,7 @@ export type Store = {
   findDirectoryByViewKey(view_key: string): DirectoryRow | null
   findDirectoryByEditKey(edit_key: string): DirectoryRow | null
   listDirectories(options?: { includeDeleted?: boolean }): DirectoryRow[]
+  listDirectoriesPage(options?: DirectoryListOptions): DirectoryPage
   updateDirectoryTitle(directory_id: number, title: string, now: string): boolean
   rotateDirectoryViewKey(
     directory_id: number,
@@ -751,6 +765,40 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     return rows.map(directoryFromRow)
   }
 
+  function listDirectoriesPage(
+    listOptions: DirectoryListOptions = {},
+  ): DirectoryPage {
+    let clauses: string[] = []
+    let params: (number | string | null)[] = []
+    if (!listOptions.includeDeleted) clauses.push('deleted_at IS NULL')
+    let query = (listOptions.query ?? '').trim()
+    if (query) {
+      clauses.push(
+        /* sql */ `(instr(lower(title), lower(?)) > 0
+          OR instr(lower(slug), lower(?)) > 0)`,
+      )
+      params.push(query, query)
+    }
+    let where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+    let countRow = db
+      .prepare(/* sql */ `SELECT COUNT(*) AS total FROM directory ${where}`)
+      .get(...params) as { total: number } | undefined
+    let total = countRow ? Number(countRow.total) : 0
+    let pageParams = [...params]
+    let limitClause = ''
+    if (typeof listOptions.limit === 'number') {
+      limitClause = 'LIMIT ? OFFSET ?'
+      pageParams.push(listOptions.limit, listOptions.offset ?? 0)
+    }
+    let rows = db
+      .prepare(
+        /* sql */ `SELECT * FROM directory ${where}
+         ORDER BY updated_at DESC, id ${limitClause}`,
+      )
+      .all(...pageParams) as Row[]
+    return { directories: rows.map(directoryFromRow), total }
+  }
+
   function updateDirectoryTitle(
     directory_id: number,
     title: string,
@@ -832,6 +880,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     findDirectoryByViewKey,
     findDirectoryByEditKey,
     listDirectories,
+    listDirectoriesPage,
     updateDirectoryTitle,
     rotateDirectoryViewKey,
     rotateDirectoryEditKey,

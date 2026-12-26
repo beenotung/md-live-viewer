@@ -1500,12 +1500,13 @@ function adminAppHtml(brand: string): string {
               : '')
         }
         function loadDirectories() {
-          return fetch('/api/admin/directories')
+          return fetch('/api/admin/directories?limit=200')
             .then(function (response) {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
-            .then(function (list) {
+            .then(function (data) {
+              var list = data.directories
               directories = list
               renderDirectories(list)
               populateUploadTarget(list)
@@ -3180,7 +3181,41 @@ export function createShareServer(
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
-      let directories = store.listDirectories().map(directory => ({
+      let limit = DEFAULT_ADMIN_PAGE_SIZE
+      let rawLimit = url.searchParams.get('limit')
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Number(rawLimit)
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Math.min(limit, MAX_ADMIN_PAGE_SIZE)
+      }
+
+      let offset = 0
+      let rawOffset = url.searchParams.get('offset')
+      if (rawOffset !== null && rawOffset !== '') {
+        if (!/^\d+$/.test(rawOffset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+        offset = Number(rawOffset)
+        if (!Number.isSafeInteger(offset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+      }
+
+      let page = store.listDirectoriesPage({
+        query: url.searchParams.get('q') ?? '',
+        limit,
+        offset,
+      })
+      let directories = page.directories.map(directory => ({
         id: directory.id,
         slug: directory.slug,
         title: directory.title,
@@ -3191,7 +3226,12 @@ export function createShareServer(
         updated_at: directory.updated_at,
         file_count: store.listDirectoryFiles(directory.id).length,
       }))
-      sendJson(response, 200, directories)
+      sendJson(response, 200, {
+        directories,
+        total: page.total,
+        limit,
+        offset,
+      })
       return
     }
 
