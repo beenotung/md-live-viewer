@@ -3,10 +3,35 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { blobPath } from '../../src/share/blob.ts'
 import { createShareServer, parseShareArgs } from '../../src/share/server.ts'
 import { openStore } from '../../src/share/store.ts'
+import type { Store } from '../../src/share/store.ts'
 
 type ZipEntry = { name: string; data: Buffer }
+
+type DirectoryInfo = {
+  id: number
+  slug: string
+  view_key: string
+  edit_key: string
+}
+
+type ArchiveHarness = {
+  base: string
+  adminCookie: string
+  store: Store
+  uploadsDir: string
+  createDirectory: (title: string) => Promise<DirectoryInfo>
+  upload: (
+    dirSlug: string,
+    filename: string,
+    mime: string,
+    body: BodyInit,
+  ) => Promise<{ id: number; slug: string; version: number }>
+  archive: (slug: string, key: string, init?: RequestInit) => Promise<Response>
+  blobPathFor: (fileId: number) => string
+}
 
 function parseStoredZip(archive: Buffer): ZipEntry[] {
   let eocdSignature = Buffer.from([0x50, 0x4b, 0x05, 0x06])
@@ -271,4 +296,138 @@ test('directory archive zips the live members and gates on directory credentials
     })
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+async function withArchiveServer(
+  run: (harness: ArchiveHarness) => Promise<void>,
+): Promise<void> {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-archive-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Archive'])
+  let secrets = {
+    adminKey: 'a_archive_test_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+  let uploadsDir = path.join(dataDir, 'uploads')
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let adminCookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+    let createDirectory = async (title: string) => {
+      let response = await fetch(`${base}/api/admin/directories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({ title }),
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as DirectoryInfo
+    }
+    let upload = async (
+      dirSlug: string,
+      filename: string,
+      mime: string,
+      body: BodyInit,
+    ) => {
+      let response = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers: {
+          cookie: adminCookie,
+          'Content-Type': mime,
+          'X-Filename': encodeURIComponent(filename),
+          'X-Directory': dirSlug,
+        },
+        body,
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as {
+        id: number
+        slug: string
+        version: number
+      }
+    }
+    let archive = (slug: string, key: string, init: RequestInit = {}) =>
+      fetch(
+        `${base}/d/${slug}/archive?key=${encodeURIComponent(key)}`,
+        init,
+      )
+    let blobPathFor = (fileId: number) => {
+      let version = store.getCurrentVersion(fileId)
+      if (!version) throw new Error(`file ${fileId} has no current version`)
+      return blobPath(uploadsDir, version.id, version.filename)
+    }
+    await run({
+      base,
+      adminCookie,
+      store,
+      uploadsDir,
+      createDirectory,
+      upload,
+      archive,
+      blobPathFor,
+    })
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+}
+
+test('archive entry names cannot escape the extraction folder', async () => {
+  await withArchiveServer(async ({ createDirectory, upload, archive }) => {
+    let directory = await createDirectory('Traversal Names')
+    let names = [
+      '../../evil.md',
+      'sub/dir/file.md',
+      'a\\b.md',
+      '/etc/passwd.md',
+      'nul\0ctrl\x07.md',
+    ]
+    for (let name of names) {
+      await upload(directory.slug, name, 'text/plain', `body of ${name}`)
+    }
+    let response = await archive(directory.slug, directory.view_key)
+    assert.equal(response.status, 200)
+    let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+    assert.deepEqual(
+      entries.map(entry => entry.name).sort(),
+      ['b.md', 'evil.md', 'file.md', 'nulctrl.md', 'passwd.md'],
+    )
+    for (let entry of entries) {
+      assert.doesNotMatch(entry.name, /[\\/\u0000-\u001f\u007f]/)
+      assert.notEqual(entry.name, '.')
+      assert.notEqual(entry.name, '..')
+    }
+  })
+})
+
+test('archive falls back to the member slug when no safe filename remains', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive }) => {
+      let directory = await createDirectory('Fallback Names')
+      let created = await upload(directory.slug, '..', 'text/plain', 'body')
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].name, created.slug)
+      assert.equal(entries[0].data.toString(), 'body')
+    },
+  )
 })

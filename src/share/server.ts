@@ -23,7 +23,7 @@ import {
   parseRequestUrl,
 } from '../shared/request.ts'
 import { openStore } from './store.ts'
-import { zipStream } from './zip.ts'
+import { sanitizeZipEntryName, zipStream } from './zip.ts'
 import type { ZipSource } from './zip.ts'
 import { memberSlugFromPath } from '../shared/directory-paths.ts'
 import type {
@@ -3783,8 +3783,14 @@ export function createShareServer(
       for (let item of store.listDirectoryFiles(directory.id)) {
         let version = item.version
         if (!version) continue
+        let name = sanitizeZipEntryName(version.filename)
+        if (!name) {
+          let ext = path.extname(version.filename)
+          name =
+            item.file.slug + (/^\.[A-Za-z0-9]{1,10}$/.test(ext) ? ext : '')
+        }
         sources.push({
-          name: version.filename,
+          name,
           size: version.size,
           mtime: new Date(version.updated_at),
           open: () =>

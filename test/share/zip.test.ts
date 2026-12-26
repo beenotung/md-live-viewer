@@ -1,7 +1,12 @@
 import { strict as assert } from 'node:assert'
 import { Readable } from 'node:stream'
 import test from 'node:test'
-import { crc32, createCrc32, zipStream } from '../../src/share/zip.ts'
+import {
+  crc32,
+  createCrc32,
+  sanitizeZipEntryName,
+  zipStream,
+} from '../../src/share/zip.ts'
 import type { ZipSource } from '../../src/share/zip.ts'
 
 type ParsedEntry = {
@@ -158,6 +163,46 @@ test('zip stream rejects a source whose bytes do not match its declared size', a
       chunks.push(chunk)
     }
   }, /size mismatch/)
+})
+
+test('zip entry names are reduced to a safe basename', () => {
+  assert.equal(sanitizeZipEntryName('../../evil.md'), 'evil.md')
+  assert.equal(sanitizeZipEntryName('sub/dir/file.md'), 'file.md')
+  assert.equal(sanitizeZipEntryName('a\\b.md'), 'b.md')
+  assert.equal(sanitizeZipEntryName('/etc/passwd.md'), 'passwd.md')
+  assert.equal(sanitizeZipEntryName('nul\0ctrl\x07.md'), 'nulctrl.md')
+  assert.equal(sanitizeZipEntryName('..'), '')
+  assert.equal(sanitizeZipEntryName('.'), '')
+  assert.equal(sanitizeZipEntryName('dir/'), '')
+  assert.equal(sanitizeZipEntryName('遊戲.md'), '遊戲.md')
+  assert.equal(sanitizeZipEntryName('a b#c%.md'), 'a b#c%.md')
+})
+
+test('zip stream sanitises entry names that could escape the extraction folder', async () => {
+  let archive = await collectZip([
+    sourceFrom('../../evil.md', Buffer.from('evil')),
+    sourceFrom('sub/dir/file.md', Buffer.from('nested')),
+    sourceFrom('a\\b.md', Buffer.from('backslash')),
+    sourceFrom('/etc/passwd.md', Buffer.from('passwd')),
+    sourceFrom('nul\0ctrl\x07.md', Buffer.from('ctrl')),
+  ])
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    ['evil.md', 'file.md', 'b.md', 'passwd.md', 'nulctrl.md'],
+  )
+  for (let entry of entries) {
+    assert.doesNotMatch(entry.name, /[\\/\u0000-\u001f\u007f]/)
+    assert.notEqual(entry.name, '.')
+    assert.notEqual(entry.name, '..')
+  }
+})
+
+test('zip stream rejects an entry name with nothing safe left', async () => {
+  await assert.rejects(
+    collectZip([sourceFrom('..', Buffer.from('escape'))]),
+    /unsafe|empty|name/i,
+  )
 })
 
 test('zip stream keeps UTF-8 names and marks entries Unix files so unzip decodes them', async () => {

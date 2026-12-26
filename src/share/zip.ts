@@ -59,6 +59,18 @@ export function crc32(data: Uint8Array): number {
   return checksum.digest()
 }
 
+/**
+ * The last path component, with both slash kinds treated as separators and
+ * control characters removed. Returns '' when nothing safe remains, so the
+ * caller can substitute its own fallback.
+ */
+export function sanitizeZipEntryName(name: string): string {
+  let base = name.replace(/\\/g, '/').split('/').pop() ?? ''
+  base = base.replace(/[\u0000-\u001f\u007f-\u009f]/g, '')
+  if (base === '' || base === '.' || base === '..') return ''
+  return base
+}
+
 function dosDateTime(date: Date): { dosTime: number; dosDate: number } {
   let year = Math.max(1980, date.getFullYear())
   let month = date.getMonth() + 1
@@ -158,7 +170,11 @@ export async function* zipStream(
   let records: CentralRecord[] = []
 
   for (let source of sources) {
-    let name = Buffer.from(source.name, 'utf8')
+    let safeName = sanitizeZipEntryName(source.name)
+    if (!safeName) {
+      throw new Error(`zip entry name is empty after sanitisation: ${source.name}`)
+    }
+    let name = Buffer.from(safeName, 'utf8')
     let { dosTime, dosDate } = dosDateTime(source.mtime ?? new Date())
     let localOffset = offset
 
@@ -184,7 +200,7 @@ export async function* zipStream(
       if (!stream.destroyed) stream.destroy()
     }
     if (written !== source.size) {
-      throw new Error(`zip entry size mismatch for ${source.name}`)
+      throw new Error(`zip entry size mismatch for ${safeName}`)
     }
 
     let crc = checksum.digest()
