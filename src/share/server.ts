@@ -1085,11 +1085,16 @@ function adminPage(brand: string, body: string): string {
   input { width: 100%; box-sizing: border-box; padding: .5rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); }
   button { margin-top: .8rem; padding: .5rem .9rem; border: 1px solid var(--accent); border-radius: .4rem; background: var(--accent); color: var(--accent-fg); cursor: pointer; }
   .error { color: var(--danger); font-size: .85rem; margin-top: .6rem; }
-  .drop { padding: 2rem; border: 2px dashed var(--border); border-radius: .6rem; text-align: center; color: var(--muted); }
+  .drop { padding: 2rem; border: 2px dashed var(--border); border-radius: .6rem; text-align: center; color: var(--muted); overflow-wrap: anywhere; }
   .drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  .drop-hint { color: var(--fg); }
+  .drop-target { margin-top: .25rem; font-size: .85rem; color: var(--muted); }
+  .drop-target[hidden] { display: none; }
+  .drop-picker { margin-top: .35rem; font-size: .9rem; }
   .drop label u { cursor: pointer; color: var(--accent); }
   .upload-panel { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
   .zip-chooser[hidden] { display: none; }
+  .zip-chooser #zipChooserDestination { margin-bottom: .6rem; font-size: .9rem; }
   .upload-file { margin-bottom: .6rem; }
   .upload-actions { display: flex; gap: .5rem; margin-top: .4rem; }
   .upload-actions button { margin-top: 0; }
@@ -1214,8 +1219,9 @@ function adminAppHtml(brand: string): string {
     </header>
     <main>
       <div id="drop" class="drop">
-        Drop one or more files here (or a folder), or <label for="file"><u>choose files</u></label>
-        or <label for="folder"><u>choose a folder</u></label>
+        <div id="dropHint" class="drop-hint">Drop files, a folder or a .zip</div>
+        <div id="dropTarget" class="drop-target" hidden></div>
+        <div class="drop-picker">or <label for="file"><u>choose files</u></label> or <label for="folder"><u>choose a folder</u></label></div>
         <input id="file" type="file" multiple hidden>
         <input id="folder" type="file" webkitdirectory multiple hidden>
         <div id="progress" class="progress"></div>
@@ -1236,9 +1242,11 @@ function adminAppHtml(brand: string): string {
       </div>
       <div id="zipChooser" class="upload-panel zip-chooser" hidden>
         <div id="zipChooserInfo" class="upload-file"></div>
+        <label id="zipChooserNameRow">Folder name <input id="zipChooserName" placeholder="blank = zip filename" autocomplete="off"></label>
+        <div id="zipChooserDestination" hidden></div>
         <div class="upload-actions">
           <button id="zipChooserShare" type="button">Share as a zip</button>
-          <button id="zipChooserUnpack" type="button">Unpack into a folder</button>
+          <button id="zipChooserUnpack" type="button">Unpack into a new folder</button>
           <button id="zipChooserCancel" type="button" class="button neutral">Cancel</button>
         </div>
       </div>
@@ -1323,10 +1331,15 @@ function adminAppHtml(brand: string): string {
     <script>
       (function () {
         var drop = document.querySelector('#drop')
+        var dropHint = document.querySelector('#dropHint')
+        var dropTarget = document.querySelector('#dropTarget')
         var input = document.querySelector('#file')
         var folderInput = document.querySelector('#folder')
         var zipChooser = document.querySelector('#zipChooser')
         var zipChooserInfo = document.querySelector('#zipChooserInfo')
+        var zipChooserNameRow = document.querySelector('#zipChooserNameRow')
+        var zipChooserName = document.querySelector('#zipChooserName')
+        var zipChooserDestination = document.querySelector('#zipChooserDestination')
         var zipChooserShare = document.querySelector('#zipChooserShare')
         var zipChooserUnpack = document.querySelector('#zipChooserUnpack')
         var zipChooserCancel = document.querySelector('#zipChooserCancel')
@@ -1357,6 +1370,9 @@ function adminAppHtml(brand: string): string {
         var uploadTarget = document.querySelector('#uploadTarget')
         var uploadTargetLabel = document.querySelector('#uploadTargetLabel')
         var uploadDirectory = ''
+        var uploadDirectoryTitle = ''
+        var uploadDirectoryShareUrl = ''
+        var ADMIN_DROP_HINT = 'Drop files, a folder or a .zip'
         var adminHome = document.querySelector('#adminHome')
         var directoryView = document.querySelector('#directoryView')
         var directoryHeading = document.querySelector('#directoryHeading')
@@ -1641,11 +1657,20 @@ function adminAppHtml(brand: string): string {
               ' of ' + pages.toLocaleString()
           }
         }
+        function quoteName(value) {
+          return '"' + value + '"'
+        }
+
         function populateUploadTarget(list) {
+          dropHint.textContent = ADMIN_DROP_HINT
           if (!directoryPageId) {
             uploadDirectory = ''
+            uploadDirectoryTitle = ''
+            uploadDirectoryShareUrl = ''
             uploadTarget.hidden = true
             uploadTargetLabel.textContent = ''
+            dropTarget.hidden = true
+            dropTarget.textContent = ''
             return
           }
           var current = null
@@ -1653,9 +1678,15 @@ function adminAppHtml(brand: string): string {
             if (list[i].id === directoryPageId) current = list[i]
           }
           uploadDirectory = current ? current.slug : ''
+          uploadDirectoryTitle = current ? current.title || current.slug : ''
+          uploadDirectoryShareUrl = current ? current.share_url : ''
           uploadTarget.hidden = !current
           uploadTargetLabel.textContent = current
             ? 'Uploading into ' + current.title + ' (' + current.slug + ')'
+            : ''
+          dropTarget.hidden = !current
+          dropTarget.textContent = current
+            ? 'Adds to ' + quoteName(uploadDirectoryTitle)
             : ''
         }
         function renderDirectoryView() {
@@ -1671,7 +1702,19 @@ function adminAppHtml(brand: string): string {
             directoryFiles.innerHTML = '<tr><td colspan="5">Directory not found.</td></tr>'
             return
           }
-          directoryHeading.textContent = current.title
+          var headingTitle = (current.title || '').trim()
+          directoryHeading.replaceChildren()
+          if (headingTitle) {
+            directoryHeading.append(headingTitle)
+            if (current.slug) {
+              var headingSlug = document.createElement('span')
+              headingSlug.className = 'muted'
+              headingSlug.textContent = ' (' + current.slug + ')'
+              directoryHeading.append(headingSlug)
+            }
+          } else {
+            directoryHeading.textContent = current.slug
+          }
           var editUrl = '/d/' + encodeURIComponent(current.slug) + '?key=' + encodeURIComponent(current.edit_key)
           directoryLinks.innerHTML =
             '<p>Directory link: ' + shareLinkHtml({ share_url: current.share_url }) + '</p>' +
@@ -1964,6 +2007,20 @@ function adminAppHtml(brand: string): string {
           return paragraph
         }
 
+        function addResultLine(text, href) {
+          var paragraph = document.createElement('p')
+          paragraph.className = 'result-line'
+          paragraph.append(text + ' · ')
+          var anchor = document.createElement('a')
+          anchor.href = href
+          anchor.target = '_blank'
+          anchor.rel = 'noreferrer'
+          anchor.textContent = 'View'
+          paragraph.append(anchor)
+          links.append(paragraph)
+          return paragraph
+        }
+
         function uploadPending() {
           if (!pending) return
           var directory = uploadDirectory
@@ -2085,16 +2142,52 @@ function adminAppHtml(brand: string): string {
                 ? formatSize(file.size)
                 : count + ' file' + (count === 1 ? '' : 's') + ', ' +
                   formatSize(file.size)
+              var inDirectory = Boolean(uploadDirectory)
               zipChooserInfo.textContent = file.name + ' · ' + detail
+              if (inDirectory) {
+                zipChooserNameRow.hidden = true
+                zipChooserDestination.hidden = false
+                zipChooserDestination.textContent =
+                  'Adds to ' + quoteName(uploadDirectoryTitle) +
+                  ' (' + uploadDirectory + ')'
+                zipChooserUnpack.textContent = count === null
+                  ? 'Add files to ' + quoteName(uploadDirectoryTitle)
+                  : 'Add ' + count + ' file' +
+                    (count === 1 ? '' : 's') + ' to ' +
+                    quoteName(uploadDirectoryTitle)
+                zipChooserShare.title =
+                  'Share the zip as a member of ' +
+                  quoteName(uploadDirectoryTitle)
+              } else {
+                zipChooserNameRow.hidden = false
+                zipChooserDestination.hidden = true
+                zipChooserDestination.textContent = ''
+                zipChooserName.value = zipFolderName(file.name)
+                zipChooserUnpack.textContent = 'Unpack into a new folder'
+                zipChooserShare.title = 'Share the zip as a download'
+              }
               zipChooser.hidden = false
               function finish(choice) {
+                var name = zipChooserName.value.trim()
+                if (choice === 'unpack' && !inDirectory && !name) {
+                  zipChooserName.focus()
+                  return
+                }
                 zipChooser.hidden = true
                 zipChooserInfo.textContent = ''
+                zipChooserDestination.textContent = ''
+                zipChooserName.value = ''
+                zipChooserNameRow.hidden = true
+                zipChooserDestination.hidden = true
                 zipChooserShare.onclick = null
+                zipChooserShare.title = ''
                 zipChooserUnpack.onclick = null
                 zipChooserCancel.onclick = null
                 input.value = ''
-                resolve(choice)
+                resolve({
+                  choice: choice,
+                  name: !inDirectory && name ? name : zipFolderName(file.name),
+                })
               }
               zipChooserShare.onclick = function () { finish('share') }
               zipChooserUnpack.onclick = function () { finish('unpack') }
@@ -2147,13 +2240,17 @@ function adminAppHtml(brand: string): string {
           }
         }
 
-        function unpackZip(file, keepLinks) {
+        function unpackZip(file, keepLinks, newName) {
           return new Promise(function (resolve) {
-            var target = uploadDirectory
+            var intoDirectory = Boolean(uploadDirectory)
+            var targetTitle = uploadDirectoryTitle
+            var folderName = newName || zipFolderName(file.name)
+            var target = intoDirectory
               ? { directory: uploadDirectory }
-              : { name: zipFolderName(file.name) }
-            var label = 'Unpacking ' + file.name + ' into ' +
-              (uploadDirectory ? uploadDirectory : zipFolderName(file.name))
+              : { name: folderName }
+            var label = intoDirectory
+              ? 'Adding ' + file.name + ' to ' + quoteName(targetTitle)
+              : 'Unpacking ' + file.name + ' into ' + quoteName(folderName)
             progress.textContent = label
             sendImport(file, target, {
               onProgress: function (percent) {
@@ -2168,21 +2265,22 @@ function adminAppHtml(brand: string): string {
                 }
                 var result = outcome.result
                 if (!keepLinks) clearLinks()
-                addLinkLine(
-                  'Directory link: ',
-                  result.directory.share_url,
-                  result.directory.share_url,
-                )
-                addLinkLine(
-                  'Admin page: ',
-                  '/admin/directories/' + result.directory.id,
-                  '/admin/directories/' + result.directory.id,
-                )
-                addMessage(
-                  'Unpacked ' + file.name + ' into /' + result.directory.slug +
-                  ' (' + result.files.length + ' file' +
-                  (result.files.length === 1 ? '' : 's') + ')',
-                )
+                var title = result.directory.title || targetTitle || folderName
+                var count = result.files.length
+                var fileWord = count === 1 ? 'file' : 'files'
+                if (intoDirectory) {
+                  addResultLine(
+                    'Added ' + count + ' ' + fileWord + ' to ' +
+                      quoteName(title),
+                    result.directory.share_url,
+                  )
+                } else {
+                  addResultLine(
+                    'Created ' + quoteName(title) + ' (' + count + ' ' +
+                      fileWord + ')',
+                    result.directory.share_url,
+                  )
+                }
                 var list = document.createElement('ul')
                 for (var index = 0; index < result.files.length; index++) {
                   var entry = result.files[index]
@@ -2288,6 +2386,15 @@ function adminAppHtml(brand: string): string {
           })
         }
 
+        function currentUploadTarget() {
+          if (!uploadDirectory) return null
+          return {
+            slug: uploadDirectory,
+            title: uploadDirectoryTitle,
+            share_url: uploadDirectoryShareUrl,
+          }
+        }
+
         async function uploadFolder(
           folderName,
           files,
@@ -2298,7 +2405,11 @@ function adminAppHtml(brand: string): string {
           if (!files.length) {
             addMessage(
               'Folder "' + folderName +
-              '" is empty (or contains only ignored files) — nothing imported.',
+              '" is empty (or contains only ignored files) — nothing ' +
+              (targetDirectory
+                ? 'added to ' +
+                  quoteName(targetDirectory.title || targetDirectory.slug)
+                : 'imported') + '.',
               true,
             )
             for (var e = 0; e < errors.length; e++) {
@@ -2312,9 +2423,9 @@ function adminAppHtml(brand: string): string {
             }
             return
           }
-          var directory = targetDirectory ? { slug: targetDirectory } : null
+          var directory = targetDirectory
           if (!directory) {
-            progress.textContent = 'Creating directory "' + folderName + '"...'
+            progress.textContent = 'Creating folder "' + folderName + '"...'
             try {
               directory = await createDirectoryForImport(folderName)
             } catch (error) {
@@ -2331,8 +2442,13 @@ function adminAppHtml(brand: string): string {
           var results = []
           for (var index = 0; index < total; index++) {
             var item = files[index]
-            var label = 'Importing folder "' + folderName + '" — ' +
-              (index + 1) + ' of ' + total + ': ' + item.path
+            var targetTitle = directory.title || directory.slug
+            var label = targetDirectory
+              ? 'Adding folder "' + folderName + '" to ' +
+                quoteName(targetTitle) + ' — ' + (index + 1) + ' of ' +
+                total + ': ' + item.path
+              : 'Importing folder "' + folderName + '" — ' +
+                (index + 1) + ' of ' + total + ': ' + item.path
             progress.textContent = label
             var outcome = await new Promise(function (resolve) {
               sendUpload(item.file, {
@@ -2354,29 +2470,27 @@ function adminAppHtml(brand: string): string {
             })
           }
           progress.textContent = ''
-          if (!targetDirectory) {
-            addLinkLine(
-              'Directory link: ',
-              directory.share_url,
-              directory.share_url,
-            )
-            addLinkLine(
-              'Admin page: ',
-              '/admin/directories/' + directory.id,
-              '/admin/directories/' + directory.id,
-            )
-          }
           var imported = 0
           for (var i = 0; i < results.length; i++) {
             if (!results[i].error) imported++
           }
-          addMessage(
-            'Folder "' + folderName + '": imported ' + imported + ' of ' +
-            total + ' file' + (total === 1 ? '' : 's') +
-            (targetDirectory
-              ? ' into /' + targetDirectory
-              : ' into /' + directory.slug),
-          )
+          var countText =
+            imported === total ? String(total) : imported + ' of ' + total
+          var fileWord = total === 1 ? 'file' : 'files'
+          var title = directory.title || folderName
+          if (targetDirectory) {
+            addResultLine(
+              'Added ' + countText + ' ' + fileWord + ' to ' +
+                quoteName(title),
+              targetDirectory.share_url || directory.share_url,
+            )
+          } else {
+            addResultLine(
+              'Created ' + quoteName(title) + ' (' + countText + ' ' +
+                fileWord + ')',
+              directory.share_url,
+            )
+          }
           for (var j = 0; j < results.length; j++) {
             if (results[j].error) {
               addMessage(
@@ -2486,15 +2600,21 @@ function adminAppHtml(brand: string): string {
             for (var index = 0; index < list.length; index++) {
               var file = list[index]
               if (isZipFile(file)) {
-                var choice = await chooseZip(file)
-                if (choice === 'share') shareFiles.push(file)
-                else if (choice === 'unpack') unpackFiles.push(file)
+                var pick = await chooseZip(file)
+                if (pick.choice === 'share') shareFiles.push(file)
+                else if (pick.choice === 'unpack') {
+                  unpackFiles.push({ file: file, name: pick.name })
+                }
               } else {
                 shareFiles.push(file)
               }
             }
             for (var i = 0; i < unpackFiles.length; i++) {
-              await unpackZip(unpackFiles[i], keepLinks)
+              await unpackZip(
+                unpackFiles[i].file,
+                keepLinks,
+                unpackFiles[i].name,
+              )
             }
             if (!shareFiles.length) return
             if (shareFiles.length === 1 && list.length === 1) {
@@ -2569,7 +2689,7 @@ function adminAppHtml(brand: string): string {
                   walkResult.files,
                   walkResult.skipped,
                   walkResult.errors,
-                  uploadDirectory || null,
+                  currentUploadTarget(),
                 )
               }
             }
@@ -2667,7 +2787,7 @@ function adminAppHtml(brand: string): string {
           }
           if (dropBusy || chooseBusy || batchActive) return
           dropBusy = true
-          uploadFolder(rootName, files, skipped, [], uploadDirectory || null)
+          uploadFolder(rootName, files, skipped, [], currentUploadTarget())
             .catch(function (error) {
               addMessage(
                 'Folder import failed (' +

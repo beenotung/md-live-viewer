@@ -89,7 +89,7 @@ test('share server serves the admin shell and file page', async () => {
     assert.match(appHtml, /function chooseFiles/)
     assert.match(appHtml, /function uploadBatch/)
     assert.match(appHtml, /function sendUpload/)
-    assert.match(appHtml, /Drop one or more files here/)
+    assert.match(appHtml, /Drop files, a folder or a \.zip/)
     assert.match(appHtml, /id="uploadPanel"/)
     assert.match(appHtml, /function chooseFile/)
     assert.match(appHtml, /function uploadPending/)
