@@ -1026,6 +1026,7 @@ function adminPage(brand: string, body: string): string {
   .pager { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
   .pager button { margin-top: 0; }
   .pager button:disabled { opacity: .5; cursor: default; }
+  .table-wrap { max-width: 100%; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; margin-top: .6rem; }
   thead th {
     position: sticky;
@@ -1035,6 +1036,7 @@ function adminPage(brand: string, body: string): string {
   }
   th, td { text-align: left; padding: .5rem; border-bottom: 1px solid var(--border); font-size: .9rem; }
   td button { margin-top: 0; padding: .25rem .5rem; font-size: .8rem; }
+  td.actions { white-space: nowrap; }
   a.button, button.button { display: inline-block; margin: 0; padding: .25rem .55rem; font-size: .8rem; border: 1px solid var(--accent); border-radius: .4rem; text-decoration: none; color: var(--accent); background: var(--accent-soft); font-weight: 500; cursor: pointer; }
   a.button:hover, button.button:hover { background: var(--accent); color: var(--accent-fg); }
   td a { color: var(--accent); text-decoration: none; }
@@ -1171,10 +1173,12 @@ function adminAppHtml(brand: string): string {
             </select>
           </label>
         </div>
-        <table>
-          <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
-          <tbody id="files"></tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+            <tbody id="files"></tbody>
+          </table>
+        </div>
         <div id="filePager" class="pager">
           <button id="prevPage" type="button" class="button neutral">Previous</button>
           <span id="pageInfo" class="muted"></span>
@@ -1185,10 +1189,12 @@ function adminAppHtml(brand: string): string {
         <p><a href="/admin">Back to admin</a></p>
         <h2 id="directoryHeading"></h2>
         <div id="directoryLinks" class="dir-links"></div>
-        <table>
-          <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
-          <tbody id="directoryFiles"></tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+            <tbody id="directoryFiles"></tbody>
+          </table>
+        </div>
       </section>
     </main>
     <script>
@@ -1351,7 +1357,7 @@ function adminAppHtml(brand: string): string {
                 '<td>' + item.version + '</td>' +
                 '<td title="' + escapeText(item.updated_at) + '">' +
                   escapeText(formatTime(item.updated_at)) + '</td>' +
-                '<td><a class="button neutral" href="' + href + '?key=' + encodeURIComponent(item.view_key || '') + '" title="Open with the view key (read-only)">View</a> ' +
+                '<td class="actions"><a class="button neutral" href="' + href + '?key=' + encodeURIComponent(item.view_key || '') + '" title="Open with the view key (read-only)">View</a> ' +
                 '<a class="button" href="' + href + '?key=' + encodeURIComponent(item.edit_key || '') + '" title="Open with the edit key (write access)">Edit</a> ' +
                 '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
                 '</tr>'
@@ -1531,7 +1537,7 @@ function adminAppHtml(brand: string): string {
               '<td>' + item.version + '</td>' +
               '<td title="' + escapeText(item.updated_at) + '">' +
                 escapeText(formatTime(item.updated_at)) + '</td>' +
-              '<td><a class="button neutral" href="' + escapeText(viewUrl) + '" title="Open with the view key (read-only)">View</a> ' +
+              '<td class="actions"><a class="button neutral" href="' + escapeText(viewUrl) + '" title="Open with the view key (read-only)">View</a> ' +
               '<a class="button" href="' + escapeText(editUrl) + '" title="Open with the edit key (write access)">Edit</a> ' +
               '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
               '</tr>'
