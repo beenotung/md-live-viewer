@@ -25,6 +25,11 @@ import 'prismjs/components/prism-diff'
 import { compareNames } from '../shared/compare-names.ts'
 import { diffLines } from '../shared/line-diff.ts'
 import type { DiffLine, DiffRow, LineDiff } from '../shared/line-diff.ts'
+import {
+  directoryPageUrl,
+  directoryRawUrl,
+  resolveDirectoryPath,
+} from '../shared/directory-paths.ts'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -68,6 +73,8 @@ let paletteMode: 'list' | 'tree' = 'list'
 const expandedDirs = new Set<string>()
 
 let currentFilePath: string | null = null
+/** Directory slug when the file page belongs to a shared directory. */
+let currentDirectorySlug: string | null = null
 /** Index scope when the page shows the document index; null = not index mode. */
 let currentIndex: string | null = null
 let currentRaw = ''
@@ -744,20 +751,27 @@ function setupSelectionCopy() {
 /** Tooltip for a relative link in a shared upload: there is nothing to open. */
 const NO_SIBLING_TITLE =
   'This is a shared file: it has no sibling files, so a relative link cannot be opened.'
+const DIRECTORY_ESCAPE_TITLE =
+  'This relative link would escape the shared directory.'
 
 /**
  * Rewrite relative image/link URLs so they load through the file server
  * instead of resolving against the viewer's own URL. Links to other markdown
  * files navigate inside the viewer; other files open as raw.
  *
- * Files mode is different: a shared upload is addressed by slug and has no
- * siblings, so a relative URL has no path to resolve against. There, links go
- * inert (the text stays, the navigation is dropped) and images keep the
- * author's `src`, which the browser requests and gets a 404 for — the rest of
- * the page still renders. Never route either through `/api/file` or `/raw/`:
- * those would answer 404 and the failed load would replace the page.
+ * A loose shared file is addressed by slug and has no siblings, so a relative
+ * URL has no path to resolve against. There, links go inert (the text stays,
+ * the navigation is dropped) and images keep the author's `src`, which the
+ * browser requests and gets a 404 for — the rest of the page still renders.
+ * A directory member resolves within its directory instead; references that
+ * would escape it are rejected. Never route either through `/api/file` or
+ * `/raw/`: those would answer 404 and the failed load would replace the page.
  */
 function rewriteRelativeUrls() {
+  if (pageMode === 'files' && currentDirectorySlug) {
+    rewriteDirectoryRelativeUrls(currentDirectorySlug)
+    return
+  }
   let baseDir = currentFilePath
     ? currentFilePath.slice(0, currentFilePath.lastIndexOf('/') + 1)
     : ''
@@ -799,6 +813,53 @@ function rewriteRelativeUrls() {
       continue
     }
     anchor.setAttribute('href', `/raw/${resolved}`)
+    anchor.setAttribute('target', '_blank')
+    anchor.setAttribute('rel', 'noreferrer')
+  }
+}
+
+/** Relative references on a directory member page stay inside the directory. */
+function rewriteDirectoryRelativeUrls(directorySlug: string) {
+  for (let image of content.querySelectorAll<HTMLImageElement>('img[src]')) {
+    let value = image.getAttribute('src')
+    if (!value || isAbsoluteUrl(value)) continue
+    let resolved = resolveDirectoryPath(value)
+    if (!resolved.ok) {
+      image.removeAttribute('src')
+      if (!image.title) image.title = DIRECTORY_ESCAPE_TITLE
+      continue
+    }
+    image.setAttribute(
+      'src',
+      directoryRawUrl(directorySlug, resolved.path, resolved.suffix),
+    )
+  }
+
+  for (let anchor of content.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+    let value = anchor.getAttribute('href')
+    if (!value || value.startsWith('#')) continue
+    if (isAbsoluteUrl(value)) {
+      anchor.setAttribute('target', '_blank')
+      anchor.setAttribute('rel', 'noreferrer')
+      continue
+    }
+    let resolved = resolveDirectoryPath(value)
+    if (!resolved.ok) {
+      anchor.removeAttribute('href')
+      anchor.setAttribute('title', DIRECTORY_ESCAPE_TITLE)
+      continue
+    }
+    if (isMarkdownPath(resolved.path)) {
+      anchor.setAttribute(
+        'href',
+        directoryPageUrl(directorySlug, resolved.path, resolved.suffix),
+      )
+      continue
+    }
+    anchor.setAttribute(
+      'href',
+      directoryRawUrl(directorySlug, resolved.path, resolved.suffix),
+    )
     anchor.setAttribute('target', '_blank')
     anchor.setAttribute('rel', 'noreferrer')
   }
@@ -1118,6 +1179,9 @@ function mediaKind(filePath: string): MediaKind | null {
 
 /** URL that serves `relativePath` raw, with each segment percent-encoded. */
 function rawUrl(relativePath: string): string {
+  if (pageMode === 'files' && currentDirectorySlug) {
+    return directoryRawUrl(currentDirectorySlug, relativePath)
+  }
   return '/raw/' + relativePath.split('/').map(encodeURIComponent).join('/')
 }
 
@@ -2304,6 +2368,83 @@ type SharedFile = {
   key_kind?: 'admin' | 'edit' | 'view' | null
   /** True when an admin session is open, which outranks any per-file key. */
   admin?: boolean
+  directory_id?: number
+  directory_slug?: string
+  directory_title?: string
+  directory_url?: string
+}
+
+type ShareLocation =
+  | { kind: 'file'; slug: string }
+  | { kind: 'directory'; directory: string }
+  | { kind: 'member'; directory: string; slug: string }
+
+type SharedDirectoryFile = {
+  id: number
+  slug: string
+  viewer: SharedFile['viewer']
+  title: string
+  filename: string
+  mime_type: string
+  size: number
+  version: number
+  updated_at: string
+  url: string
+  raw_url: string
+}
+
+type SharedDirectory = {
+  id: number
+  slug: string
+  title: string
+  url: string
+  editable?: boolean
+  key_kind?: 'admin' | 'edit' | 'view' | null
+  admin?: boolean
+  files: SharedDirectoryFile[]
+}
+
+/** Parse the share routes: `/f/<slug>`, `/d/<dir>`, `/d/<dir>/<slug>`. */
+function shareLocationFromPath(): ShareLocation | null {
+  let fileMatch = /^\/f\/([^/]+)\/?$/.exec(location.pathname)
+  if (fileMatch) {
+    try {
+      return { kind: 'file', slug: decodeURIComponent(fileMatch[1]) }
+    } catch {
+      return null
+    }
+  }
+  if (location.pathname === '/d' || location.pathname.startsWith('/d/')) {
+    let rest = location.pathname.replace(/^\/d\/?/, '')
+    let parts = rest ? rest.split('/').filter(Boolean) : []
+    try {
+      if (parts.length === 1) {
+        return { kind: 'directory', directory: decodeURIComponent(parts[0]) }
+      }
+      if (parts.length === 2) {
+        return {
+          kind: 'member',
+          directory: decodeURIComponent(parts[0]),
+          slug: decodeURIComponent(parts[1]),
+        }
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function cleanSharePathFromLocation(): string {
+  let locationInfo = shareLocationFromPath()
+  if (!locationInfo) return '/'
+  if (locationInfo.kind === 'file') {
+    return `/f/${encodeURIComponent(locationInfo.slug)}`
+  }
+  if (locationInfo.kind === 'directory') {
+    return `/d/${encodeURIComponent(locationInfo.directory)}`
+  }
+  return `/d/${encodeURIComponent(locationInfo.directory)}/${encodeURIComponent(locationInfo.slug)}`
 }
 
 /** View key from a `?key=` query, before the URL is cleaned. */
@@ -2311,15 +2452,10 @@ function shareKeyFromLocation(): string | null {
   return new URLSearchParams(location.search).get('key')
 }
 
-/** `/f/<slug>` → slug, or null when the URL isn't a file route. */
+/** `/f/<slug>` → slug, or null when the URL isn't a loose file route. */
 function fileSlugFromPath(): string | null {
-  let match = /^\/f\/([^/]+)\/?$/.exec(location.pathname)
-  if (!match) return null
-  try {
-    return decodeURIComponent(match[1])
-  } catch {
-    return null
-  }
+  let locationInfo = shareLocationFromPath()
+  return locationInfo?.kind === 'file' ? locationInfo.slug : null
 }
 
 function showFileError(message: string, title?: string) {
@@ -2379,10 +2515,31 @@ function showKeyPrompt() {
         error.textContent = detail || 'Wrong access key.'
         return
       }
-      let data = (await response.json()) as { slug?: string; admin?: boolean }
+      let data = (await response.json()) as {
+        slug?: string
+        directory?: string
+        admin?: boolean
+      }
       if (data.admin) {
         // Admin key: the session cookie is set, so open the page without a key.
-        location.href = `/f/${encodeURIComponent(fileSlugFromPath() ?? '')}`
+        location.href = cleanSharePathFromLocation()
+        return
+      }
+      if (data.directory) {
+        // A directory key opens the directory or member page currently shown.
+        let current = shareLocationFromPath()
+        if (
+          current &&
+          current.kind !== 'file' &&
+          current.directory === data.directory
+        ) {
+          let clean = cleanSharePathFromLocation()
+          let version = new URLSearchParams(location.search).get('version')
+          if (version) clean += `?version=${encodeURIComponent(version)}`
+          location.href = `${clean}?key=${encodeURIComponent(key)}`
+          return
+        }
+        location.href = `/d/${encodeURIComponent(data.directory)}?key=${encodeURIComponent(key)}`
         return
       }
       // Carry the key in the query so the page can offer "copy share link".
@@ -2399,8 +2556,52 @@ function showKeyPrompt() {
   input.focus()
 }
 
+/**
+ * Header breadcrumb for directory members; loose files keep the plain title.
+ * Only the directory name navigates, so `#currentPath` clicks still reach the
+ * file picker in viewer mode and inline rename when editable.
+ */
+function renderFileHeader(options: {
+  file: SharedFile
+  showingOld: boolean
+  share_key: string | null
+  title?: string
+}) {
+  let { file, showingOld, share_key } = options
+  let fileTitle = options.title ?? file.title
+  let label = showingOld ? `${fileTitle} · v${file.version}` : fileTitle
+  if (!file.directory_slug) {
+    currentPath.textContent = label
+    return
+  }
+  let link = document.createElement('a')
+  link.className = 'path-link'
+  link.textContent = file.directory_title || file.directory_slug
+  // Keep a keyed page keyed across the hop back to the listing.
+  let href =
+    file.directory_url ?? `/d/${encodeURIComponent(file.directory_slug)}`
+  if (share_key) {
+    href += `${href.includes('?') ? '&' : '?'}key=${encodeURIComponent(share_key)}`
+  }
+  link.href = href
+  link.title = 'Back to directory'
+  link.addEventListener('click', event => event.stopPropagation())
+  let sep = document.createElement('span')
+  sep.className = 'path-sep'
+  sep.textContent = ' / '
+  let title = document.createElement('span')
+  title.className = 'path-title'
+  title.textContent = label
+  currentPath.replaceChildren(link, sep, title)
+}
+
 /** Editing for whoever opened the page with the edit key (or as admin). */
-function setupEditing(file: SharedFile) {
+function setupEditing(options: {
+  file: SharedFile
+  share_key: string | null
+  showingOld: boolean
+}) {
+  let { file } = options
   let versionFile = document.querySelector<HTMLInputElement>('#editVersionFile')
   let newVersionBtn = document.querySelector<HTMLButtonElement>('#newVersionBtn')
   if (!versionFile || !newVersionBtn) return
@@ -2408,7 +2609,7 @@ function setupEditing(file: SharedFile) {
   // Click the title in the header to rename in place.
   currentPath.classList.add('editable')
   currentPath.title = 'Click to rename'
-  currentPath.addEventListener('click', () => startInlineRename(file))
+  currentPath.addEventListener('click', () => startInlineRename(options))
 
   newVersionBtn.hidden = false
   newVersionBtn.addEventListener('click', () => versionFile.click())
@@ -2439,7 +2640,12 @@ function setupEditing(file: SharedFile) {
 }
 
 /** Swap the header title for an input; Enter saves, Escape cancels. */
-function startInlineRename(file: SharedFile) {
+function startInlineRename(options: {
+  file: SharedFile
+  share_key: string | null
+  showingOld: boolean
+}) {
+  let { file } = options
   if (currentPath.querySelector('input')) return
   let input = document.createElement('input')
   input.className = 'path-input'
@@ -2448,12 +2654,15 @@ function startInlineRename(file: SharedFile) {
   input.focus()
   input.select()
 
+  let showTitle = (title: string) =>
+    renderFileHeader({ ...options, title })
+
   let settled = false
   let finish = async (save: boolean) => {
     if (settled) return
     settled = true
     let title = input.value.trim()
-    currentPath.textContent = save && title ? title : file.title
+    showTitle(save && title ? title : file.title)
     if (!save || !title || title === file.title) return
     try {
       let response = await fetch(`/api/admin/files/${file.id}`, {
@@ -2462,14 +2671,14 @@ function startInlineRename(file: SharedFile) {
         body: JSON.stringify({ title }),
       })
       if (!response.ok) {
-        currentPath.textContent = file.title
+        showTitle(file.title)
         return showToast(`Rename failed (${response.status})`)
       }
       file.title = title
       document.title = `${title} - ${brandNode.textContent ?? 'md-share'}`
       showToast('Renamed')
     } catch {
-      currentPath.textContent = file.title
+      showTitle(file.title)
       showToast('Could not reach the server')
     }
   }
@@ -2526,7 +2735,9 @@ async function fetchSharedFileVersion(
   version: number | null,
   options: { allowDeleted?: boolean } = {},
 ): Promise<SharedFile> {
-  let url = `/api/files/${encodeURIComponent(file.slug)}`
+  let url = file.directory_slug
+    ? `/api/directories/${encodeURIComponent(file.directory_slug)}/files/${encodeURIComponent(file.slug)}`
+    : `/api/files/${encodeURIComponent(file.slug)}`
   if (version !== null) {
     url += `?version=${version}`
     if (options.allowDeleted) url += '&allow_deleted=1'
@@ -3141,7 +3352,10 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
 
   /** A version's URL; carries the key so it works without a cookie. */
   function versionUrl(version: number, key: string | null): string {
-    let url = `${location.origin}/f/${encodeURIComponent(file.slug)}?version=${version}`
+    let path = file.directory_slug
+      ? `/d/${encodeURIComponent(file.directory_slug)}/${encodeURIComponent(file.slug)}`
+      : `/f/${encodeURIComponent(file.slug)}`
+    let url = `${location.origin}${path}?version=${version}`
     if (key) url += `&key=${encodeURIComponent(key)}`
     return url
   }
@@ -3299,12 +3513,21 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
   }
 }
 
-/**
- * Copy-link behaviour. A page opened with a key copies that key (labelled by
- * kind); an admin page can't know a key, so it offers to issue a fresh one and
- * copies it — rotating is destructive, hence the confirm.
- */
-function setupCopyLink(file: SharedFile, share_key: string | null) {
+type KeysDialogOptions = {
+  keysUrl: string
+  rotateUrl: (kind: 'view' | 'edit') => string
+  linkFor: (key: string) => string
+  canEdit: boolean
+  isAdmin: boolean
+  keyKind: SharedFile['key_kind']
+  subject: 'file' | 'directory'
+}
+
+/** Shared key dialog: shows and rotates the pair, re-authorising its own key. */
+function setupKeysDialog(options: KeysDialogOptions): {
+  storedViewKey: () => Promise<string | null>
+  copy: (url: string, message: string) => Promise<void>
+} | null {
   let panel = document.querySelector<HTMLElement>('#linkPanel')
   let close = document.querySelector<HTMLButtonElement>('#linkClose')
   let viewInput = document.querySelector<HTMLInputElement>('#linkViewKey')
@@ -3315,8 +3538,6 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
   let saveEditBtn = document.querySelector<HTMLButtonElement>('#saveEditBtn')
   let randomViewBtn = document.querySelector<HTMLButtonElement>('#randomViewBtn')
   let randomEditBtn = document.querySelector<HTMLButtonElement>('#randomEditBtn')
-  copyLinkBtn.disabled = false
-  copyLinkBtn.textContent = COPY_URL_ICON
   if (
     !panel ||
     !close ||
@@ -3327,26 +3548,26 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     !saveViewBtn ||
     !saveEditBtn
   ) {
-    // Older shell without the dialog: keep the simple behaviour instead of throwing.
-    copyLinkBtn.title = 'Copy link'
-    copyLinkBtn.onclick = () => {
-      let url = share_key
-        ? `${location.origin}/f/${encodeURIComponent(file.slug)}?key=${encodeURIComponent(share_key)}`
-        : new URL(location.pathname, location.origin).href
-      void copyText(url).then(ok => {
-        if (ok) showToast('Copied link')
-        else offerText(url, 'Clipboard blocked — copy the link below')
-      })
-    }
-    return
+    return null
   }
 
-  let editLink = file.key_kind === 'edit'
-  let canIssue = file.editable === true
+  let note = document.querySelector<HTMLElement>('#keysNote')
+  if (note) {
+    note.textContent = `Keys are stored with the ${options.subject}. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.`
+  }
   let adminNote = document.querySelector<HTMLElement>('#adminNote')
-  if (adminNote && file.admin) adminNote.hidden = false
+  if (adminNote && options.isAdmin) {
+    adminNote.hidden = false
+    let scope = document.querySelector<HTMLElement>('#adminNoteScope')
+    if (scope) {
+      scope.textContent =
+        options.subject === 'directory'
+          ? 'every directory, so the per-directory keys here are only for sharing.'
+          : 'every file, so the per-file keys here are only for sharing.'
+    }
+  }
   let keysBtn = document.querySelector<HTMLButtonElement>('#keysBtn')
-  if (keysBtn && canIssue) {
+  if (keysBtn && options.canEdit) {
     // Editors only: a view-key visitor has nothing to manage here, and the
     // dialog would reduce to the same "copy link" the header already offers.
     keysBtn.hidden = false
@@ -3356,22 +3577,23 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     })
   }
 
-  copyLinkBtn.disabled = false
-  copyLinkBtn.textContent = COPY_URL_ICON
-  copyLinkBtn.title = file.key_kind === 'view' || canIssue
-    ? 'Copy share link (view key — read-only)'
-    : 'Copy page URL'
-
   close.addEventListener('click', () => (panel!.hidden = true))
 
-  function linkFor(key: string): string {
-    return `${location.origin}/f/${encodeURIComponent(file.slug)}?key=${encodeURIComponent(key)}`
+  // Save appears once a field differs from what is stored; Random stays
+  // visible, because "give me a random key" is an input action, not a save.
+  let stored: Record<'view' | 'edit', string> = { view: '', edit: '' }
+
+  function syncRow(kind: 'view' | 'edit') {
+    let input = kind === 'view' ? viewInput! : editInput!
+    let dirty = input.value.trim() !== stored[kind]
+    let save = kind === 'view' ? saveViewBtn : saveEditBtn
+    if (save) save.hidden = !dirty
   }
 
   /** The stored view key, for a one-click copy without opening the dialog. */
   async function storedViewKey(): Promise<string | null> {
     try {
-      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      let response = await fetch(options.keysUrl)
       if (!response.ok) return null
       let data = (await response.json()) as { view_key: string | null }
       return data.view_key
@@ -3382,7 +3604,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
 
   async function fillKeys() {
     try {
-      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      let response = await fetch(options.keysUrl)
       if (!response.ok) return
       let data = (await response.json()) as {
         view_key: string | null
@@ -3437,7 +3659,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
         headers[kind === 'view' ? 'X-View-Key' : 'X-Edit-Key'] =
           encodeURIComponent(value)
       }
-      let response = await fetch(`/api/admin/files/${file.id}/rotate-${kind}`, {
+      let response = await fetch(options.rotateUrl(kind), {
         method: 'POST',
         headers,
       })
@@ -3467,9 +3689,9 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
       // Someone else's rotation should still lock us out, so only re-redeem
       // when the key just saved is the one this page was opened with.
       let mine =
-        !file.admin &&
-        ((kind === 'edit' && file.key_kind === 'edit') ||
-          (kind === 'view' && file.key_kind === 'view'))
+        !options.isAdmin &&
+        ((kind === 'edit' && options.keyKind === 'edit') ||
+          (kind === 'view' && options.keyKind === 'view'))
       if (mine && (await reauthorize(input.value))) {
         showToast(`${name === 'view' ? 'View' : 'Edit'} key saved — reloading`)
         setTimeout(() => location.reload(), 500)
@@ -3481,11 +3703,21 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     }
   }
 
+  async function copy(url: string, message: string) {
+    if (await copyText(url)) {
+      copyLinkBtn.textContent = '✓'
+      showToast(message)
+      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
+    } else {
+      offerText(url, 'Clipboard blocked — copy the link below')
+    }
+  }
+
   copyViewBtn!.addEventListener('click', () => {
-    void copy(linkFor(viewInput!.value.trim()), 'Copied view link')
+    void copy(options.linkFor(viewInput!.value.trim()), 'Copied view link')
   })
   copyEditBtn!.addEventListener('click', () => {
-    void copy(linkFor(editInput!.value.trim()), 'Copied edit link — anyone with it can update')
+    void copy(options.linkFor(editInput!.value.trim()), 'Copied edit link — anyone with it can update')
   })
   saveViewBtn!.addEventListener('click', () => void saveKey('view'))
   saveEditBtn!.addEventListener('click', () => void saveKey('edit'))
@@ -3498,37 +3730,74 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     syncRow('edit')
   })
 
-  // Save appears once a field differs from what is stored; Random stays
-  // visible, because "give me a random key" is an input action, not a save.
-  let stored: Record<'view' | 'edit', string> = { view: '', edit: '' }
-  function syncRow(kind: 'view' | 'edit') {
-    let input = kind === 'view' ? viewInput! : editInput!
-    let dirty = input.value.trim() !== stored[kind]
-    let save = kind === 'view' ? saveViewBtn : saveEditBtn
-    if (save) save.hidden = !dirty
-  }
   viewInput!.addEventListener('input', () => syncRow('view'))
   editInput!.addEventListener('input', () => syncRow('edit'))
   syncRow('view')
   syncRow('edit')
 
-  async function copy(url: string, message: string) {
-    if (await copyText(url)) {
-      copyLinkBtn.textContent = '✓'
-      showToast(message)
-      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
-    } else {
-      offerText(url, 'Clipboard blocked — copy the link below')
-    }
+  return { storedViewKey, copy }
+}
+
+/**
+ * Copy-link behaviour. A page opened with a key copies that key (labelled by
+ * kind); an admin page can't know a key, so it offers to issue a fresh one and
+ * copies it — rotating is destructive, hence the confirm.
+ */
+function setupCopyLink(file: SharedFile, share_key: string | null) {
+  let directorySlug = file.directory_slug ?? null
+  function sharePath(): string {
+    return directorySlug
+      ? `/d/${encodeURIComponent(directorySlug)}/${encodeURIComponent(file.slug)}`
+      : `/f/${encodeURIComponent(file.slug)}`
   }
+  let canIssue = file.editable === true
+  let dialog = setupKeysDialog({
+    keysUrl: `/api/admin/files/${file.id}/keys`,
+    rotateUrl: kind =>
+      file.directory_id
+        ? `/api/admin/directories/${file.directory_id}/rotate-${kind}`
+        : `/api/admin/files/${file.id}/rotate-${kind}`,
+    linkFor: key =>
+      `${location.origin}${sharePath()}?key=${encodeURIComponent(key)}`,
+    canEdit: canIssue,
+    isAdmin: file.admin === true,
+    keyKind: file.key_kind,
+    subject: 'file',
+  })
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  if (!dialog) {
+    // Older shell without the dialog: keep the simple behaviour instead of throwing.
+    copyLinkBtn.title = 'Copy link'
+    copyLinkBtn.onclick = () => {
+      let url = share_key
+        ? `${location.origin}${sharePath()}?key=${encodeURIComponent(share_key)}`
+        : new URL(location.pathname, location.origin).href
+      void copyText(url).then(ok => {
+        if (ok) showToast('Copied link')
+        else offerText(url, 'Clipboard blocked — copy the link below')
+      })
+    }
+    return
+  }
+
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  copyLinkBtn.title = file.key_kind === 'view' || canIssue
+    ? 'Copy share link (view key — read-only)'
+    : 'Copy page URL'
 
   copyLinkBtn.onclick = async () => {
     // Always the read-only link — the edit link lives behind the keys dialog.
     let key =
-      file.key_kind === 'view' && share_key ? share_key : await storedViewKey()
+      file.key_kind === 'view' && share_key
+        ? share_key
+        : await dialog.storedViewKey()
     if (!key) key = share_key
-    void copy(
-      key ? linkFor(key) : new URL(location.pathname, location.origin).href,
+    void dialog.copy(
+      key
+        ? `${location.origin}${sharePath()}?key=${encodeURIComponent(key)}`
+        : new URL(location.pathname, location.origin).href,
       key ? 'Copied share link' : 'Copied page URL',
     )
   }
@@ -3571,7 +3840,7 @@ function offerText(text: string, message: string) {
   window.prompt(message, text)
 }
 
-/** Forget this browser's key for the file, so the key prompt can be tested. */
+/** Clear this browser's copy of the key, so the next visit asks for one again. */
 function setupForgetKey(file: SharedFile) {
   let btn = document.querySelector<HTMLButtonElement>('#forgetKeyBtn')
   if (!btn) return
@@ -3585,7 +3854,11 @@ function setupForgetKey(file: SharedFile) {
       await fetch('/api/forget-key', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug: file.slug }),
+        body: JSON.stringify(
+          file.directory_slug
+            ? { directory: file.directory_slug }
+            : { slug: file.slug },
+        ),
       })
     } catch {
       // reload anyway: the server state is what decides
@@ -3594,38 +3867,215 @@ function setupForgetKey(file: SharedFile) {
   })
 }
 
+function renderDirectoryPage(
+  directory: SharedDirectory,
+  share_key: string | null,
+) {
+  currentFilePath = null
+  currentIndex = null
+  let brand = brandNode.textContent ?? 'md-share'
+  currentPath.textContent = directory.title
+  currentPath.removeAttribute('title')
+  document.title = `${directory.title} - ${brand}`
+  copyRawBtn.disabled = true
+  printBtn.disabled = true
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  copyLinkBtn.title = 'Copy directory link (view key — read-only)'
+  copyLinkBtn.onclick = async () => {
+    let key: string | null = null
+    if (directory.editable) {
+      try {
+        let response = await fetch(
+          `/api/admin/directories/${directory.id}/keys`,
+        )
+        if (response.ok) {
+          let data = (await response.json()) as { view_key?: string | null }
+          key = data.view_key ?? null
+        }
+      } catch {
+        // fall through to the page key
+      }
+    }
+    if (!key) key = share_key
+    let url = key
+      ? `${location.origin}/d/${encodeURIComponent(directory.slug)}?key=${encodeURIComponent(key)}`
+      : new URL(location.pathname, location.origin).href
+    if (await copyText(url)) {
+      copyLinkBtn.textContent = '✓'
+      showToast(key ? 'Copied directory link' : 'Copied page URL')
+      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
+    } else {
+      offerText(url, 'Clipboard blocked — copy the link below')
+    }
+  }
+
+  let forgetBtn = document.querySelector<HTMLButtonElement>('#forgetKeyBtn')
+  if (forgetBtn) {
+    forgetBtn.hidden = true
+    if (
+      !directory.admin &&
+      (directory.key_kind === 'view' || directory.key_kind === 'edit')
+    ) {
+      forgetBtn.hidden = false
+      forgetBtn.addEventListener('click', async () => {
+        try {
+          await fetch('/api/forget-key', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ directory: directory.slug }),
+          })
+        } catch {
+          // reload anyway: the server state is what decides
+        }
+        location.reload()
+      })
+    }
+  }
+
+  setupKeysDialog({
+    keysUrl: `/api/admin/directories/${directory.id}/keys`,
+    rotateUrl: kind => `/api/admin/directories/${directory.id}/rotate-${kind}`,
+    linkFor: key =>
+      `${location.origin}/d/${encodeURIComponent(directory.slug)}?key=${encodeURIComponent(key)}`,
+    canEdit: directory.admin === true || directory.key_kind === 'edit',
+    isAdmin: directory.admin === true,
+    keyKind: directory.key_kind,
+    subject: 'directory',
+  })
+
+  let page = document.createElement('div')
+  page.className = 'directory-page'
+  let heading = document.createElement('h1')
+  heading.textContent = directory.title
+  let count = document.createElement('p')
+  count.className = 'muted'
+  count.textContent = `${directory.files.length} file${directory.files.length === 1 ? '' : 's'}`
+  page.append(heading, count)
+  if (directory.files.length === 0) {
+    let empty = document.createElement('p')
+    empty.className = 'muted'
+    empty.textContent = 'No files in this directory yet.'
+    page.append(empty)
+  } else {
+    let list = document.createElement('ul')
+    list.className = 'directory-list'
+    for (let entry of directory.files) {
+      let item = document.createElement('li')
+      let link = document.createElement('a')
+      link.className = 'directory-file'
+      link.href = entry.url
+      let name = document.createElement('span')
+      name.className = 'name'
+      name.textContent = entry.title || entry.filename || entry.slug
+      let meta = document.createElement('span')
+      meta.className = 'meta'
+      meta.textContent = [
+        entry.filename,
+        formatBytes(entry.size),
+        `v${entry.version}`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      link.append(name, meta)
+      item.append(link)
+      list.append(item)
+    }
+    page.append(list)
+  }
+  content.replaceChildren(page)
+  content.scrollTop = 0
+  currentRaw = ''
+}
+
 /** Files shell: one file addressed by slug, no folder picker or index. */
 async function bootFiles(config: ServerConfig) {
   pageMode = 'files'
   document.documentElement.dataset.mode = 'files'
   if (config.brand) brandNode.textContent = config.brand
 
-  let slug = fileSlugFromPath()
+  currentDirectorySlug = null
+  let locationInfo = shareLocationFromPath()
   // A keyed page is served directly, then the URL is swapped to the clean
-  // `/f/<slug>` once the cookie is in place. The key is kept in memory so
+  // share route once the cookie is in place. The key is kept in memory so
   // "copy link" can hand out the shareable URL; `?version=` pins an old one.
   let share_key = shareKeyFromLocation()
   let version_param = new URLSearchParams(location.search).get('version')
   let shareSlug = document.querySelector<HTMLMetaElement>(
     'meta[name="share-slug"]',
   )?.content
-  if (shareSlug) {
-    slug = shareSlug
+  let shareDirectory = document.querySelector<HTMLMetaElement>(
+    'meta[name="share-directory"]',
+  )?.content
+
+  let route: ShareLocation | null = locationInfo
+  if (shareDirectory) {
+    route = shareSlug
+      ? { kind: 'member', directory: shareDirectory, slug: shareSlug }
+      : { kind: 'directory', directory: shareDirectory }
+  } else if (shareSlug) {
+    route = { kind: 'file', slug: shareSlug }
+  }
+  if (!route) {
+    showFileError('No file selected')
+    return
+  }
+  if (shareSlug || shareDirectory) {
     try {
-      let clean = `/f/${encodeURIComponent(shareSlug)}`
-      if (version_param) clean += `?version=${encodeURIComponent(version_param)}`
+      let clean =
+        route.kind === 'file'
+          ? `/f/${encodeURIComponent(route.slug)}`
+          : route.kind === 'directory'
+            ? `/d/${encodeURIComponent(route.directory)}`
+            : `/d/${encodeURIComponent(route.directory)}/${encodeURIComponent(route.slug)}`
+      if (version_param) {
+        clean += `?version=${encodeURIComponent(version_param)}`
+      }
       history.replaceState(null, '', clean)
     } catch {
       // replaceState is unavailable in some sandboxes; the cookie still applies
     }
   }
-  if (!slug) {
-    showFileError('No file selected')
+
+  if (route.kind === 'directory') {
+    currentDirectorySlug = route.directory
+    let directoryApiUrl = `/api/directories/${encodeURIComponent(route.directory)}`
+    let directoryResponse: Response
+    try {
+      directoryResponse = await fetch(directoryApiUrl, {
+        headers: share_key ? { 'X-Page-Key': share_key } : {},
+      })
+    } catch (error) {
+      showFileError(
+        `Could not reach the server: ${(error as Error).message}`,
+      )
+      return
+    }
+    if (directoryResponse.status === 401) {
+      showKeyPrompt()
+      return
+    }
+    if (!directoryResponse.ok) {
+      showFileError(
+        directoryResponse.status === 404
+          ? 'Directory not found'
+          : `HTTP ${directoryResponse.status}`,
+      )
+      return
+    }
+    let directory = (await directoryResponse.json()) as SharedDirectory
+    renderDirectoryPage(directory, share_key)
     return
   }
 
-  let apiUrl = `/api/files/${encodeURIComponent(slug)}`
+  let apiUrl =
+    route.kind === 'member'
+      ? `/api/directories/${encodeURIComponent(route.directory)}/files/${encodeURIComponent(route.slug)}`
+      : `/api/files/${encodeURIComponent(route.slug)}`
   if (version_param) apiUrl += `?version=${encodeURIComponent(version_param)}`
+  if (route.kind === 'member') {
+    currentDirectorySlug = route.directory
+  }
 
   let response: Response
   try {
@@ -3648,14 +4098,13 @@ async function bootFiles(config: ServerConfig) {
   }
 
   let file = (await response.json()) as SharedFile
+  if (file.directory_slug) currentDirectorySlug = file.directory_slug
 
   currentFilePath = null
   currentIndex = null
   let brand = brandNode.textContent ?? 'md-share'
   let showingOld = file.is_current === false
-  currentPath.textContent = showingOld
-    ? `${file.title} · v${file.version}`
-    : file.title
+  renderFileHeader({ file, showingOld, share_key })
   currentPath.removeAttribute('title')
   document.title = showingOld
     ? `${file.title} (v${file.version}) - ${brand}`
@@ -3665,7 +4114,7 @@ async function bootFiles(config: ServerConfig) {
   setupForgetKey(file)
   // Anyone who can read the file can browse its versions read-only.
   setupVersionsAndDelete(file, share_key)
-  if (file.editable) setupEditing(file)
+  if (file.editable) setupEditing({ file, share_key, showingOld })
 
   if (file.viewer === 'markdown') {
     currentRaw = file.content ?? ''

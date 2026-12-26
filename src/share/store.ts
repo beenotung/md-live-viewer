@@ -10,14 +10,36 @@ import { migrate } from './migrations.ts'
 export type FileRow = {
   id: number
   slug: string
+  /** NULL for a loose file; the owning directory otherwise. */
+  directory_id: number | null
   view_expires_at: string | null
-  view_key: string
-  edit_key: string
+  /** Null for a directory member: its keys are the directory's. */
+  view_key: string | null
+  edit_key: string | null
   /** The live version's number; maintained by the store on every write. */
   current_version: number | null
   created_at: string
   updated_at: string
   deleted_at: string | null
+}
+
+export type DirectoryRow = {
+  id: number
+  slug: string
+  title: string
+  view_key: string
+  edit_key: string
+  created_at: string
+  updated_at: string
+  deleted_at: string | null
+}
+
+export type NewDirectory = {
+  slug: string
+  title: string
+  view_key: string
+  edit_key: string
+  now: string
 }
 
 export type FileVersionRow = {
@@ -47,10 +69,12 @@ export type FileWithVersion = {
 
 export type NewFile = {
   slug: string
-  /** The credential itself; a random string, unique per file. */
-  view_key: string
-  /** The credential itself; a random string, unique per file. */
-  edit_key: string
+  /** Null/omitted for a loose file; the owning directory for a member. */
+  directory_id?: number | null
+  /** The credential itself; a random string for a loose file, null for a member. */
+  view_key: string | null
+  /** The credential itself; a random string for a loose file, null for a member. */
+  edit_key: string | null
   view_expires_at?: string | null
   now: string
 }
@@ -90,14 +114,42 @@ export type Store = {
     onBlobReady?: (versionId: number) => void,
   ): FileWithVersion
   getFile(id: number): FileRow | null
+  /** A loose file by slug; directory members are addressed by directory_id + slug. */
   getFileBySlug(slug: string): FileRow | null
+  getMemberFile(directory_id: number, slug: string): FileRow | null
   findFileByViewKey(view_key: string): FileRow | null
   findFileByEditKey(edit_key: string): FileRow | null
   getCurrentVersion(file_id: number): FileVersionRow | null
   getVersion(file_id: number, version: number): FileVersionRow | null
   /** Every version, newest first, including soft-deleted ones. */
   listVersions(file_id: number): FileVersionRow[]
-  listFiles(options?: { includeDeleted?: boolean }): FileWithVersion[]
+  listFiles(options?: {
+    includeDeleted?: boolean
+    /** Number = members of that directory; null = loose files only. */
+    directory_id?: number | null
+  }): FileWithVersion[]
+  createDirectory(directory: NewDirectory): DirectoryRow
+  getDirectory(id: number): DirectoryRow | null
+  getDirectoryBySlug(slug: string): DirectoryRow | null
+  findDirectoryByViewKey(view_key: string): DirectoryRow | null
+  findDirectoryByEditKey(edit_key: string): DirectoryRow | null
+  listDirectories(options?: { includeDeleted?: boolean }): DirectoryRow[]
+  updateDirectoryTitle(directory_id: number, title: string, now: string): boolean
+  rotateDirectoryViewKey(
+    directory_id: number,
+    view_key: string,
+    now: string,
+  ): boolean
+  rotateDirectoryEditKey(
+    directory_id: number,
+    edit_key: string,
+    now: string,
+  ): boolean
+  softDeleteDirectory(directory_id: number, now: string): boolean
+  listDirectoryFiles(
+    directory_id: number,
+    options?: { includeDeleted?: boolean },
+  ): FileWithVersion[]
   insertVersion(input: {
     file_id: number
     expectedVersion: number
@@ -144,13 +196,30 @@ function fileFromRow(row: Row): FileRow {
   return {
     id: Number(row.id),
     slug: String(row.slug),
+    directory_id:
+      row.directory_id === null || row.directory_id === undefined
+        ? null
+        : Number(row.directory_id),
     view_expires_at: text(row.view_expires_at),
-    view_key: String(row.view_key),
-    edit_key: String(row.edit_key),
+    view_key: text(row.view_key),
+    edit_key: text(row.edit_key),
     current_version:
       row.current_version === null || row.current_version === undefined
         ? null
         : Number(row.current_version),
+    created_at: String(row.created_at),
+    updated_at: String(row.updated_at),
+    deleted_at: text(row.deleted_at),
+  }
+}
+
+function directoryFromRow(row: Row): DirectoryRow {
+  return {
+    id: Number(row.id),
+    slug: String(row.slug),
+    title: String(row.title),
+    view_key: String(row.view_key),
+    edit_key: String(row.edit_key),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     deleted_at: text(row.deleted_at),
@@ -208,9 +277,16 @@ export async function openStore(options: StoreOptions): Promise<Store> {
   }
 
   function getFileBySlug(slug: string): FileRow | null {
-    let row = db.prepare('SELECT * FROM file WHERE slug = ?').get(slug) as
-      | Row
-      | undefined
+    let row = db
+      .prepare('SELECT * FROM file WHERE slug = ? AND directory_id IS NULL')
+      .get(slug) as Row | undefined
+    return row ? fileFromRow(row) : null
+  }
+
+  function getMemberFile(directory_id: number, slug: string): FileRow | null {
+    let row = db
+      .prepare('SELECT * FROM file WHERE directory_id = ? AND slug = ?')
+      .get(directory_id, slug) as Row | undefined
     return row ? fileFromRow(row) : null
   }
 
@@ -286,11 +362,13 @@ export async function openStore(options: StoreOptions): Promise<Store> {
       let result = db
         .prepare(
           /* sql */ `INSERT INTO file (
-             slug, view_key, edit_key, view_expires_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?)`,
+             slug, directory_id, view_key, edit_key, view_expires_at,
+             created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           file.slug,
+          file.directory_id ?? null,
           file.view_key,
           file.edit_key,
           file.view_expires_at ?? null,
@@ -500,12 +578,26 @@ export async function openStore(options: StoreOptions): Promise<Store> {
   }
 
   function listFiles(
-    listOptions: { includeDeleted?: boolean } = {},
+    listOptions: {
+      includeDeleted?: boolean
+      directory_id?: number | null
+    } = {},
   ): FileWithVersion[] {
-    let where = listOptions.includeDeleted ? '' : 'WHERE deleted_at IS NULL'
+    let clauses: string[] = []
+    let params: (number | null)[] = []
+    if (!listOptions.includeDeleted) clauses.push('deleted_at IS NULL')
+    if (listOptions.directory_id !== undefined) {
+      if (listOptions.directory_id === null) {
+        clauses.push('directory_id IS NULL')
+      } else {
+        clauses.push('directory_id = ?')
+        params.push(listOptions.directory_id)
+      }
+    }
+    let where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
     let rows = db
       .prepare(/* sql */ `SELECT * FROM file ${where} ORDER BY updated_at DESC, id`)
-      .all() as Row[]
+      .all(...params) as Row[]
 
     // One row per file from the denormalised pointer, plus the totals. No
     // per-file lookups, and no scan of every version.
@@ -548,17 +640,155 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     })
   }
 
+  function createDirectory(directory: NewDirectory): DirectoryRow {
+    let result = db
+      .prepare(
+        /* sql */ `INSERT INTO directory (
+           slug, title, view_key, edit_key, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        directory.slug,
+        directory.title,
+        directory.view_key,
+        directory.edit_key,
+        directory.now,
+        directory.now,
+      )
+    let created = getDirectory(Number(result.lastInsertRowid))
+    if (!created) throw new Error('directory vanished after insert')
+    return created
+  }
+
+  function getDirectory(id: number): DirectoryRow | null {
+    let row = db.prepare('SELECT * FROM directory WHERE id = ?').get(id) as
+      | Row
+      | undefined
+    return row ? directoryFromRow(row) : null
+  }
+
+  function getDirectoryBySlug(slug: string): DirectoryRow | null {
+    let row = db
+      .prepare('SELECT * FROM directory WHERE slug = ?')
+      .get(slug) as Row | undefined
+    return row ? directoryFromRow(row) : null
+  }
+
+  function findDirectoryByViewKey(view_key: string): DirectoryRow | null {
+    let row = db
+      .prepare(
+        'SELECT * FROM directory WHERE view_key = ? AND deleted_at IS NULL',
+      )
+      .get(view_key) as Row | undefined
+    return row ? directoryFromRow(row) : null
+  }
+
+  function findDirectoryByEditKey(edit_key: string): DirectoryRow | null {
+    let row = db
+      .prepare(
+        'SELECT * FROM directory WHERE edit_key = ? AND deleted_at IS NULL',
+      )
+      .get(edit_key) as Row | undefined
+    return row ? directoryFromRow(row) : null
+  }
+
+  function listDirectories(
+    listOptions: { includeDeleted?: boolean } = {},
+  ): DirectoryRow[] {
+    let where = listOptions.includeDeleted ? '' : 'WHERE deleted_at IS NULL'
+    let rows = db
+      .prepare(
+        /* sql */ `SELECT * FROM directory ${where} ORDER BY updated_at DESC, id`,
+      )
+      .all() as Row[]
+    return rows.map(directoryFromRow)
+  }
+
+  function updateDirectoryTitle(
+    directory_id: number,
+    title: string,
+    now: string,
+  ): boolean {
+    let result = db
+      .prepare(
+        /* sql */ `UPDATE directory SET title = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+      )
+      .run(title, now, directory_id)
+    return Number(result.changes) > 0
+  }
+
+  function rotateDirectoryViewKey(
+    directory_id: number,
+    view_key: string,
+    now: string,
+  ): boolean {
+    let result = db
+      .prepare(
+        /* sql */ `UPDATE directory SET view_key = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+      )
+      .run(view_key, now, directory_id)
+    return Number(result.changes) > 0
+  }
+
+  function rotateDirectoryEditKey(
+    directory_id: number,
+    edit_key: string,
+    now: string,
+  ): boolean {
+    let result = db
+      .prepare(
+        /* sql */ `UPDATE directory SET edit_key = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+      )
+      .run(edit_key, now, directory_id)
+    return Number(result.changes) > 0
+  }
+
+  function softDeleteDirectory(directory_id: number, now: string): boolean {
+    let result = db
+      .prepare(
+        /* sql */ `UPDATE directory SET deleted_at = ?, updated_at = ?
+         WHERE id = ? AND deleted_at IS NULL`,
+      )
+      .run(now, now, directory_id)
+    return Number(result.changes) > 0
+  }
+
+  function listDirectoryFiles(
+    directory_id: number,
+    listOptions: { includeDeleted?: boolean } = {},
+  ): FileWithVersion[] {
+    return listFiles({
+      includeDeleted: listOptions.includeDeleted,
+      directory_id,
+    })
+  }
+
   return {
     close: () => db.close(),
     createFileWithVersion,
     getFile,
     getFileBySlug,
+    getMemberFile,
     findFileByViewKey,
     findFileByEditKey,
     getCurrentVersion,
     getVersion,
     listVersions,
     listFiles,
+    createDirectory,
+    getDirectory,
+    getDirectoryBySlug,
+    findDirectoryByViewKey,
+    findDirectoryByEditKey,
+    listDirectories,
+    updateDirectoryTitle,
+    rotateDirectoryViewKey,
+    rotateDirectoryEditKey,
+    softDeleteDirectory,
+    listDirectoryFiles,
     insertVersion,
     deleteVersion,
     restoreVersion,

@@ -21,7 +21,13 @@ import {
   parseRequestUrl,
 } from '../shared/request.ts'
 import { openStore } from './store.ts'
-import type { FileRow, FileVersionRow, Store } from './store.ts'
+import { memberSlugFromPath } from '../shared/directory-paths.ts'
+import type {
+  DirectoryRow,
+  FileRow,
+  FileVersionRow,
+  Store,
+} from './store.ts'
 
 /**
  * md-share: a key-gated file host.
@@ -235,7 +241,11 @@ type PageMeta = {
   title: string
   description: string
   url: string
-  slug: string
+  canonical: string
+  /** Loose file or directory member slug. */
+  slug?: string
+  /** Directory slug for `/d/<dir>` pages and their members. */
+  directory?: string
 }
 
 function readPage(
@@ -264,8 +274,15 @@ function readPage(
       `<meta property="og:url" content="${escapeHtml(meta.url)}">`,
       `<meta property="og:site_name" content="${escapeHtml(brand)}">`,
       '<meta name="twitter:card" content="summary">',
-      `<meta name="share-slug" content="${escapeHtml(meta.slug)}">`,
-      `<link rel="canonical" href="/f/${escapeHtml(encodeURIComponent(meta.slug))}">`,
+      ...(meta.slug
+        ? [`<meta name="share-slug" content="${escapeHtml(meta.slug)}">`]
+        : []),
+      ...(meta.directory
+        ? [
+            `<meta name="share-directory" content="${escapeHtml(meta.directory)}">`,
+          ]
+        : []),
+      `<link rel="canonical" href="${escapeHtml(meta.canonical)}">`,
     ].join('\n')
     html = inject(html, '</head>', `${tags}\n</head>`)
   }
@@ -292,6 +309,28 @@ function decodeId(raw: string): string | null {
   let id = decodeURIComponent(raw)
   return id === '' ? null : id
 }
+
+/** A path inside a directory: no absolute path, dot segment or backslash. */
+function decodeDirectoryPath(raw: string): string | null {
+  if (!raw) return null
+  // A malformed escape is the client's mistake, so it surfaces as a 400.
+  let value = decodeURIComponent(raw)
+  if (
+    value === '' ||
+    value.startsWith('/') ||
+    value.includes('\\') ||
+    value.includes('\0')
+  ) {
+    return null
+  }
+  let segments = value.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+    return null
+  }
+  return value
+}
+
+
 
 function servePublic(
   response: http.ServerResponse,
@@ -657,24 +696,51 @@ function titleFromFilename(filename: string): string {
   return stem || filename
 }
 
-/** Slug-safe form of a filename: lower-case, dashes, no extension. */
-function inferSlug(filename: string): string {
-  let slug = filename
-    .replace(/\.[^.]+$/, '')
+/** Lower-case, dashes, 1-64 URL-safe characters; '' when nothing is left. */
+function slugify(value: string): string {
+  return value
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
-  return slug || 'file'
+}
+
+/** Slug-safe form of a filename: lower-case, dashes, no extension. */
+function inferSlug(filename: string): string {
+  return memberSlugFromPath(filename)
+}
+
+/** Slug-safe form of a directory title, extension left alone. */
+function inferDirectorySlug(title: string): string {
+  return slugify(title) || 'directory'
 }
 
 /** `report`, `report-2`, `report-3`, … — the first free slug. */
-function nextFreeSlug(store: Store, base: string): string {
-  if (!store.getFileBySlug(base)) return base
+function nextFreeSlug(
+  store: Store,
+  base: string,
+  directory_id: number | null = null,
+): string {
+  let exists = (candidate: string) =>
+    directory_id === null
+      ? Boolean(store.getFileBySlug(candidate))
+      : Boolean(store.getMemberFile(directory_id, candidate))
+  if (!exists(base)) return base
   for (let i = 2; i <= 50; i++) {
     let suffix = `-${i}`
     let candidate = base.slice(0, 64 - suffix.length) + suffix
-    if (!store.getFileBySlug(candidate)) return candidate
+    if (!exists(candidate)) return candidate
+  }
+  return `${base.slice(0, 52)}-${randomBytes(6).toString('base64url')}`
+}
+
+/** `notes`, `notes-2`, … — the first free directory slug. */
+function nextFreeDirectorySlug(store: Store, base: string): string {
+  if (!store.getDirectoryBySlug(base)) return base
+  for (let i = 2; i <= 50; i++) {
+    let suffix = `-${i}`
+    let candidate = base.slice(0, 64 - suffix.length) + suffix
+    if (!store.getDirectoryBySlug(candidate)) return candidate
   }
   return `${base.slice(0, 52)}-${randomBytes(6).toString('base64url')}`
 }
@@ -973,6 +1039,19 @@ function adminPage(brand: string, body: string): string {
   #themeBtn { margin-top: 0; padding: .3rem .5rem; background: transparent; color: var(--fg); border: 1px solid var(--border); }
   .muted { color: var(--muted); font-size: .8rem; margin-top: .15rem; }
   code.copy:hover { background: var(--accent-soft); }
+  select { width: 100%; box-sizing: border-box; padding: .45rem .55rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); font: inherit; }
+  .dir-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
+  .dir-create label { margin-bottom: 0; }
+  .dir-create button { margin-top: 0; }
+  .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
+  .upload-target label { margin-bottom: 0; white-space: nowrap; }
+  .upload-target select { flex: 1 1 14rem; width: auto; }
+  .dir-list { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
+  .dir-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); }
+  .dir-list .grow { flex: 1 1 auto; }
+  .dir-list .dir-title { font-weight: 500; }
+  .dir-list .dir-slug { color: var(--muted); font-size: .8rem; }
+  .dir-links { margin: .5rem 0; font-size: .9rem; word-break: break-all; }
 </style>
 </head>
 <body>${body}
@@ -1035,12 +1114,18 @@ function adminAppHtml(brand: string): string {
         <input id="file" type="file" multiple hidden>
         <div id="progress" class="progress"></div>
       </div>
+      <div class="upload-target">
+        <label for="uploadTarget">Upload into</label>
+        <select id="uploadTarget">
+          <option value="">Loose files (one share each)</option>
+        </select>
+      </div>
       <div id="uploadPanel" class="upload-panel" hidden>
         <div class="upload-file"><strong id="uploadName"></strong> <span id="uploadSize" class="muted"></span></div>
         <label>Title <input id="uploadTitle" placeholder="blank = filename"></label>
         <label>Slug <input id="uploadSlug" placeholder="blank = from filename"></label>
-        <label>View key <input id="uploadViewKey" placeholder="blank = generate"></label>
-        <label>Edit key <input id="uploadEditKey" placeholder="blank = generate"></label>
+        <label id="uploadViewKeyRow">View key <input id="uploadViewKey" placeholder="blank = generate"></label>
+        <label id="uploadEditKeyRow">Edit key <input id="uploadEditKey" placeholder="blank = generate"></label>
         <div class="upload-actions">
           <button id="uploadStart" type="button">Upload</button>
           <button id="uploadCancel" type="button" class="button neutral">Cancel</button>
@@ -1056,15 +1141,35 @@ function adminAppHtml(brand: string): string {
         </div>
         <p class="muted">Master key: anyone with it can manage every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
       </details>
-      <h2>Files</h2>
-      <div class="filter-row">
-        <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
-        <span id="filterCount" class="muted"></span>
-      </div>
-      <table>
-        <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
-        <tbody id="files"></tbody>
-      </table>
+      <section id="adminHome">
+        <h2>Create directory</h2>
+        <div class="dir-create">
+          <label>Name <input id="dirTitle" placeholder="e.g. Team handbook"></label>
+          <label>Slug <input id="dirSlug" placeholder="blank = from name"></label>
+          <button id="createDir" type="button">Create directory</button>
+        </div>
+        <p id="dirError" class="error"></p>
+        <h2>Directories</h2>
+        <ul id="directories" class="dir-list"></ul>
+        <h2>Files</h2>
+        <div class="filter-row">
+          <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
+          <span id="filterCount" class="muted"></span>
+        </div>
+        <table>
+          <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+          <tbody id="files"></tbody>
+        </table>
+      </section>
+      <section id="directoryView" hidden>
+        <p><a href="/admin">Back to admin</a></p>
+        <h2 id="directoryHeading"></h2>
+        <div id="directoryLinks" class="dir-links"></div>
+        <table>
+          <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+          <tbody id="directoryFiles"></tbody>
+        </table>
+      </section>
     </main>
     <script>
       (function () {
@@ -1079,6 +1184,23 @@ function adminAppHtml(brand: string): string {
         var keyValue = document.querySelector('#adminKeyValue')
         var revealKey = document.querySelector('#revealKey')
         var copyKey = document.querySelector('#copyKey')
+        var dirTitle = document.querySelector('#dirTitle')
+        var dirSlug = document.querySelector('#dirSlug')
+        var createDirBtn = document.querySelector('#createDir')
+        var dirError = document.querySelector('#dirError')
+        var directoriesList = document.querySelector('#directories')
+        var uploadTarget = document.querySelector('#uploadTarget')
+        var adminHome = document.querySelector('#adminHome')
+        var directoryView = document.querySelector('#directoryView')
+        var directoryHeading = document.querySelector('#directoryHeading')
+        var directoryLinks = document.querySelector('#directoryLinks')
+        var directoryFiles = document.querySelector('#directoryFiles')
+        var uploadViewKeyRow = document.querySelector('#uploadViewKeyRow')
+        var uploadEditKeyRow = document.querySelector('#uploadEditKeyRow')
+        var directories = []
+        var dirSlugTouched = false
+        var directoryPageMatch = /^\\/admin\\/directories\\/(\\d+)$/.exec(location.pathname)
+        var directoryPageId = directoryPageMatch ? Number(directoryPageMatch[1]) : null
         var loadedKey = null
         var revealed = false
         function paintKey() {
@@ -1149,6 +1271,13 @@ function adminAppHtml(brand: string): string {
             .replace(/^-+|-+$/g, '')
             .slice(0, 64)
         }
+        function slugifySlug(name) {
+          return name
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 64)
+        }
         function render(list) {
           if (!list.length) {
             tbody.innerHTML = '<tr><td colspan="5">No files yet.</td></tr>'
@@ -1204,14 +1333,178 @@ function adminAppHtml(brand: string): string {
             : ''
         }
         filter.addEventListener('input', applyFilter)
-        function load() {
+        function renderDirectories(list) {
+          if (!list.length) {
+            directoriesList.innerHTML = '<li class="muted">No directories yet.</li>'
+            return
+          }
+          directoriesList.innerHTML = list.map(function (item) {
+            var pageUrl = '/admin/directories/' + item.id
+            var viewUrl = '/d/' + encodeURIComponent(item.slug) + '?key=' + encodeURIComponent(item.view_key)
+            var editUrl = '/d/' + encodeURIComponent(item.slug) + '?key=' + encodeURIComponent(item.edit_key)
+            return '<li>' +
+              '<span class="grow"><a href="' + pageUrl + '">' +
+                '<span class="dir-title">' + escapeText(item.title) + '</span></a> ' +
+                '<span class="dir-slug">/' + escapeText(item.slug) + ' \u00b7 ' +
+                item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span></span>' +
+              '<a class="button neutral" href="' + escapeText(viewUrl) + '" target="_blank" rel="noreferrer" title="Open with the view key (read-only)">View</a>' +
+              '<a class="button" href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer" title="Open with the edit key (write access)">Edit</a>' +
+              '<button type="button" class="button" data-copy="' + escapeText(item.share_url) + '">Copy link</button>' +
+              '</li>'
+          }).join('')
+        }
+        function populateUploadTarget(list) {
+          var previous = uploadTarget.value
+          uploadTarget.innerHTML = '<option value="">Loose files (one share each)</option>' +
+            list.map(function (item) {
+              return '<option value="' + escapeText(item.slug) + '">Directory: ' +
+                escapeText(item.title) + ' (' + escapeText(item.slug) + ')</option>'
+            }).join('')
+          if (directoryPageId) {
+            for (var i = 0; i < list.length; i++) {
+              if (list[i].id === directoryPageId) uploadTarget.value = list[i].slug
+            }
+            uploadTarget.disabled = true
+            return
+          }
+          uploadTarget.disabled = false
+          var found = false
+          for (var j = 0; j < list.length; j++) {
+            if (list[j].slug === previous) found = true
+          }
+          if (found) uploadTarget.value = previous
+        }
+        function renderDirectoryView() {
+          var current = null
+          for (var i = 0; i < directories.length; i++) {
+            if (directories[i].id === directoryPageId) current = directories[i]
+          }
+          adminHome.hidden = true
+          directoryView.hidden = false
+          if (!current) {
+            directoryHeading.textContent = 'Directory not found'
+            directoryLinks.innerHTML = ''
+            directoryFiles.innerHTML = '<tr><td colspan="5">Directory not found.</td></tr>'
+            return
+          }
+          directoryHeading.textContent = current.title
+          var editUrl = '/d/' + encodeURIComponent(current.slug) + '?key=' + encodeURIComponent(current.edit_key)
+          directoryLinks.innerHTML =
+            '<p>Directory link: ' + shareLinkHtml({ share_url: current.share_url }) + '</p>' +
+            '<p>Edit link: <a href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer">' +
+              escapeText(editUrl) + '</a> <button type="button" data-copy="' + escapeText(editUrl) + '">Copy</button></p>'
+        }
+        function loadDirectories() {
+          return fetch('/api/admin/directories')
+            .then(function (response) {
+              if (!response.ok) throw new Error('HTTP ' + response.status)
+              return response.json()
+            })
+            .then(function (list) {
+              directories = list
+              renderDirectories(list)
+              populateUploadTarget(list)
+              if (directoryPageId) renderDirectoryView()
+            })
+        }
+        function loadFiles() {
           return fetch('/api/admin/files')
             .then(function (response) {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
-            .then(render)
+            .then(function (list) {
+              render(list.filter(function (item) {
+                return item.directory_id === null
+              }))
+            })
         }
+        function renderDirectoryFiles(list) {
+          if (!list.length) {
+            directoryFiles.innerHTML = '<tr><td colspan="5">No files in this directory yet.</td></tr>'
+            return
+          }
+          var current = null
+          for (var i = 0; i < directories.length; i++) {
+            if (directories[i].id === directoryPageId) current = directories[i]
+          }
+          directoryFiles.innerHTML = list.map(function (item) {
+            var href = '/d/' + encodeURIComponent(item.directory_slug) + '/' + encodeURIComponent(item.slug)
+            var label = item.filename || item.title || item.slug
+            var baseName = item.filename ? item.filename.replace(/\.[^.]+$/, '') : ''
+            var showTitle = item.title && item.title !== baseName
+            var viewUrl = current ? href + '?key=' + encodeURIComponent(current.view_key) : href
+            var editUrl = current ? href + '?key=' + encodeURIComponent(current.edit_key) : href
+            return '<tr>' +
+              '<td><a href="' + escapeText(href) + '" rel="noreferrer">' +
+                escapeText(label) + '</a>' +
+                (showTitle ? '<div class="muted">' + escapeText(item.title) + '</div>' : '') +
+                '</td>' +
+              '<td>' + formatSize(item.size) + '</td>' +
+              '<td>' + item.version + '</td>' +
+              '<td title="' + escapeText(item.updated_at) + '">' +
+                escapeText(formatTime(item.updated_at)) + '</td>' +
+              '<td><a class="button neutral" href="' + escapeText(viewUrl) + '" title="Open with the view key (read-only)">View</a> ' +
+              '<a class="button" href="' + escapeText(editUrl) + '" title="Open with the edit key (write access)">Edit</a> ' +
+              '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
+              '</tr>'
+          }).join('')
+        }
+        function loadDirectoryFiles() {
+          return fetch('/api/admin/files?directory_id=' + directoryPageId)
+            .then(function (response) {
+              if (!response.ok) throw new Error('HTTP ' + response.status)
+              return response.json()
+            })
+            .then(renderDirectoryFiles)
+        }
+        function load() {
+          return loadDirectories().then(function () {
+            return directoryPageId ? loadDirectoryFiles() : loadFiles()
+          })
+        }
+        dirTitle.addEventListener('input', function () {
+          if (!dirSlugTouched) dirSlug.value = slugifySlug(dirTitle.value)
+        })
+        dirSlug.addEventListener('input', function () { dirSlugTouched = true })
+        createDirBtn.addEventListener('click', function () {
+          var title = dirTitle.value.trim()
+          if (!title) {
+            dirError.textContent = 'Name is required'
+            return
+          }
+          dirError.textContent = ''
+          var payload = { title: title }
+          var slug = dirSlug.value.trim()
+          if (slug) payload.slug = slug
+          fetch('/api/admin/directories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (result) {
+              dirTitle.value = ''
+              dirSlug.value = ''
+              dirSlugTouched = false
+              links.innerHTML =
+                '<p>Directory link: ' + shareLinkHtml(result) + '</p>' +
+                '<p>Admin page: ' + pageLinkHtml({ url: '/admin/directories/' + result.id }) + '</p>'
+              load()
+                .then(function () {
+                  if (!directoryPageId) uploadTarget.value = result.slug
+                })
+                .catch(showLoadError)
+            })
+            .catch(function (error) {
+              dirError.textContent = error.message
+            })
+        })
         var pending = null
         var panel = document.querySelector('#uploadPanel')
         var uploadName = document.querySelector('#uploadName')
@@ -1231,6 +1524,9 @@ function adminAppHtml(brand: string): string {
           uploadViewKey.value = ''
           uploadEditKey.value = ''
           uploadTitle.focus()
+          var directory = uploadTarget.value
+          uploadViewKeyRow.hidden = Boolean(directory)
+          uploadEditKeyRow.hidden = Boolean(directory)
         }
 
         function shareLinkHtml(result) {
@@ -1268,8 +1564,14 @@ function adminAppHtml(brand: string): string {
           // server add -2, -3 on a collision. A typed slug is sent as-is.
           var slug = meta.slug && meta.slug !== inferSlug(file.name) ? meta.slug : ''
           if (slug) xhr.setRequestHeader('X-Slug', encodeURIComponent(slug))
-          if (meta.view_key) xhr.setRequestHeader('X-View-Key', encodeURIComponent(meta.view_key))
-          if (meta.edit_key) xhr.setRequestHeader('X-Edit-Key', encodeURIComponent(meta.edit_key))
+          if (meta.directory) {
+            // A directory member shares the directory's keys; there is no
+            // per-file key to send.
+            xhr.setRequestHeader('X-Directory', encodeURIComponent(meta.directory))
+          } else {
+            if (meta.view_key) xhr.setRequestHeader('X-View-Key', encodeURIComponent(meta.view_key))
+            if (meta.edit_key) xhr.setRequestHeader('X-Edit-Key', encodeURIComponent(meta.edit_key))
+          }
           xhr.upload.onprogress = function (event) {
             if (event.lengthComputable && event.total > 0) {
               handlers.onProgress(Math.round(event.loaded / event.total * 100))
@@ -1301,11 +1603,13 @@ function adminAppHtml(brand: string): string {
 
         function uploadPending() {
           if (!pending) return
+          var directory = uploadTarget.value
           sendUpload(pending, {
+            directory: directory,
             title: uploadTitle.value.trim(),
             slug: uploadSlug.value.trim(),
-            view_key: uploadViewKey.value.trim(),
-            edit_key: uploadEditKey.value.trim(),
+            view_key: directory ? '' : uploadViewKey.value.trim(),
+            edit_key: directory ? '' : uploadEditKey.value.trim(),
           }, {
             onProgress: function (percent) {
               progress.textContent = percent + '%'
@@ -1335,6 +1639,7 @@ function adminAppHtml(brand: string): string {
         function uploadBatch(files) {
           var total = files.length
           var results = []
+          var directory = uploadTarget.value || ''
           batchActive = true
           pending = null
           panel.hidden = true
@@ -1363,7 +1668,7 @@ function adminAppHtml(brand: string): string {
             var file = files[index]
             var label = 'Uploading ' + (index + 1) + ' of ' + total + ': ' + file.name
             progress.textContent = label
-            sendUpload(file, {}, {
+            sendUpload(file, { directory: directory }, {
               onProgress: function (percent) {
                 progress.textContent = label + ' \u2014 ' + percent + '%'
               },
@@ -1410,7 +1715,8 @@ function adminAppHtml(brand: string): string {
         input.addEventListener('change', function () {
           chooseFiles(input.files)
         })
-        links.addEventListener('click', function (event) {
+        var mainNode = document.querySelector('main')
+        mainNode.addEventListener('click', function (event) {
           var target = event.target.closest('[data-copy]')
           if (!target) return
           var text = target.getAttribute('data-copy')
@@ -1420,7 +1726,7 @@ function adminAppHtml(brand: string): string {
             setTimeout(function () { target.textContent = previous }, 900)
           })
         })
-        tbody.addEventListener('click', function (event) {
+        mainNode.addEventListener('click', function (event) {
           var button = event.target.closest('button')
           if (!button) return
           if (button.dataset.delete) {
@@ -1430,10 +1736,14 @@ function adminAppHtml(brand: string): string {
             }).then(load)
           }
         })
-        load().catch(function (error) {
-          tbody.innerHTML = '<tr><td colspan="5">' +
-            escapeText(error.message) + '</td></tr>'
-        })
+        function showLoadError(error) {
+          var message = escapeText(error.message)
+          tbody.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
+          if (directoryPageId) {
+            directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
+          }
+        }
+        load().catch(showLoadError)
       })()
     </script>`,
   )
@@ -1463,8 +1773,8 @@ function adminCookie(secrets: ShareSecrets, secure: boolean): string {
   return `${ADMIN_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
 }
 
-function viewCookieName(file_id: number): string {
-  return `v_${file_id}`
+function viewCookieName(id: number): string {
+  return `v_${id}`
 }
 
 /**
@@ -1486,13 +1796,90 @@ function viewCookie(
   return `${viewCookieName(file_id)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
 }
 
+/** Directory cookies share the `v_<id>` name and carry `directory_id` instead. */
+function directoryCookie(
+  directory_id: number,
+  key_hash: string,
+  secrets: ShareSecrets,
+  secure: boolean,
+): string {
+  let maxAge = ADMIN_DAYS * 24 * 60 * 60
+  let value = signValue(
+    {
+      role: 'view',
+      directory_id,
+      key: key_hash,
+      exp: Date.now() + maxAge * 1000,
+    },
+    secrets.cookieSecret,
+  )
+  return `${viewCookieName(directory_id)}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
+}
+
+type KeyKind = 'admin' | 'edit' | 'view' | null
+
+/** Which credential (if any) this request presents for a directory. */
+function directoryKeyKind(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  directory: DirectoryRow,
+): KeyKind {
+  if (isAdmin(request, secrets)) return 'admin'
+
+  let cookies = parseCookies(request.headers.cookie)
+  let payload = verifyValue(
+    cookies[viewCookieName(directory.id)],
+    secrets.cookieSecret,
+  )
+  if (
+    payload?.role === 'view' &&
+    Number(payload.directory_id) === directory.id
+  ) {
+    if (payload.key === directory.edit_key) return 'edit'
+    if (payload.key === directory.view_key) return 'view'
+  }
+
+  let header = request.headers.authorization
+  if (header?.startsWith('Bearer ')) {
+    let key = header.slice('Bearer '.length).trim()
+    if (store.findDirectoryByEditKey(key)?.id === directory.id) return 'edit'
+    if (store.findDirectoryByViewKey(key)?.id === directory.id) return 'view'
+  }
+  return null
+}
+
+function keysForFile(
+  store: Store,
+  file: FileRow,
+): { view_key: string | null; edit_key: string | null; directory: DirectoryRow | null } {
+  if (file.directory_id === null) {
+    return { view_key: file.view_key, edit_key: file.edit_key, directory: null }
+  }
+  let directory = store.getDirectory(file.directory_id)
+  if (!directory || directory.deleted_at) {
+    return { view_key: null, edit_key: null, directory: null }
+  }
+  return {
+    view_key: directory.view_key,
+    edit_key: directory.edit_key,
+    directory,
+  }
+}
+
 /** Which credential (if any) this request presents for the file. */
 function keyKindFor(
   request: http.IncomingMessage,
   secrets: ShareSecrets,
   store: Store,
   file: FileRow,
-): 'admin' | 'edit' | 'view' | null {
+): KeyKind {
+  if (file.directory_id !== null) {
+    if (isAdmin(request, secrets)) return 'admin'
+    let directory = store.getDirectory(file.directory_id)
+    if (!directory || directory.deleted_at) return null
+    return directoryKeyKind(request, secrets, store, directory)
+  }
   if (isAdmin(request, secrets)) return 'admin'
 
   let cookies = parseCookies(request.headers.cookie)
@@ -1539,6 +1926,21 @@ function isViewer(
 ): boolean {
   if (isAdmin(request, secrets)) return true
 
+  let file = store.getFile(file_id)
+  if (!file) return false
+  if (file.directory_id !== null) {
+    let directory = store.getDirectory(file.directory_id)
+    if (!directory || directory.deleted_at) return false
+    let kind = directoryKeyKind(request, secrets, store, directory)
+    if (kind) {
+      if (request.headers.authorization?.startsWith('Bearer ')) {
+        clearFailures('bearer', request)
+      }
+      return true
+    }
+    return false
+  }
+
   let cookies = parseCookies(request.headers.cookie)
   let payload = verifyValue(
     cookies[viewCookieName(file_id)],
@@ -1546,8 +1948,10 @@ function isViewer(
   )
   if (payload?.role === 'view' && Number(payload.file_id) === file_id) {
     // The key may have been rotated (or revoked) since this cookie was issued.
-    let file = store.getFile(file_id)
-    if (file && (payload.key === file.view_key || payload.key === file.edit_key)) {
+    if (
+      payload.key === file.view_key ||
+      payload.key === file.edit_key
+    ) {
       return true
     }
   }
@@ -1555,11 +1959,40 @@ function isViewer(
   let header = request.headers.authorization
   if (header?.startsWith('Bearer ')) {
     let key = header.slice('Bearer '.length).trim()
-    let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
-    if (file?.id === file_id) {
+    let keyFile =
+      store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
+    if (keyFile?.id === file_id) {
       clearFailures('bearer', request)
       return true
     }
+  }
+  return false
+}
+
+function canEditDirectory(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  directory_id: number,
+): boolean {
+  let directory = store.getDirectory(directory_id)
+  if (!directory || directory.deleted_at) return false
+  let kind = directoryKeyKind(request, secrets, store, directory)
+  return kind === 'admin' || kind === 'edit'
+}
+
+function isDirectoryViewer(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  directory: DirectoryRow,
+): boolean {
+  let kind = directoryKeyKind(request, secrets, store, directory)
+  if (kind) {
+    if (request.headers.authorization?.startsWith('Bearer ')) {
+      clearFailures('bearer', request)
+    }
+    return true
   }
   return false
 }
@@ -1579,8 +2012,12 @@ function bearerRetryAfter(store: Store, request: http.IncomingMessage): number {
   let blocked = retryAfterSeconds('bearer', request)
   if (blocked) return blocked
   let key = header.slice('Bearer '.length).trim()
-  let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
-  if (!file) recordFailure('bearer', request)
+  let known =
+    store.findFileByViewKey(key) ??
+    store.findFileByEditKey(key) ??
+    store.findDirectoryByViewKey(key) ??
+    store.findDirectoryByEditKey(key)
+  if (!known) recordFailure('bearer', request)
   return 0
 }
 
@@ -1637,6 +2074,20 @@ function resolveViewKey(store: Store, key: string): KeyLookup {
     return { ok: false, status: 410, message: 'This link has expired.' }
   }
   return { ok: true, file }
+}
+
+type DirectoryKeyLookup =
+  | { ok: true; directory: DirectoryRow }
+  | { ok: false; status: number; message: string }
+
+function resolveDirectoryViewKey(
+  store: Store,
+  key: string,
+): DirectoryKeyLookup {
+  let directory =
+    store.findDirectoryByViewKey(key) ?? store.findDirectoryByEditKey(key)
+  if (!directory) return { ok: false, status: 404, message: 'Link not found.' }
+  return { ok: true, directory }
 }
 
 function loadOrCreateSecret(
@@ -1769,6 +2220,7 @@ export function createShareServer(
       title,
       description: describeShare(uploadsDir, version),
       url: `${isSecure(request) ? 'https' : 'http'}://${request.headers.host ?? 'localhost'}${pagePath}`,
+      canonical: `/f/${encodeURIComponent(file.slug)}`,
       slug: file.slug,
     }
     return readPage(
@@ -1793,6 +2245,194 @@ export function createShareServer(
       'Set-Cookie': viewCookie(file.id, key_hash, secrets, isSecure(request)),
     })
     response.end(renderShare(request, file, pagePath))
+  }
+
+  function renderDirectoryShare(
+    request: http.IncomingMessage,
+    directory: DirectoryRow,
+    pagePath: string,
+  ): string {
+    let title = directory.title || directory.slug
+    let files = store.listDirectoryFiles(directory.id)
+    let meta: PageMeta = {
+      title,
+      description: `Shared directory · ${files.length} file${files.length === 1 ? '' : 's'}`,
+      url: `${isSecure(request) ? 'https' : 'http'}://${request.headers.host ?? 'localhost'}${pagePath}`,
+      canonical: `/d/${encodeURIComponent(directory.slug)}`,
+      directory: directory.slug,
+    }
+    return readPage(
+      publicDir,
+      options.brand,
+      '/admin',
+      meta,
+      `${title} - ${options.brand}`,
+    )
+  }
+
+  function renderMemberShare(
+    request: http.IncomingMessage,
+    directory: DirectoryRow,
+    file: FileRow,
+    pagePath: string,
+  ): string {
+    let version = store.getCurrentVersion(file.id)
+    let title = version?.title || version?.filename || file.slug
+    let meta: PageMeta = {
+      title,
+      description: describeShare(uploadsDir, version),
+      url: `${isSecure(request) ? 'https' : 'http'}://${request.headers.host ?? 'localhost'}${pagePath}`,
+      canonical: `/d/${encodeURIComponent(directory.slug)}/${encodeURIComponent(file.slug)}`,
+      slug: file.slug,
+      directory: directory.slug,
+    }
+    return readPage(
+      publicDir,
+      options.brand,
+      '/admin',
+      meta,
+      `${title} - ${options.brand}`,
+    )
+  }
+
+  function sendDirectoryPage(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    directory: DirectoryRow,
+    pagePath: string,
+    key_hash: string,
+  ): void {
+    response.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': directoryCookie(
+        directory.id,
+        key_hash,
+        secrets,
+        isSecure(request),
+      ),
+    })
+    response.end(renderDirectoryShare(request, directory, pagePath))
+  }
+
+  function sendMemberPage(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    directory: DirectoryRow,
+    file: FileRow,
+    pagePath: string,
+    key_hash: string,
+  ): void {
+    response.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': directoryCookie(
+        directory.id,
+        key_hash,
+        secrets,
+        isSecure(request),
+      ),
+    })
+    response.end(renderMemberShare(request, directory, file, pagePath))
+  }
+
+  /**
+   * A member reachable by its slug, or by the filename a relative link used
+   * (`./img.png`), which keeps the extension the slug dropped.
+   */
+  function findDirectoryMemberByPath(
+    directory: DirectoryRow,
+    value: string,
+  ): FileRow | null {
+    let exact = store.getMemberFile(directory.id, value)
+    if (exact) return exact
+    let byFilename = store
+      .listDirectoryFiles(directory.id)
+      .find(item => item.version?.filename === value)
+    if (byFilename) return byFilename.file
+    let inferred = inferSlug(value)
+    if (inferred !== value) return store.getMemberFile(directory.id, inferred)
+    return null
+  }
+
+  async function serveRawVersion(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    version: FileVersionRow,
+    method: string,
+  ): Promise<void> {
+    let viewer = resolveViewer(uploadsDir, version)
+    // HTML/SVG/XML can run script when a browser renders them inline, so they
+    // are never served as their own type from this origin.
+    let active = isActiveContent(version.mime_type, version.filename)
+    let inline = viewer !== 'download' && !active
+    // A version's bytes never change: the version id names the blob on disk,
+    // so the ETag can be strong and a new upload of the same slug gets a new
+    // one. `private` matches the key-gated response.
+    let etag = `"v${version.id}"`
+    if (matchesETag(request.headers['if-none-match'], etag)) {
+      response.writeHead(304, {
+        'ETag': etag,
+        'Cache-Control': 'private, no-cache',
+      })
+      response.end()
+      return
+    }
+    let plan = planByteRange(
+      // `If-Range` is resolved before the range is planned, so a stale
+      // validator turns even an unsatisfiable range into a full `200`, never
+      // a `416` of the new bytes.
+      ifRangeMatches(request.headers['if-range'], etag)
+        ? request.headers.range
+        : undefined,
+      version.size,
+    )
+    if (plan.status === 416) {
+      response.writeHead(416, {
+        'Accept-Ranges': 'bytes',
+        'Content-Range': plan.contentRange,
+      })
+      response.end()
+      return
+    }
+    let blob = blobPath(uploadsDir, version.id, version.filename)
+    // The blob is opened before the headers are written: the row can be
+    // inserted before the atomic rename lands, or the file can be purged in
+    // between, and only an unsent status can still answer 404. A failure
+    // after this point can only drop the socket.
+    let stream = fs.createReadStream(
+      blob,
+      plan.status === 206 ? { start: plan.start, end: plan.end } : {},
+    )
+    try {
+      await once(stream, 'open')
+    } catch (error) {
+      stream.destroy()
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end('Not found')
+      return
+    }
+    stream.on('error', () => response.destroy())
+    let headers: http.OutgoingHttpHeaders = {
+      'Content-Type': active
+        ? 'text/plain; charset=utf-8'
+        : contentTypeFor(version),
+      'Content-Length': plan.status === 206 ? plan.length : version.size,
+      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(version.filename)}`,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-cache',
+      'Accept-Ranges': 'bytes',
+      'ETag': etag,
+    }
+    if (plan.status === 206) headers['Content-Range'] = plan.contentRange
+    response.writeHead(plan.status, headers)
+    if (method === 'HEAD') {
+      stream.destroy()
+      response.end()
+      return
+    }
+    stream.pipe(response)
   }
 
   async function handle(
@@ -1845,26 +2485,55 @@ export function createShareServer(
         return
       }
 
-      let lookup: KeyLookup = key
-        ? resolveViewKey(store, key)
-        : { ok: false, status: 404, message: 'Invalid key' }
-      if (!lookup.ok) {
+      if (!key) {
         recordFailure('view-key', request)
-        sendJson(response, lookup.status, { error: lookup.message })
+        sendJson(response, 404, { error: 'Invalid key' })
         return
       }
-      clearFailures('view-key', request)
-      response.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Set-Cookie': viewCookie(
-          lookup.file.id,
-          key,
-          secrets,
-          isSecure(request),
-        ),
-      })
-      response.end(JSON.stringify({ ok: true, slug: lookup.file.slug }))
+      let fileLookup = resolveViewKey(store, key)
+      if (fileLookup.ok) {
+        clearFailures('view-key', request)
+        response.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': viewCookie(
+            fileLookup.file.id,
+            key,
+            secrets,
+            isSecure(request),
+          ),
+        })
+        response.end(
+          JSON.stringify({ ok: true, slug: fileLookup.file.slug }),
+        )
+        return
+      }
+      let directoryLookup = resolveDirectoryViewKey(store, key)
+      if (directoryLookup.ok) {
+        clearFailures('view-key', request)
+        let directory = directoryLookup.directory
+        response.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': directoryCookie(
+            directory.id,
+            key,
+            secrets,
+            isSecure(request),
+          ),
+        })
+        response.end(
+          JSON.stringify({
+            ok: true,
+            directory: directory.slug,
+            directory_id: directory.id,
+            url: `/d/${directory.slug}`,
+          }),
+        )
+        return
+      }
+      recordFailure('view-key', request)
+      sendJson(response, fileLookup.status, { error: fileLookup.message })
       return
     }
 
@@ -1882,11 +2551,31 @@ export function createShareServer(
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
-      let files = store.listFiles().map(item => {
+      let directory_id: number | undefined
+      let filter = url.searchParams.get('directory_id')
+      if (filter !== null) {
+        let parsed = Number(filter)
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          sendJson(response, 400, { error: 'Invalid directory_id' })
+          return
+        }
+        directory_id = parsed
+      }
+      let directorySlugs = new Map(
+        store
+          .listDirectories({ includeDeleted: true })
+          .map(directory => [directory.id, directory.slug]),
+      )
+      let files = store.listFiles({ directory_id }).map(item => {
         let { file, version } = item
         return {
           id: file.id,
           slug: file.slug,
+          directory_id: file.directory_id,
+          directory_slug:
+            file.directory_id === null
+              ? null
+              : (directorySlugs.get(file.directory_id) ?? null),
           title: version?.title ?? '',
           filename: version?.filename ?? '',
           mime_type: version?.mime_type ?? '',
@@ -1914,6 +2603,21 @@ export function createShareServer(
       let suppliedView = decodeHeader(request.headers['x-view-key']).trim()
       let suppliedEdit = decodeHeader(request.headers['x-edit-key']).trim()
       let suppliedSlug = decodeHeader(request.headers['x-slug']).trim()
+      let suppliedDirectory = decodeHeader(request.headers['x-directory']).trim()
+      let directory: DirectoryRow | null = null
+      if (suppliedDirectory) {
+        directory = store.getDirectoryBySlug(suppliedDirectory)
+        if (!directory || directory.deleted_at) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
+        if (suppliedView || suppliedEdit) {
+          sendJson(response, 400, {
+            error: 'Directory members share the directory keys',
+          })
+          return
+        }
+      }
       if (suppliedView) {
         let problem = keyProblem(suppliedView)
         if (problem) {
@@ -1943,15 +2647,22 @@ export function createShareServer(
       if (!upload) return
       let { tmpFile, size, title, filename, mime } = upload
 
-      let view_key = suppliedView || randomKey(VIEW_KEY_PREFIX)
-      let edit_key = suppliedEdit || randomKey(EDIT_KEY_PREFIX)
-      let slug = suppliedSlug || nextFreeSlug(store, inferSlug(filename))
+      let view_key = directory
+        ? null
+        : suppliedView || randomKey(VIEW_KEY_PREFIX)
+      let edit_key = directory
+        ? null
+        : suppliedEdit || randomKey(EDIT_KEY_PREFIX)
+      let slug =
+        suppliedSlug ||
+        nextFreeSlug(store, inferSlug(filename), directory?.id ?? null)
       let now = new Date().toISOString()
       let target: string | null = null
       try {
         let created = store.createFileWithVersion(
           {
             slug,
+            directory_id: directory?.id ?? null,
             view_key: view_key,
             edit_key: edit_key,
             now,
@@ -1966,18 +2677,36 @@ export function createShareServer(
             fs.renameSync(tmpFile, target)
           },
         )
-        sendJson(response, 201, {
-          id: created.file.id,
-          slug,
-          url: `/f/${slug}`,
-          share_url: `/f/${slug}?key=${encodeURIComponent(view_key)}`,
-          view_key: view_key,
-          edit_key: edit_key,
-          version: created.version?.version ?? 1,
-          viewer: created.version
-            ? resolveViewer(uploadsDir, created.version)
-            : 'download',
-        })
+        let versionNumber = created.version?.version ?? 1
+        let viewer = created.version
+          ? resolveViewer(uploadsDir, created.version)
+          : 'download'
+        if (directory) {
+          let memberPath = `/d/${directory.slug}/${slug}`
+          sendJson(response, 201, {
+            id: created.file.id,
+            slug,
+            url: memberPath,
+            share_url: `${memberPath}?key=${encodeURIComponent(directory.view_key)}`,
+            view_key: directory.view_key,
+            edit_key: directory.edit_key,
+            directory_id: directory.id,
+            directory_slug: directory.slug,
+            version: versionNumber,
+            viewer,
+          })
+        } else {
+          sendJson(response, 201, {
+            id: created.file.id,
+            slug,
+            url: `/f/${slug}`,
+            share_url: `/f/${slug}?key=${encodeURIComponent(view_key ?? '')}`,
+            view_key,
+            edit_key,
+            version: versionNumber,
+            viewer,
+          })
+        }
       } catch (error) {
         fs.rmSync(tmpFile, { force: true })
         if (target) fs.rmSync(target, { force: true })
@@ -2046,11 +2775,28 @@ export function createShareServer(
           sendJson(response, 404, { error: 'File not found' })
           return
         }
+        if (file.directory_id !== null) {
+          let directory = store.getDirectory(file.directory_id)
+          if (!directory || directory.deleted_at) {
+            sendJson(response, 404, { error: 'Directory not found' })
+            return
+          }
+          // A member has no keys of its own: answer with the directory's.
+          sendJson(response, 200, {
+            view_key: directory.view_key,
+            edit_key: directory.edit_key,
+            share_url: `/d/${directory.slug}?key=${encodeURIComponent(directory.view_key)}`,
+            directory_id: directory.id,
+            directory_slug: directory.slug,
+            url: `/d/${directory.slug}/${file.slug}`,
+          })
+          return
+        }
         // Read-only: copying a link never rotates a key.
         sendJson(response, 200, {
           view_key: file.view_key,
           edit_key: file.edit_key,
-          share_url: `/f/${file.slug}?key=${encodeURIComponent(file.view_key)}`,
+          share_url: `/f/${file.slug}?key=${encodeURIComponent(file.view_key ?? '')}`,
         })
         return
       }
@@ -2224,6 +2970,20 @@ export function createShareServer(
         return
       }
 
+      if (
+        method === 'POST' &&
+        (action === 'rotate-edit' || action === 'rotate-view')
+      ) {
+        let file = store.getFile(id)
+        if (file && file.directory_id !== null) {
+          sendJson(response, 400, {
+            error:
+              'Directory members share the directory keys; rotate the directory key instead',
+          })
+          return
+        }
+      }
+
       if (method === 'POST' && action === 'rotate-edit') {
         let supplied = decodeHeader(request.headers['x-edit-key']).trim()
         if (supplied) {
@@ -2287,6 +3047,274 @@ export function createShareServer(
       return
     }
 
+    if (pathname === '/api/admin/directories' && method === 'GET') {
+      if (!isAdmin(request, secrets)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      let directories = store.listDirectories().map(directory => ({
+        id: directory.id,
+        slug: directory.slug,
+        title: directory.title,
+        url: `/d/${directory.slug}`,
+        share_url: `/d/${directory.slug}?key=${encodeURIComponent(directory.view_key)}`,
+        view_key: directory.view_key,
+        edit_key: directory.edit_key,
+        updated_at: directory.updated_at,
+        file_count: store.listDirectoryFiles(directory.id).length,
+      }))
+      sendJson(response, 200, directories)
+      return
+    }
+
+    if (pathname === '/api/admin/directories' && method === 'POST') {
+      if (!isAdmin(request, secrets)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      let body: string
+      try {
+        body = await readBody(request)
+      } catch {
+        sendJson(response, 413, { error: 'Request too large' })
+        return
+      }
+      let input: {
+        title?: unknown
+        name?: unknown
+        slug?: unknown
+        view_key?: unknown
+        edit_key?: unknown
+      }
+      try {
+        input = JSON.parse(body) as typeof input
+      } catch {
+        sendJson(response, 400, { error: 'Expected a JSON body' })
+        return
+      }
+      let title = String(input.title ?? input.name ?? input.slug ?? '')
+        .trim()
+        .slice(0, 200)
+      if (!title) {
+        sendJson(response, 400, { error: 'Title is required' })
+        return
+      }
+      let suppliedSlug = String(input.slug ?? '').trim()
+      if (suppliedSlug && !validSlug(suppliedSlug)) {
+        sendJson(response, 400, {
+          error: 'Slug must be 1-64 URL-safe characters',
+        })
+        return
+      }
+      let suppliedView = String(input.view_key ?? '').trim()
+      let suppliedEdit = String(input.edit_key ?? '').trim()
+      if (suppliedView) {
+        let problem = keyProblem(suppliedView)
+        if (problem) {
+          sendJson(response, 400, { error: `View key ${problem}` })
+          return
+        }
+        if (
+          store.findFileByViewKey(suppliedView) ||
+          store.findFileByEditKey(suppliedView)
+        ) {
+          sendJson(response, 409, { error: 'View key already in use' })
+          return
+        }
+      }
+      if (suppliedEdit) {
+        let problem = keyProblem(suppliedEdit)
+        if (problem) {
+          sendJson(response, 400, { error: `Edit key ${problem}` })
+          return
+        }
+        if (
+          store.findFileByViewKey(suppliedEdit) ||
+          store.findFileByEditKey(suppliedEdit)
+        ) {
+          sendJson(response, 409, { error: 'Edit key already in use' })
+          return
+        }
+      }
+      let slug =
+        suppliedSlug ||
+        nextFreeDirectorySlug(store, inferDirectorySlug(title))
+      let view_key = suppliedView || randomKey(VIEW_KEY_PREFIX)
+      let edit_key = suppliedEdit || randomKey(EDIT_KEY_PREFIX)
+      try {
+        let created = store.createDirectory({
+          slug,
+          title,
+          view_key,
+          edit_key,
+          now: new Date().toISOString(),
+        })
+        sendJson(response, 201, {
+          id: created.id,
+          slug: created.slug,
+          title: created.title,
+          url: `/d/${created.slug}`,
+          share_url: `/d/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
+          view_key: created.view_key,
+          edit_key: created.edit_key,
+        })
+      } catch (error) {
+        let message = (error as Error).message
+        if (/UNIQUE constraint failed/i.test(message)) {
+          let label = /directory\.slug/.test(message) ? 'Slug' : 'Key'
+          sendJson(response, 409, { error: `${label} already in use` })
+          return
+        }
+        sendJson(response, 500, { error: message })
+      }
+      return
+    }
+
+    let adminDirectory =
+      /^\/api\/admin\/directories\/(\d+)(?:\/(keys|rotate-view|rotate-edit))?$/.exec(
+        pathname,
+      )
+    if (adminDirectory) {
+      let id = Number(adminDirectory[1])
+      let action = adminDirectory[2]
+      if (!canEditDirectory(request, secrets, store, id)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      if (method === 'GET' && action === 'keys') {
+        let directory = store.getDirectory(id)
+        if (!directory || directory.deleted_at) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
+        sendJson(response, 200, {
+          view_key: directory.view_key,
+          edit_key: directory.edit_key,
+          share_url: `/d/${directory.slug}?key=${encodeURIComponent(directory.view_key)}`,
+        })
+        return
+      }
+      if (method === 'DELETE' && !action) {
+        if (!store.softDeleteDirectory(id, new Date().toISOString())) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
+        response.writeHead(204, { 'Cache-Control': 'no-store' })
+        response.end()
+        return
+      }
+      if (method === 'PATCH' && !action) {
+        let body: string
+        try {
+          body = await readBody(request)
+        } catch {
+          sendJson(response, 413, { error: 'Request too large' })
+          return
+        }
+        let title = ''
+        try {
+          title = String((JSON.parse(body) as { title?: unknown }).title ?? '')
+            .trim()
+            .slice(0, 200)
+        } catch {
+          sendJson(response, 400, { error: 'Expected a JSON body' })
+          return
+        }
+        if (!title) {
+          sendJson(response, 400, { error: 'Title is required' })
+          return
+        }
+        if (!store.updateDirectoryTitle(id, title, new Date().toISOString())) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
+        sendJson(response, 200, { ok: true, title })
+        return
+      }
+      if (method === 'POST' && action === 'rotate-edit') {
+        let supplied = decodeHeader(request.headers['x-edit-key']).trim()
+        if (supplied) {
+          let problem = keyProblem(supplied)
+          if (problem) {
+            sendJson(response, 400, { error: `Edit key ${problem}` })
+            return
+          }
+        }
+        let edit_key = supplied || randomKey(EDIT_KEY_PREFIX)
+        try {
+          if (
+            store.findFileByViewKey(edit_key) ||
+            store.findFileByEditKey(edit_key)
+          ) {
+            sendJson(response, 409, { error: 'Edit key already in use' })
+            return
+          }
+          if (
+            !store.rotateDirectoryEditKey(
+              id,
+              edit_key,
+              new Date().toISOString(),
+            )
+          ) {
+            sendJson(response, 404, { error: 'Directory not found' })
+            return
+          }
+        } catch (error) {
+          if (/UNIQUE constraint failed/i.test((error as Error).message)) {
+            sendJson(response, 409, { error: 'Edit key already in use' })
+            return
+          }
+          throw error
+        }
+        sendJson(response, 200, { edit_key })
+        return
+      }
+      if (method === 'POST' && action === 'rotate-view') {
+        let supplied = decodeHeader(request.headers['x-view-key']).trim()
+        if (supplied) {
+          let problem = keyProblem(supplied)
+          if (problem) {
+            sendJson(response, 400, { error: `View key ${problem}` })
+            return
+          }
+        }
+        let view_key = supplied || randomKey(VIEW_KEY_PREFIX)
+        try {
+          if (
+            store.findFileByViewKey(view_key) ||
+            store.findFileByEditKey(view_key)
+          ) {
+            sendJson(response, 409, { error: 'View key already in use' })
+            return
+          }
+          if (
+            !store.rotateDirectoryViewKey(
+              id,
+              view_key,
+              new Date().toISOString(),
+            )
+          ) {
+            sendJson(response, 404, { error: 'Directory not found' })
+            return
+          }
+        } catch (error) {
+          if (/UNIQUE constraint failed/i.test((error as Error).message)) {
+            sendJson(response, 409, { error: 'View key already in use' })
+            return
+          }
+          throw error
+        }
+        let directory = store.getDirectory(id)
+        sendJson(response, 200, {
+          view_key,
+          share_url: `/d/${directory?.slug ?? id}?key=${encodeURIComponent(view_key)}`,
+        })
+        return
+      }
+      sendJson(response, 405, { error: 'Method not allowed' })
+      return
+    }
+
     if (pathname === '/admin/login' && method === 'POST') {
       let retryAfter = retryAfterSeconds('login', request)
       if (retryAfter) {
@@ -2338,7 +3366,11 @@ export function createShareServer(
       return
     }
 
-    if (pathname === '/admin' && method === 'GET') {
+    if (
+      (pathname === '/admin' ||
+        /^\/admin\/directories\/\d+$/.test(pathname)) &&
+      method === 'GET'
+    ) {
       if (!isAdmin(request, secrets)) {
         response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' })
         response.end()
@@ -2368,10 +3400,31 @@ export function createShareServer(
         return
       }
       let slug = ''
+      let directorySlug = ''
       try {
-        slug = String((JSON.parse(body) as { slug?: unknown }).slug ?? '')
+        let payload = JSON.parse(body) as {
+          slug?: unknown
+          directory?: unknown
+        }
+        slug = String(payload.slug ?? '')
+        directorySlug = String(payload.directory ?? '')
       } catch {
-        slug = new URLSearchParams(body).get('slug') ?? ''
+        let params = new URLSearchParams(body)
+        slug = params.get('slug') ?? ''
+        directorySlug = params.get('directory') ?? ''
+      }
+      if (directorySlug) {
+        let directory = store.getDirectoryBySlug(directorySlug)
+        if (!directory) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
+        response.writeHead(204, {
+          'Cache-Control': 'no-store',
+          'Set-Cookie': `${viewCookieName(directory.id)}=; Path=/; HttpOnly; Max-Age=0`,
+        })
+        response.end()
+        return
       }
       let file = slug ? store.getFileBySlug(slug) : null
       if (!file) {
@@ -2383,6 +3436,125 @@ export function createShareServer(
         'Set-Cookie': `${viewCookieName(file.id)}=; Path=/; HttpOnly; Max-Age=0`,
       })
       response.end()
+      return
+    }
+
+    let directoryMemberApi =
+      /^\/api\/directories\/([^/]+)\/files\/([^/]+)$/.exec(pathname)
+    let directoryApi = /^\/api\/directories\/([^/]+)\/?$/.exec(pathname)
+    if ((directoryMemberApi || directoryApi) && method === 'GET') {
+      let retryAfter = bearerRetryAfter(store, request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'application/json; charset=utf-8',
+        })
+        response.end(JSON.stringify({ error: 'Too many wrong keys' }))
+        return
+      }
+      let directorySlug = decodeId(directoryMemberApi?.[1] ?? directoryApi![1])
+      let directory = directorySlug
+        ? store.getDirectoryBySlug(directorySlug)
+        : null
+      if (!directory || directory.deleted_at) {
+        sendJson(response, 404, { error: 'Directory not found' })
+        return
+      }
+      if (!isDirectoryViewer(request, secrets, store, directory)) {
+        sendJson(response, 401, { error: 'Unauthorized' })
+        return
+      }
+      let kind = directoryKeyKind(request, secrets, store, directory)
+      let editable = kind === 'admin' || kind === 'edit'
+      let labelKind = kind
+      let page_key = decodeHeader(request.headers['x-page-key']).trim()
+      if (page_key) {
+        if (page_key === directory.edit_key) labelKind = 'edit'
+        else if (page_key === directory.view_key) labelKind = 'view'
+      }
+
+      if (directoryMemberApi) {
+        let slug = decodeId(directoryMemberApi[2])
+        let file = slug ? store.getMemberFile(directory.id, slug) : null
+        if (!file || file.deleted_at) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
+        let requested_version = url.searchParams.get('version')
+        let allow_deleted = url.searchParams.get('allow_deleted') === '1'
+        let version = requested_version
+          ? store.getVersion(file.id, Number(requested_version))
+          : store.getCurrentVersion(file.id)
+        if (!version || (version.deleted_at && !allow_deleted)) {
+          sendJson(response, 404, { error: 'Version not found' })
+          return
+        }
+        let currentVersion = store.getCurrentVersion(file.id)
+        let fileKind = keyKindFor(request, secrets, store, file)
+        let fileEditable = fileKind === 'admin' || fileKind === 'edit'
+        let viewer = resolveViewer(uploadsDir, version)
+        let head = {
+          id: file.id,
+          slug: file.slug,
+          directory_id: directory.id,
+          directory_slug: directory.slug,
+          directory_title: directory.title,
+          directory_url: `/d/${directory.slug}`,
+          viewer,
+          title: version.title,
+          filename: version.filename,
+          mime_type: version.mime_type,
+          size: version.size,
+          version: version.version,
+          updated_at: version.updated_at,
+          raw_url: `/d/${directory.slug}/raw/${encodeURIComponent(file.slug)}?version=${version.version}`,
+          editable: fileEditable,
+          key_kind: labelKind,
+          admin: fileKind === 'admin',
+          is_current: version.version === currentVersion?.version,
+          current_version: currentVersion?.version ?? null,
+        }
+        if (viewer === 'markdown' || viewer === 'text') {
+          sendJson(response, 200, {
+            ...head,
+            content: readBlob(uploadsDir, version),
+          })
+        } else {
+          sendJson(response, 200, head)
+        }
+        return
+      }
+
+      let files = store
+        .listDirectoryFiles(directory.id)
+        .map(item => {
+          let { file, version } = item
+          if (!version) return null
+          return {
+            id: file.id,
+            slug: file.slug,
+            viewer: resolveViewer(uploadsDir, version),
+            title: version.title,
+            filename: version.filename,
+            mime_type: version.mime_type,
+            size: version.size,
+            version: version.version,
+            updated_at: version.updated_at,
+            url: `/d/${directory.slug}/${file.slug}`,
+            raw_url: `/d/${directory.slug}/raw/${encodeURIComponent(file.slug)}?version=${version.version}`,
+          }
+        })
+        .filter(item => item !== null)
+      sendJson(response, 200, {
+        id: directory.id,
+        slug: directory.slug,
+        title: directory.title,
+        url: `/d/${directory.slug}`,
+        editable,
+        key_kind: labelKind,
+        admin: kind === 'admin',
+        files,
+      })
       return
     }
 
@@ -2491,78 +3663,57 @@ export function createShareServer(
         response.end('Not found')
         return
       }
-      let viewer = resolveViewer(uploadsDir, version)
-      // HTML/SVG/XML can run script when a browser renders them inline, so they
-      // are never served as their own type from this origin.
-      let active = isActiveContent(version.mime_type, version.filename)
-      let inline = viewer !== 'download' && !active
-      // A version's bytes never change: the version id names the blob on disk,
-      // so the ETag can be strong and a new upload of the same slug gets a new
-      // one. `private` matches the key-gated response.
-      let etag = `"v${version.id}"`
-      if (matchesETag(request.headers['if-none-match'], etag)) {
-        response.writeHead(304, {
-          'ETag': etag,
-          'Cache-Control': 'private, no-cache',
+      await serveRawVersion(request, response, version, method)
+      return
+    }
+
+    let directoryRawRoute = /^\/d\/([^/]+)\/raw\/(.+)$/.exec(pathname)
+    if (
+      directoryRawRoute &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
+      let retryAfter = bearerRetryAfter(store, request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'text/plain; charset=utf-8',
         })
-        response.end()
+        response.end('Too many wrong keys')
         return
       }
-      let plan = planByteRange(
-        // `If-Range` is resolved before the range is planned, so a stale
-        // validator turns even an unsatisfiable range into a full `200`, never
-        // a `416` of the new bytes.
-        ifRangeMatches(request.headers['if-range'], etag)
-          ? request.headers.range
-          : undefined,
-        version.size,
-      )
-      if (plan.status === 416) {
-        response.writeHead(416, {
-          'Accept-Ranges': 'bytes',
-          'Content-Range': plan.contentRange,
-        })
-        response.end()
-        return
-      }
-      let blob = blobPath(uploadsDir, version.id, version.filename)
-      // The blob is opened before the headers are written: the row can be
-      // inserted before the atomic rename lands, or the file can be purged in
-      // between, and only an unsent status can still answer 404. A failure
-      // after this point can only drop the socket.
-      let stream = fs.createReadStream(
-        blob,
-        plan.status === 206 ? { start: plan.start, end: plan.end } : {},
-      )
-      try {
-        await once(stream, 'open')
-      } catch (error) {
-        stream.destroy()
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      let directorySlug = decodeId(directoryRawRoute[1])
+      let directory = directorySlug
+        ? store.getDirectoryBySlug(directorySlug)
+        : null
+      if (!directory || directory.deleted_at) {
+        response.writeHead(404)
         response.end('Not found')
         return
       }
-      stream.on('error', () => response.destroy())
-      let headers: http.OutgoingHttpHeaders = {
-        'Content-Type': active
-          ? 'text/plain; charset=utf-8'
-          : contentTypeFor(version),
-        'Content-Length': plan.status === 206 ? plan.length : version.size,
-        'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(version.filename)}`,
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'private, no-cache',
-        'Accept-Ranges': 'bytes',
-        'ETag': etag,
-      }
-      if (plan.status === 206) headers['Content-Range'] = plan.contentRange
-      response.writeHead(plan.status, headers)
-      if (method === 'HEAD') {
-        stream.destroy()
-        response.end()
+      if (!isDirectoryViewer(request, secrets, store, directory)) {
+        response.writeHead(401)
+        response.end('Unauthorized')
         return
       }
-      stream.pipe(response)
+      let memberPath = decodeDirectoryPath(directoryRawRoute[2])
+      let file = memberPath
+        ? findDirectoryMemberByPath(directory, memberPath)
+        : null
+      if (!file || file.deleted_at) {
+        response.writeHead(404)
+        response.end('Not found')
+        return
+      }
+      let requested_version = url.searchParams.get('version')
+      let version = requested_version
+        ? store.getVersion(file.id, Number(requested_version))
+        : store.getCurrentVersion(file.id)
+      if (!version || version.deleted_at) {
+        response.writeHead(404)
+        response.end('Not found')
+        return
+      }
+      await serveRawVersion(request, response, version, method)
       return
     }
 
@@ -2587,6 +3738,61 @@ export function createShareServer(
         }
         clearFailures('redeem', request)
         sendShare(request, response, lookup.file, pathname, key)
+        return
+      }
+      response.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      })
+      response.end(pageShell())
+      return
+    }
+
+    if (
+      (pathname === '/d' || pathname.startsWith('/d/')) &&
+      method === 'GET'
+    ) {
+      let rest = pathname.replace(/^\/d\/?/, '')
+      let parts = rest ? rest.split('/').filter(part => part !== '') : []
+      if (parts.length > 2) {
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      let memberRaw = parts[1] ?? ''
+      let key = url.searchParams.get('key')
+      if (key) {
+        let retryAfter = retryAfterSeconds('redeem', request)
+        if (retryAfter) {
+          sendHtml(
+            response,
+            429,
+            '<p>Too many wrong keys. Try again later.</p>',
+            { 'Retry-After': String(retryAfter) },
+          )
+          return
+        }
+        let lookup = resolveDirectoryViewKey(store, key)
+        if (!lookup.ok) {
+          recordFailure('redeem', request)
+          sendHtml(response, lookup.status, `<p>${lookup.message}</p>`)
+          return
+        }
+        clearFailures('redeem', request)
+        let directory = lookup.directory
+        if (memberRaw) {
+          let memberSlug = decodeDirectoryPath(memberRaw)
+          let file = memberSlug
+            ? store.getMemberFile(directory.id, memberSlug)
+            : null
+          if (!file || file.deleted_at) {
+            sendHtml(response, 404, '<p>File not found.</p>')
+            return
+          }
+          sendMemberPage(request, response, directory, file, pathname, key)
+          return
+        }
+        sendDirectoryPage(request, response, directory, pathname, key)
         return
       }
       response.writeHead(200, {

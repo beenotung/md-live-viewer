@@ -77,55 +77,173 @@ test('a fresh database records every migration and reaches the latest version', 
   }
 })
 
+test('a fresh database has the directory shape', async () => {
+  let db = await newDb()
+  try {
+    migrate(db)
+
+    let columns = db.prepare('PRAGMA table_info(file)').all() as unknown as {
+      name: string
+      notnull: number
+    }[]
+    let columnMap = new Map(columns.map(column => [column.name, column]))
+    assert.ok(columnMap.has('directory_id'))
+    assert.equal(columnMap.get('directory_id')?.notnull, 0)
+    assert.ok(columnMap.has('view_key'))
+    assert.equal(columnMap.get('view_key')?.notnull, 0)
+    assert.ok(columnMap.has('edit_key'))
+    assert.equal(columnMap.get('edit_key')?.notnull, 0)
+
+    let foreignKeys = db
+      .prepare('PRAGMA foreign_key_list(file)')
+      .all() as unknown as { table: string; from: string; to: string }[]
+    assert.deepEqual(
+      foreignKeys.map(fk => [fk.table, fk.from, fk.to]),
+      [['directory', 'directory_id', 'id']],
+    )
+
+    let indexes = db
+      .prepare('PRAGMA index_list(file)')
+      .all() as unknown as { name: string; unique: number }[]
+    let indexMap = new Map(indexes.map(index => [index.name, index]))
+    for (let name of [
+      'file_view_key',
+      'file_edit_key',
+      'file_directory_slug',
+      'file_loose_slug',
+      'file_active',
+      'file_directory',
+    ]) {
+      assert.ok(indexMap.has(name), `missing index ${name}`)
+    }
+    for (let name of [
+      'file_view_key',
+      'file_edit_key',
+      'file_directory_slug',
+      'file_loose_slug',
+    ]) {
+      assert.equal(indexMap.get(name)?.unique, 1, `${name} must be unique`)
+    }
+    let viewIndexSql = storedSql(db, 'file_view_key')
+    assert.match(viewIndexSql ?? '', /WHERE view_key IS NOT NULL/i)
+
+    let directoryColumns = db
+      .prepare('PRAGMA table_info(directory)')
+      .all() as unknown as { name: string }[]
+    assert.deepEqual(
+      directoryColumns.map(column => column.name),
+      [
+        'id',
+        'slug',
+        'title',
+        'view_key',
+        'edit_key',
+        'created_at',
+        'updated_at',
+        'deleted_at',
+      ],
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('a v2 database with rows upgrades with its rows and ledger intact', async () => {
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mdv-migrations-'))
+  let file = path.join(dir, 'store.db')
+  try {
+    // Build the exact v2 state the previous build left behind, ledger included.
+    let db = await newDb(file)
+    MIGRATIONS[0].up(db)
+    MIGRATIONS[1].up(db)
+    db.exec(/* sql */ `
+      CREATE TABLE schema_migration (
+        seq         INTEGER PRIMARY KEY,
+        id          TEXT NOT NULL UNIQUE,
+        fingerprint TEXT,
+        applied_at  TEXT NOT NULL
+      );
+    `)
+    let appliedAt = '2026-12-01T00:00:00.000Z'
+    let v2Fingerprint = schemaFingerprint(db)
+    db.prepare(
+      /* sql */ `INSERT INTO schema_migration (seq, id, fingerprint, applied_at)
+         VALUES (1, 'initial-schema', NULL, ?),
+                (2, 'denormalise-current-version', ?, ?)`,
+    ).run(appliedAt, v2Fingerprint, appliedAt)
+    db.exec(`PRAGMA user_version = 2`)
+    db.exec(/* sql */ `
+      INSERT INTO file (slug, view_key, edit_key, created_at, updated_at)
+      VALUES ('notes', 'v_loose_view_key', 'e_loose_edit_key', '2026-12-01', '2026-12-01');
+      INSERT INTO file_version (file_id, version, filename, size, title, mime_type, created_at, updated_at)
+      VALUES (1, 1, 'notes.md', 5, 'Notes', 'text/markdown', '2026-12-01', '2026-12-01');
+      UPDATE file SET current_version = 1 WHERE id = 1;
+    `)
+    assert.equal(userVersion(db), 2)
+    db.close()
+
+    db = await newDb(file)
+    migrate(db)
+    let rows = ledger(db)
+    assert.equal(rows.length, MIGRATIONS.length)
+    assert.equal(rows[1].id, 'denormalise-current-version')
+    assert.equal(rows[1].fingerprint, v2Fingerprint)
+    for (let row of rows.slice(2)) {
+      assert.match(row.fingerprint ?? '', /^[0-9a-f]{64}$/)
+    }
+    assert.equal(userVersion(db), LATEST_VERSION)
+
+    let stored = db.prepare('SELECT * FROM file WHERE id = 1').get() as Record<
+      string,
+      unknown
+    >
+    assert.equal(stored.slug, 'notes')
+    assert.equal(stored.view_key, 'v_loose_view_key')
+    assert.equal(stored.edit_key, 'e_loose_edit_key')
+    assert.equal(stored.directory_id, null)
+    assert.equal(stored.current_version, 1)
+
+    let versions = db
+      .prepare('SELECT file_id, version FROM file_version')
+      .all() as unknown as { file_id: number; version: number }[]
+    assert.deepEqual(
+      versions.map(version => [version.file_id, version.version]),
+      [[1, 1]],
+    )
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+    let versionSql = storedSql(db, 'file_version') ?? ''
+    assert.match(versionSql, /REFERENCES file\(id\)/i)
+    db.close()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('a v2 database without a ledger is adopted, then opening again is a no-op', async () => {
   let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mdv-migrations-'))
   let file = path.join(dir, 'store.db')
   try {
-    // The old path: run the first two migrations and track only
-    // `user_version`. Both are named by slug, so this premise does not move
-    // when another migration is appended.
-    let initial = MIGRATIONS.find(
-      migration => migration.id === 'initial-schema',
-    )
-    let denormalised = MIGRATIONS.find(
-      migration => migration.id === 'denormalise-current-version',
-    )
-    assert.ok(initial)
-    assert.ok(denormalised)
-    assert.equal(denormalised.version, initial.version + 1)
-
+    // The old path: run the first two migrations and track only `user_version`.
     let db = await newDb(file)
-    initial.up(db)
-    denormalised.up(db)
-    db.exec(`PRAGMA user_version = ${denormalised.version}`)
+    for (let migration of MIGRATIONS.slice(0, 2)) {
+      migration.up(db)
+      db.exec(`PRAGMA user_version = ${migration.version}`)
+    }
     assert.equal(hasLedger(db), false)
-    assert.equal(userVersion(db), denormalised.version)
+    assert.equal(userVersion(db), 2)
     db.close()
 
     db = await newDb(file)
     migrate(db)
     let first = ledger(db)
-    // Backfill: the two migrations user_version says ran are adopted, and
-    // only the second can be checked against the schema it left behind.
-    // Anything newer than v2 is applied for real on this same open, which is
-    // what a real upgrade does.
     assert.equal(first.length, MIGRATIONS.length)
-    assert.deepEqual(
-      first.slice(0, 2).map(row => row.id),
-      [initial.id, denormalised.id],
-    )
+    assert.equal(first[0].id, 'initial-schema')
     assert.equal(first[0].fingerprint, null)
+    assert.equal(first[1].id, 'denormalise-current-version')
     assert.match(first[1].fingerprint ?? '', /^[0-9a-f]{64}$/)
-    assert.deepEqual(
-      first.slice(2).map(row => row.id),
-      MIGRATIONS.slice(2).map(migration => migration.id),
-    )
-    for (let row of first.slice(2)) {
-      assert.match(row.fingerprint ?? '', /^[0-9a-f]{64}$/)
-    }
+    assert.match(first[first.length - 1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(userVersion(db), LATEST_VERSION)
 
-    // A second open must neither re-apply nor rewrite the adopted rows.
     migrate(db)
     assert.deepEqual(
       ledger(db).map(row => [row.seq, row.id, row.fingerprint, row.applied_at]),
@@ -168,23 +286,19 @@ test('a different slug at the same position is refused', async () => {
 test('a pending migration writes its row with a fingerprint', async () => {
   let db = await newDb()
   try {
-    let latest = MIGRATIONS[MIGRATIONS.length - 1]
-    let applied = MIGRATIONS.slice(0, -1)
-    for (let migration of applied) {
-      migration.up(db)
-    }
-    let previousVersion =
-      applied.length > 0 ? applied[applied.length - 1].version : 0
-    db.exec(`PRAGMA user_version = ${previousVersion}`)
+    MIGRATIONS[0].up(db)
+    db.exec('PRAGMA user_version = 1')
 
     migrate(db)
 
     let rows = ledger(db)
     assert.equal(rows.length, MIGRATIONS.length)
-    let top = rows[rows.length - 1]
-    assert.equal(top.seq, MIGRATIONS.length)
-    assert.equal(top.id, latest.id)
-    assert.match(top.fingerprint ?? '', /^[0-9a-f]{64}$/)
+    assert.equal(rows[1].seq, 2)
+    assert.equal(rows[1].id, 'denormalise-current-version')
+    assert.match(rows[1].fingerprint ?? '', /^[0-9a-f]{64}$/)
+    assert.equal(rows[rows.length - 1].seq, MIGRATIONS.length)
+    assert.equal(rows[rows.length - 1].id, 'create-directory')
+    assert.match(rows[rows.length - 1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(userVersion(db), LATEST_VERSION)
   } finally {
     db.close()

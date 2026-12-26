@@ -1,6 +1,6 @@
 # Sharing files with md-share
 
-`md-share` is the file-host binary that ships with this package: a key-gated host for documents you hand out as links. It serves the same client renderer as `md-view`, but in `files` mode — one file per slug, no folder browser, and every read needs a key. Uploads are admin-only, and each file gets its own view key and edit key. It needs Node.js 22.13 or newer (or 23.4+), because it uses the built-in `node:sqlite` store.
+`md-share` is the file-host binary that ships with this package: a key-gated host for documents you hand out as links. It serves the same client renderer as `md-view`, but in `files` mode — loose files addressed by slug, shared directories addressed by directory slug, no folder browser, and every read needs a key. Uploads are admin-only; each loose file gets its own view key and edit key, while a directory groups related files under one key pair. It needs Node.js 22.13 or newer (or 23.4+), because it uses the built-in `node:sqlite` store.
 
 ## Start it
 
@@ -36,9 +36,9 @@ admin key: a_x1Y2...
 
 On `/admin`, drop a file on the page (or choose one), set a title or slug if you want, and upload it. The file page then offers a view link and an edit link.
 
-Drop or choose several files at once and each becomes its own file — the title/slug panel is skipped, every slug is inferred (so a collision gets `-2`, `-3`), and every file gets fresh keys. They upload one after another, and the results list each link; a file that fails (`413` too large, a network drop) is reported under its own name and the rest still upload.
+With `Loose files (one share each)` selected as the upload target, drop or choose several files at once and each becomes its own file — the title/slug panel is skipped, every slug is inferred (so a collision gets `-2`, `-3`), and every file gets fresh keys. They upload one after another, and the results list each link; a file that fails (`413` too large, a network drop) is reported under its own name and the rest still upload. Pick a directory as the target instead to upload them all as members of that directory (see "Directories").
 
-The **view key** is the read-only link: whoever has it can read that file and its versions, nothing else. The **edit key** can also upload a new version, retitle, delete the file, delete and restore versions, and rotate either key.
+For a loose file, the **view key** is the read-only link: whoever has it can read that file and its versions, nothing else. The **edit key** can also upload a new version, retitle, delete the file, delete and restore versions, and rotate either key. A directory's view key reads the directory and all its member files; its edit key manages the members and rotates the directory keys.
 
 Send the view link to readers. The edit link is a management credential — anyone holding it can replace or delete what you shared — so keep it for a collaborator and never paste it into a chat room or a public channel.
 
@@ -48,7 +48,51 @@ Title precedence for a markdown upload: the title you type in the form, front ma
 
 The slug is inferred from the filename — extension dropped, lower-cased, runs of other characters replaced with `-`, leading and trailing dashes trimmed, capped at 64 characters — and a taken slug gets `-2`, `-3` and so on up to `-50`, then a random suffix. The form pre-fills that inferred slug, so leaving it alone lets the server disambiguate; a slug you type yourself is used as given and collides with `409`. Slugs are 1-64 URL-safe characters (`A-Z`, `a-z`, `0-9`, `_`, `-`), and a file's slug is fixed once it exists — retitling does not change the URL.
 
-A file is addressed by its slug and has no siblings, so relative links and images inside a markdown upload cannot resolve.
+A loose file is addressed by its slug and has no siblings, so relative links and images inside a loose markdown upload cannot resolve. A directory member resolves relative references within its directory instead — see "Directories" below.
+
+## Directories
+
+A **directory** is a shared set of related files — typically a markdown document plus its sibling assets — with **one view key and one edit key for the whole set**. Loose files keep the `/f/<slug>` and `/raw/<slug>` URLs unchanged.
+
+| URL | What it does |
+| --- | --- |
+| `/f/<slug>` | A loose file's page, unchanged. |
+| `/raw/<slug>` | A loose file's bytes, unchanged. |
+| `/d/<dir>` | The directory page: lists its files. Needs the directory key. |
+| `/d/<dir>/<slug>` | A member file's page. |
+| `/d/<dir>/raw/<path>` | A member's bytes, for downloads, embeds and relative images such as `./img.png`. |
+
+Redeeming a directory key at `/d/<dir>?key=<key>` (or at a member page, `/d/<dir>/<slug>?key=<key>`) sets a cookie named `v_<directoryId>` whose signed payload is `{ role, directory_id, key, exp }`. Like the per-file cookie, it records the key it was redeemed with, so rotating the directory view or edit key revokes every session minted from the old key immediately. `POST /api/view-key` also accepts a directory key from the in-page key prompt and answers `{ ok: true, directory, directory_id, url }`. Authorisation for `/d/<dir>...` is that cookie, an admin session, or `Authorization: Bearer` with the directory view/edit key.
+
+A member file has no key of its own: its credentials are the directory's. `GET /api/admin/files/:id/keys` for a member therefore answers with the owning directory's `view_key` and `edit_key` (plus `directory_id`, `directory_slug` and `url`), and the file page's key dialog shows those directory keys. Rotating from that dialog targets the directory endpoint; calling `POST /api/admin/files/:id/rotate-view` or `rotate-edit` on a member directly answers `400` telling you to rotate the directory key instead. `POST /api/forget-key` accepts `{"directory":"<dir-slug>"}` to clear the directory cookie too.
+
+Inside `/d/<dir>/<slug>`, relative references resolve **within the directory**: `./other.md` becomes `/d/<dir>/other`, `./img.png` becomes `/d/<dir>/raw/img.png`, and nested paths such as `./assets/logo.svg` become `/d/<dir>/raw/assets/logo.svg`. Anything that escapes the directory — a `../` that climbs above its root, an absolute path, or a URL scheme — is rejected and left inert. Loose files keep today's behaviour: relative references do not resolve there.
+
+### Creating a directory and uploading into it
+
+From `/admin`, the **Create directory** form turns a name into a slug (override the slug if you want) and creates the directory. The **Upload into** select above the drop area chooses the target for both single-file and multi-file uploads: leave it on `Loose files (one share each)` for today's behaviour, or pick a directory so every selected file is uploaded as a member of that same directory instead of producing N loose shares. On a directory's admin page the target is pinned to that directory. That page lists the directory's files and shows its directory link and edit link.
+
+The admin API keeps the same raw-body upload conventions and adds one header:
+
+**Create a directory.** `POST /api/admin/directories` takes JSON, not a raw body: `title` is required, `slug` is optional (derived from the title and given `-2`, `-3` if taken, or used as given and `409` on a collision), and `view_key`/`edit_key` are optional.
+
+```bash
+curl -s -b jar -H 'Content-Type: application/json' --data '{"title":"Team handbook"}' http://localhost:8138/api/admin/directories
+```
+
+```
+{"id":1,"slug":"team-handbook","title":"Team handbook","url":"/d/team-handbook","share_url":"/d/team-handbook?key=v_…","view_key":"v_…","edit_key":"e_…"}
+```
+
+**Upload files into it.** Add `X-Directory: <dir-slug>` to `POST /api/admin/files`; the body, `X-Filename`, `X-Title` and `X-Slug` work as before, except slugs are unique per directory (the same slug can repeat in another directory or on a loose file) and per-file key headers are rejected with `400` because members share the directory's keys.
+
+```bash
+curl -s -b jar -H 'X-Directory: team-handbook' -H 'X-Filename: guide.md' -H 'Content-Type: text/markdown' --data-binary @guide.md http://localhost:8138/api/admin/files
+```
+
+The response carries `url` (`/d/team-handbook/guide`), `share_url` with the directory's view key, `directory_id`, `directory_slug`, and the directory's `view_key` and `edit_key`. `GET /api/admin/files` includes `directory_id` and `directory_slug` on every row (null for loose files) and accepts `?directory_id=<id>` to list one directory; member rows report `null` for their own `view_key`/`edit_key`. `GET /api/admin/directories` lists directories with links, keys and `file_count`. Directory management is also available under `/api/admin/directories/:id`: `GET .../keys`, `POST .../rotate-view`, `POST .../rotate-edit`, `PATCH` with `{"title":"…"}` and `DELETE` to soft-delete. Like file management, the edit key may read keys, rotate, rename and delete; creating and listing directories require the admin session.
+
+The public directory APIs are `GET /api/directories/<dir>` (directory metadata, `files` list and key kind, with the same cookie or bearer authorisation) and `GET /api/directories/<dir>/files/<slug>` (the member's metadata and content, plus `directory_id`/`directory_slug`/`directory_url`). `/d/<dir>/raw/<path>` serves bytes with the same range, ETag, `If-None-Match`, `If-Range`, HEAD and active-content rules as `/raw/<slug>`; `path` resolves the member by slug, by its filename (so `./img.png` works), or by the inferred slug without extension, and rejects dot segments and absolute paths with `404`.
 
 ## Replace, restore and delete a file
 
@@ -71,12 +115,12 @@ New-version uploads use optimistic locking: send `X-Expected-Version` with the v
 | Credential | Format | Where it comes from | What it allows |
 | --- | --- | --- | --- |
 | Admin key | `a_…` | `<data>/admin-key`, printed on first run | Everything: the admin page, uploads, purge, key rotation, and reading any file. |
-| View key | `v_…` | Generated per file at upload, or issued in the file page's link dialog | Read the file and its versions. No writes. |
-| Edit key | `e_…` | Generated per file at upload, or issued in the link dialog | Read, upload a new version, retitle, delete the file, delete and restore versions, and rotate either key. |
+| View key | `v_…` | Generated per loose file at upload or per directory at creation, or issued in the link dialog | Read the file or directory and its files/versions. No writes. |
+| Edit key | `e_…` | Generated per loose file at upload or per directory at creation, or issued in the link dialog | Read, upload a new version, retitle, delete the file, delete and restore versions, and rotate either key; for a directory, also upload/manage members and rotate the directory keys. |
 
 Keys are stored in the database as-is, not hashed, and the link dialog shows them; treat the data directory, and any backup of it, as a secret.
 
-Rotate a file's view or edit key from the link dialog on its page. Rotating a file key invalidates the cookies minted from the old one, because the cookie records which key it was redeemed with. An **edit-key** page also shows the editing controls; a view key cannot write.
+Rotate a file's (or directory's) view or edit key from the link dialog on its page. Rotating a key invalidates the cookies minted from the old one, because the cookie records which key it was redeemed with. An **edit-key** page also shows the editing controls; a view key cannot write. A member file has no key of its own — its dialog shows the directory's keys and rotation changes the directory's key.
 
 The admin key is a login: paste it into the box at `/` and you land on `/admin`. The key box on any share page accepts it too and buys the same session, so the master key never has to travel in a URL.
 
@@ -92,7 +136,7 @@ The `ms_admin` cookie is signed with `<data>/cookie-secret` and records only `ro
 
 ```
 data/
-  db.sqlite3         slugs, keys and version metadata (WAL mode, 0600)
+  db.sqlite3         directory, file, version and migration metadata (WAL mode, 0600)
   admin-key          the master key, 0600
   cookie-secret      HMAC secret for session cookies, 0600
   uploads/
@@ -138,7 +182,7 @@ server {
 - **Preview size** — markdown, PDF, images, audio, and video get their built-in viewer. Anything else is probed: up to 25 MB the server sniffs the head for binary content and shows text or a download card; above 25 MB it skips the probe and shows the download card.
 - **Active content** — HTML, SVG, and XML are served from `/raw/...` as `text/plain` with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`, so they cannot execute in the app's origin. Binaries are attachments too.
 
-Ten consecutive wrong keys from one client address block that entry point for 3 minutes: `POST /admin/login`, `POST /api/view-key`, `/f/<slug>?key=`, and `Authorization: Bearer` on `/api/files/...` and `/raw/...`. The answer is `429` with `Retry-After` set to the seconds actually left; a correct key clears the count, a key that is valid for another file is a permission failure rather than a guess, the window is not extended by later failures, and attempts that arrive while blocked are not counted. The client address is the proxy's word for it when the immediate peer is a local or private address — a public peer is never believed — and IPv6 clients are bucketed by their /64. Counters are in memory and per process.
+Ten consecutive wrong keys from one client address block that entry point for 3 minutes: `POST /admin/login`, `POST /api/view-key`, `/f/<slug>?key=`, `/d/<dir>?key=` (and the member page form), and `Authorization: Bearer` on `/api/files/...`, `/api/directories/...`, `/raw/...` and `/d/<dir>/raw/...`. The answer is `429` with `Retry-After` set to the seconds actually left; a correct key clears the count, a key that is valid for another file or directory is a permission failure rather than a guess, the window is not extended by later failures, and attempts that arrive while blocked are not counted. The client address is the proxy's word for it when the immediate peer is a local or private address — a public peer is never believed — and IPv6 clients are bucketed by their /64. Counters are in memory and per process.
 
 ## Driving it from a script
 
@@ -246,10 +290,10 @@ Handled `/api/...` errors are JSON — `{"error":"..."}`, `Content-Type: applica
 
 | Status | What causes it here | What to do |
 | --- | --- | --- |
-| `400` | A malformed request rather than a permission problem: `X-Slug` is not 1-64 URL-safe characters, a supplied `X-View-Key` or `X-Edit-Key` is under 8 or over 128 characters or uses characters other than letters, digits, `-` and `_`, the upload is empty, a version upload has no `X-Expected-Version`, or a `PATCH` body is not JSON or carries no title. | Fix the request; repeating it unchanged repeats the answer. |
-| `401` | No admin cookie on `/api/admin/...`; neither a cookie nor a bearer key on `/api/files/...` or `/raw/...`; or a key that is valid for a **different** file. | Send the admin cookie for admin routes and the file's own key for the rest. A key for another file is a permission failure, not a guess, so it does not count toward the rate limit. |
-| `404` | Unknown slug, deleted file, or unknown or deleted version, on `/api/files/...` and `/raw/...`; also an unknown key at `/api/view-key` and `/f/<slug>?key=`. | Stop retrying and list the files to confirm the slug. A deleted file never resolves again; only its bytes remain, until it is purged. |
-| `409` | **Slug or key already taken** — you supplied a value another file already owns: `Slug already in use` or `Key already in use` at upload, `View key already in use` at `rotate-view` (a taken key at `rotate-edit` is the `500` below).<br>**Stale `X-Expected-Version`** — `{"error":"Version conflict","current_version":2}`.<br>**Last live version** — deleting it would leave the file with nothing to serve. | Taken: choose another value, or omit the header and let the server pick a free slug or a random key.<br>Stale: re-fetch and retry with `current_version` (see "Upload a new version").<br>Last version: delete the file instead of the version. |
+| `400` | A malformed request rather than a permission problem: `X-Slug` or a directory slug is not 1-64 URL-safe characters, a supplied `X-View-Key` or `X-Edit-Key` is under 8 or over 128 characters or uses characters other than letters, digits, `-` and `_`, per-file key headers are sent with `X-Directory`, the upload is empty, a version upload has no `X-Expected-Version`, a member's `rotate-view`/`rotate-edit` is called directly, or a `PATCH` body is not JSON or carries no title. | Fix the request; repeating it unchanged repeats the answer. |
+| `401` | No admin cookie on `/api/admin/...`; neither a cookie nor a bearer key on `/api/files/...`, `/raw/...`, `/api/directories/...` or `/d/<dir>/...`; or a key that is valid for a **different** file or directory. | Send the admin cookie for admin routes and the file's or directory's own key for the rest. A key for another file or directory is a permission failure, not a guess, so it does not count toward the rate limit. |
+| `404` | Unknown slug, deleted file, or unknown or deleted version, on `/api/files/...`, `/raw/...`, `/api/directories/...` and `/d/<dir>/raw/...`; an unknown directory; a path in `/d/<dir>/raw/...` that escapes the directory; also an unknown key at `/api/view-key`, `/f/<slug>?key=` and `/d/<dir>?key=`. | Stop retrying and list the files or directories to confirm the slug. A deleted file never resolves again; only its bytes remain, until it is purged. |
+| `409` | **Slug or key already taken** — you supplied a value another file or directory already owns: `Slug already in use` or `Key already in use` at upload/creation, `View key already in use` at `rotate-view` (a taken key at `rotate-edit` is the `500` below).<br>**Stale `X-Expected-Version`** — `{"error":"Version conflict","current_version":2}`.<br>**Last live version** — deleting it would leave the file with nothing to serve. | Taken: choose another value, or omit the header/field and let the server pick a free slug or a random key.<br>Stale: re-fetch and retry with `current_version` (see "Upload a new version").<br>Last version: delete the file instead of the version. |
 | `413` | The body is over `--max-upload` (50 MB by default), or a form or `PATCH` body is over 4 KB. | Send less, or raise both `--max-upload` and the proxy's body limit. |
 | `416` | `Range` starts at or beyond the end of the file. The reply carries `Content-Range: bytes */<size>` and no body. | Read the size from `Content-Range` and retry without `Range`, or with a range inside the file. |
 | `429` | Ten consecutive wrong keys from one address against one entry point — `/admin/login`, `/api/view-key`, `/f/<slug>?key=`, or bearer keys on `/api/files/...` and `/raw/...`. `Retry-After` holds the seconds left. | Wait out `Retry-After` and retry. Only the entry point you hammered is blocked, and a key that is valid for another file does not count. |
@@ -257,18 +301,25 @@ Handled `/api/...` errors are JSON — `{"error":"..."}`, `Content-Type: applica
 
 ## Appendix: the HTTP surface
 
-`?key=` is read only on `/f/...`; `/raw/...` and `/api/files/...` take the per-file cookie or `Authorization: Bearer <key>`; `POST /api/view-key` mints that cookie from the key prompt, and `POST /admin/login` mints the admin session. `/api/...` answers `{"error":"…"}` (an uncaught throw is the exception: plain text); `/raw/...` answers plain text (`404 Not found`, `401 Unauthorized`), as does a rate-limited login; the HTML pages answer HTML. A caller should handle `400` (malformed request, header, slug or key), `401` (no session or key for this file), `404` (unknown slug or version), `409` (slug or key taken, or a stale `X-Expected-Version`), `413` (over `--max-upload`), `416` (range past the end), `429` (rate limited) and `500` (disk or database failure).
+`?key=` is read on `/f/...` and `/d/...`; `/raw/...`, `/d/<dir>/raw/...`, `/api/files/...` and `/api/directories/...` take the per-file or per-directory cookie or `Authorization: Bearer <key>`; `POST /api/view-key` mints either cookie from the key prompt, and `POST /admin/login` mints the admin session. `/api/...` answers `{"error":"…"}` (an uncaught throw is the exception: plain text); `/raw/...` and `/d/<dir>/raw/...` answer plain text (`404 Not found`, `401 Unauthorized`), as does a rate-limited login; the HTML pages answer HTML. A caller should handle `400` (malformed request, header, slug or key), `401` (no session or key for this file or directory), `404` (unknown slug, directory or version), `409` (slug or key taken, or a stale `X-Expected-Version`), `413` (over `--max-upload`), `416` (range past the end), `429` (rate limited) and `500` (disk or database failure).
 
 | URL | What it does |
 | --- | --- |
 | `/f/<slug>` | The HTML shell, with no file content and no OpenGraph tags. The client fetches the JSON; without a credential it gets `401` and shows the key prompt. |
-| `/f/<slug>?key=<key>` | Redeems a view or edit key: sets the per-file cookie and serves the shell with OpenGraph tags, so a chat client can unfurl the title. The client then rewrites the address bar to `/f/<slug>`. An unknown key is `404`. |
+| `/f/<slug>?key=<key>` | Redeems a loose file's view or edit key: sets the per-file cookie and serves the shell with OpenGraph tags, so a chat client can unfurl the title. The client then rewrites the address bar to `/f/<slug>`. An unknown key is `404`. |
 | `/f/<slug>?version=N` | The same page pinned to version `N`. Combine with `&key=` for a link that works without a cookie. |
-| `/raw/<slug>[?version=N]` | The bytes, for downloads and embeds. Requires a cookie or `Authorization: Bearer`. |
+| `/raw/<slug>[?version=N]` | A loose file's bytes, for downloads and embeds. Requires a cookie or `Authorization: Bearer`. |
 | `/api/files/<slug>[?version=N]` | JSON for the client: metadata, plus `content` for markdown and text. Requires a cookie or `Authorization: Bearer`. |
+| `/d/<dir>` | The directory page shell: lists the directory's files once the client fetches the API. No title or OpenGraph tags without `?key=`. |
+| `/d/<dir>?key=<key>` | Redeems a directory view or edit key: sets the `v_<directoryId>` cookie and serves the shell with OpenGraph tags. Unknown key is `404`. |
+| `/d/<dir>/<slug>[?version=N]` | A member file's page shell; `?key=` redeems the directory key and serves OpenGraph tags for the member. |
+| `/d/<dir>/raw/<path>[?version=N]` | A member's bytes, addressed by slug or filename (and with ranges, ETag and HEAD like `/raw/`). Requires the directory cookie or `Authorization: Bearer`. |
+| `/api/directories/<dir>` | JSON listing for the directory page: metadata and `files`. Requires the directory cookie or `Authorization: Bearer`. |
+| `/api/directories/<dir>/files/<slug>[?version=N]` | JSON for a member file: metadata plus `content` for markdown/text, and directory fields. Requires the directory cookie or `Authorization: Bearer`. |
 | `/api/config` | `{"mode":"files","brand":"<brand>"}` — no key; the page reads it first. |
-| `/api/view-key` | `POST key=<key>` from the key prompt. A file key sets the per-file cookie and returns the slug; the admin key sets an admin session. |
-| `/admin` | Admin page: upload, file list, and link handling. Redirects to `/` without a session. |
+| `/api/view-key` | `POST key=<key>` from the key prompt. A file key sets the per-file cookie and returns `{ ok, slug }`; a directory key sets the directory cookie and returns `{ ok, directory, directory_id, url }`; the admin key sets an admin session. |
+| `/admin` | Admin page: create directories, choose the upload target, upload, file/directory lists, and link handling. Redirects to `/` without a session. |
+| `/admin/directories/<id>` | The admin directory page: upload into that directory, list its files, and show its directory/edit links. Redirects to `/` without a session. |
 | `/admin/logout` | Clears the admin cookie. |
 
 A bare `/f/<slug>` is served even when the slug does not exist — it is just the shell — which is why knowing a slug does not reveal a title or content.
@@ -287,8 +338,15 @@ Everything below accepts the admin session cookie, and `GET /api/admin/files/:id
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/admin/files` | List files with their slug, title, filename, size, and version. |
-| `POST /api/admin/files` | Upload a new file. The body is the raw bytes; `Content-Type` sets the MIME type and `X-Filename` names the stored file (default `upload`), and `X-Title`, `X-Slug`, `X-View-Key`, `X-Edit-Key` override the derived values. |
+| `GET /api/admin/files` | List files with their slug, title, filename, size, and version, plus `directory_id`/`directory_slug` (null for loose files). Accepts `?directory_id=<id>`. |
+| `POST /api/admin/files` | Upload a new file. The body is the raw bytes; `Content-Type` sets the MIME type and `X-Filename` names the stored file (default `upload`), and `X-Title`, `X-Slug`, `X-View-Key`, `X-Edit-Key` override the derived values. Add `X-Directory: <dir-slug>` to upload a member of that directory instead (per-file key headers are rejected). |
+| `GET /api/admin/directories` | List live directories with their slug, title, links, keys and `file_count`. |
+| `POST /api/admin/directories` | Create a directory from JSON `{"title":"…","slug":"…","view_key":"…","edit_key":"…"}`; only `title` is required and the slug is derived if omitted. |
+| `PATCH /api/admin/directories/:id` | Retitle the directory: `{"title":"…"}`. |
+| `DELETE /api/admin/directories/:id` | Soft-delete the directory. |
+| `GET /api/admin/directories/:id/keys` | The directory's current view/edit keys and share link. |
+| `POST /api/admin/directories/:id/rotate-view` | Issue a new directory view key (or set one with `X-View-Key`). |
+| `POST /api/admin/directories/:id/rotate-edit` | Same for the directory edit key. |
 | `POST /api/admin/files/:id/versions` | Upload a new version. `X-Expected-Version` must equal the live version number, else `409`. |
 | `GET /api/admin/files/:id/versions` | Version history, newest first, including deleted versions. |
 | `DELETE /api/admin/files/:id/versions/:n` | Soft-delete one version. The last live version cannot be deleted (`409`). |
@@ -298,6 +356,6 @@ Everything below accepts the admin session cookie, and `GET /api/admin/files/:id
 | `POST /api/admin/files/:id/purge` | Delete the rows and every blob. This is the point where bytes are actually removed. |
 | `POST /api/admin/files/:id/rotate-view` | Issue a new view key (or set one with `X-View-Key`). |
 | `POST /api/admin/files/:id/rotate-edit` | Same for the edit key. |
-| `GET /api/admin/files/:id/keys` | The current view and edit keys. |
+| `GET /api/admin/files/:id/keys` | The current view and edit keys; for a directory member, the owning directory's keys plus `directory_id`, `directory_slug` and `url`. |
 | `GET /api/admin/key` | The admin key, for the reveal/copy box on the admin page. |
 

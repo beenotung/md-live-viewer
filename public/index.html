@@ -684,6 +684,17 @@
       #currentPath:hover {
         background: var(--accent-soft);
       }
+      #currentPath .path-link {
+        color: var(--accent);
+        text-decoration: none;
+        cursor: pointer;
+      }
+      #currentPath .path-link:hover {
+        text-decoration: underline;
+      }
+      #currentPath .path-sep {
+        color: var(--muted);
+      }
       #status {
         font-size: 0.75rem;
         color: var(--muted);
@@ -1528,6 +1539,48 @@
         color: var(--bg);
         cursor: pointer;
       }
+      .directory-page {
+        max-width: 48rem;
+        margin: 0 auto;
+        padding: 1.5rem 1rem 3rem;
+      }
+      .directory-page h1 {
+        margin: 0 0 0.25rem;
+        font-size: 1.5rem;
+      }
+      .directory-list {
+        list-style: none;
+        margin: 1rem 0 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      .directory-file {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.7rem 0.9rem;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background: var(--panel);
+        color: inherit;
+        text-decoration: none;
+      }
+      .directory-file:hover {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .directory-file .name {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .directory-file .meta {
+        color: var(--muted);
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
       .key-prompt .error {
         color: #dc2626;
         font-size: 0.85rem;
@@ -1550,7 +1603,7 @@
       <button id="newVersionBtn" type="button" title="Upload a new version — the current one stays in the history" hidden>Update</button>
       <button id="versionsBtn" type="button" title="Version history" hidden>Versions</button>
       <button id="deleteFileBtn" type="button" title="Delete this file" hidden>Delete</button>
-      <button id="forgetKeyBtn" type="button" title="Forget this browser's copy of the key. The key and the file are unchanged — other devices keep working" hidden>Forget key</button>
+      <button id="forgetKeyBtn" type="button" title="This browser forgets the key; the key and the link are unchanged, and other devices keep working" hidden>Sign out</button>
       <input id="editVersionFile" type="file" hidden>
       <button id="printBtn" title="Save as PDF (opens the print dialog)" disabled>
         🖨
@@ -1576,8 +1629,8 @@
         <button id="linkClose" type="button" title="Close">✕</button>
       </div>
       <div class="panel-body">
-        <p class="panel-note">Keys are stored with the file. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.</p>
-        <p id="adminNote" class="panel-note" hidden>Signed in as admin: this session opens every file, so the per-file keys here are only for sharing. Sign out on the <a href="/admin">admin page</a>.</p>
+        <p class="panel-note" id="keysNote">Keys are stored with the file. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.</p>
+        <p id="adminNote" class="panel-note" hidden>Signed in as admin: this session opens <span id="adminNoteScope">every file, so the per-file keys here are only for sharing.</span> Sign out on the <a href="/admin">admin page</a>.</p>
         <label class="panel-field">View key
           <input id="linkViewKey" spellcheck="false" autocomplete="off" minlength="8" maxlength="128" title="8-128 characters: letters, digits, - or _">
         </label>
