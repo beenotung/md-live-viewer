@@ -76,6 +76,8 @@ const expandedDirs = new Set<string>()
 let currentFilePath: string | null = null
 /** Directory slug when the file page belongs to a shared directory. */
 let currentDirectorySlug: string | null = null
+/** The current member's filename inside that directory (nested paths included). */
+let currentDirectoryFilename: string | null = null
 /** Index scope when the page shows the document index; null = not index mode. */
 let currentIndex: string | null = null
 let currentRaw = ''
@@ -775,7 +777,7 @@ const DIRECTORY_ESCAPE_TITLE =
  */
 function rewriteRelativeUrls() {
   if (pageMode === 'files' && currentDirectorySlug) {
-    rewriteDirectoryRelativeUrls(currentDirectorySlug)
+    rewriteDirectoryRelativeUrls(currentDirectorySlug, currentDirectoryFilename)
     return
   }
   let baseDir = currentFilePath
@@ -825,11 +827,16 @@ function rewriteRelativeUrls() {
 }
 
 /** Relative references on a directory member page stay inside the directory. */
-function rewriteDirectoryRelativeUrls(directorySlug: string) {
+function rewriteDirectoryRelativeUrls(
+  directorySlug: string,
+  memberFilename: string | null = null,
+) {
+  let slash = memberFilename ? memberFilename.lastIndexOf('/') : -1
+  let baseDirectory = slash === -1 ? '' : memberFilename!.slice(0, slash)
   for (let image of content.querySelectorAll<HTMLImageElement>('img[src]')) {
     let value = image.getAttribute('src')
     if (!value || isAbsoluteUrl(value)) continue
-    let resolved = resolveDirectoryPath(value)
+    let resolved = resolveDirectoryPath(value, baseDirectory)
     if (!resolved.ok) {
       image.removeAttribute('src')
       if (!image.title) image.title = DIRECTORY_ESCAPE_TITLE
@@ -849,7 +856,7 @@ function rewriteDirectoryRelativeUrls(directorySlug: string) {
       anchor.setAttribute('rel', 'noreferrer')
       continue
     }
-    let resolved = resolveDirectoryPath(value)
+    let resolved = resolveDirectoryPath(value, baseDirectory)
     if (!resolved.ok) {
       anchor.removeAttribute('href')
       anchor.setAttribute('title', DIRECTORY_ESCAPE_TITLE)
@@ -4656,6 +4663,7 @@ async function bootFiles(config: ServerConfig) {
   if (config.brand) brandNode.textContent = config.brand
 
   currentDirectorySlug = null
+  currentDirectoryFilename = null
   let locationInfo = shareLocationFromPath()
   // A keyed page is served directly, then the URL is swapped to the clean
   // share route once the cookie is in place. The key is kept in memory so
@@ -4761,6 +4769,7 @@ async function bootFiles(config: ServerConfig) {
 
   let file = (await response.json()) as SharedFile
   if (file.directory_slug) currentDirectorySlug = file.directory_slug
+  currentDirectoryFilename = file.directory_slug ? file.filename : null
 
   currentFilePath = null
   currentIndex = null
