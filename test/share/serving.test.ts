@@ -410,7 +410,7 @@ test('share server serves the admin shell and file page', async () => {
         headers: { cookie },
       })
     ).json()) as { viewer: string; content?: string; size: number }
-    assert.equal(zipFile.viewer, 'download')
+    assert.equal(zipFile.viewer, 'archive')
     assert.equal(zipFile.content, undefined)
     assert.equal(zipFile.size, 6)
 
