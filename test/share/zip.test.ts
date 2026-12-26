@@ -259,6 +259,50 @@ test('zip stream rejects a combined declared size over 4 GB before opening any s
   assert.equal(opened, 0)
 })
 
+test('zip stream destroys a failing member stream and stops before the next entry', async () => {
+  let destroyed = false
+  let secondOpened = false
+  let brokenStream = {
+    destroyed: false,
+    [Symbol.asyncIterator]() {
+      let yielded = false
+      return {
+        async next(): Promise<IteratorResult<Buffer>> {
+          if (!yielded) {
+            yielded = true
+            return { value: Buffer.from('x'), done: false }
+          }
+          throw new Error('blob vanished')
+        },
+      }
+    },
+    destroy() {
+      destroyed = true
+      brokenStream.destroyed = true
+    },
+  }
+  let broken: ZipSource = {
+    name: 'broken.txt',
+    size: 10,
+    open: () => brokenStream as unknown as Readable,
+  }
+  let next: ZipSource = {
+    name: 'next.txt',
+    size: 1,
+    open: () => {
+      secondOpened = true
+      return Readable.from([Buffer.from('y')])
+    },
+  }
+  await assert.rejects(async () => {
+    for await (let chunk of zipStream([broken, next])) {
+      void chunk
+    }
+  }, /blob vanished/)
+  assert.equal(destroyed, true)
+  assert.equal(secondOpened, false)
+})
+
 test('zip stream rejects a source whose bytes do not match its declared size', async () => {
   let mismatched: ZipSource = {
     name: 'short.txt',

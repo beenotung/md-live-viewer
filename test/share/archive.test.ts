@@ -432,6 +432,24 @@ test('archive falls back to the member slug when no safe filename remains', asyn
   )
 })
 
+test('archive rejects when a member blob is missing', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive, blobPathFor }) => {
+      let directory = await createDirectory('Missing Blob')
+      let created = await upload(
+        directory.slug,
+        'gone.txt',
+        'text/plain',
+        'hello\n',
+      )
+      fs.unlinkSync(blobPathFor(created.id))
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 500)
+      assert.match(await response.text(), /missing/i)
+    },
+  )
+})
+
 test('two members with the same filename get distinct entries', async () => {
   await withArchiveServer(
     async ({ createDirectory, upload, archive }) => {

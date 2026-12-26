@@ -3789,14 +3789,22 @@ export function createShareServer(
           name =
             item.file.slug + (/^\.[A-Za-z0-9]{1,10}$/.test(ext) ? ext : '')
         }
+        let filePath = blobPath(uploadsDir, version.id, version.filename)
+        try {
+          let stats = await fs.promises.stat(filePath)
+          if (!stats.isFile()) throw new Error('not a file')
+        } catch {
+          response.writeHead(500, {
+            'Content-Type': 'text/plain; charset=utf-8',
+          })
+          response.end('Archive member missing')
+          return
+        }
         sources.push({
           name,
           size: version.size,
           mtime: new Date(version.updated_at),
-          open: () =>
-            fs.createReadStream(
-              blobPath(uploadsDir, version.id, version.filename),
-            ),
+          open: () => fs.createReadStream(filePath),
         })
       }
       response.writeHead(200, {
