@@ -341,6 +341,97 @@ test('zip entry names are reduced to a safe basename', () => {
   assert.equal(sanitizeZipEntryName('a b#c%.md'), 'a b#c%.md')
 })
 
+test('zip entry names strip Windows-invalid characters and control chars', () => {
+  for (let char of ['<', '>', ':', '"', '|', '?', '*']) {
+    assert.equal(sanitizeZipEntryName(`a${char}b.md`), 'ab.md')
+  }
+  assert.equal(
+    sanitizeZipEntryName('a<b>c:d"e|f?g*h.md'),
+    'abcdefgh.md',
+  )
+  assert.equal(sanitizeZipEntryName('nul\0ctrl\x07.md'), 'nulctrl.md')
+  assert.equal(sanitizeZipEntryName('a\x00b\x1fc.md'), 'abc.md')
+  assert.equal(sanitizeZipEntryName('a\x7fb.md'), 'ab.md')
+})
+
+test('zip entry names trim trailing dots and spaces, and then deduplicate', async () => {
+  assert.equal(sanitizeZipEntryName('report.md.'), 'report.md')
+  assert.equal(sanitizeZipEntryName('notes . . '), 'notes')
+  let archive = await collectZip([
+    sourceFrom('report.md', Buffer.from('plain')),
+    sourceFrom('report.md.', Buffer.from('dotted')),
+    sourceFrom('report.md ', Buffer.from('space')),
+    sourceFrom('report.md. ', Buffer.from('both')),
+  ])
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    ['report.md', 'report (2).md', 'report (3).md', 'report (4).md'],
+  )
+  assert.deepEqual(
+    entries.map(entry => entry.data.toString()),
+    ['plain', 'dotted', 'space', 'both'],
+  )
+})
+
+test('Windows reserved device names are escaped without touching normal names', () => {
+  for (let name of ['CON', 'CON.md', 'nul.txt', 'COM1', 'LPT9.log', 'prn', 'aux']) {
+    assert.equal(sanitizeZipEntryName(name), `_${name}`)
+  }
+  assert.equal(sanitizeZipEntryName('console.md'), 'console.md')
+  assert.equal(sanitizeZipEntryName('COM10.txt'), 'COM10.txt')
+  assert.equal(sanitizeZipEntryName('my-nul.txt'), 'my-nul.txt')
+})
+
+test('case-insensitive entry name collisions are suffixed while preserving casing', async () => {
+  let archive = await collectZip([
+    sourceFrom('Index.md', Buffer.from('upper')),
+    sourceFrom('index.md', Buffer.from('lower')),
+    sourceFrom('INDEX.MD', Buffer.from('caps')),
+  ])
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    ['Index.md', 'index (2).md', 'INDEX (3).MD'],
+  )
+  assert.deepEqual(
+    entries.map(entry => entry.data.toString()),
+    ['upper', 'lower', 'caps'],
+  )
+})
+
+test('zip entry names are capped at 255 bytes preserving the extension and UTF-8', async () => {
+  let longAscii = `${'a'.repeat(300)}.txt`
+  let cappedAscii = sanitizeZipEntryName(longAscii)
+  assert.equal(cappedAscii, `${'a'.repeat(251)}.txt`)
+  assert.ok(Buffer.byteLength(cappedAscii, 'utf8') <= 255)
+
+  let longCjk = `a${'遊'.repeat(100)}.md`
+  let cappedCjk = sanitizeZipEntryName(longCjk)
+  assert.equal(cappedCjk, `a${'遊'.repeat(83)}.md`)
+  assert.ok(Buffer.byteLength(cappedCjk, 'utf8') <= 255)
+  assert.equal(Buffer.from(cappedCjk, 'utf8').toString('utf8'), cappedCjk)
+
+  let longEmoji = `${'😀'.repeat(100)}.png`
+  let cappedEmoji = sanitizeZipEntryName(longEmoji)
+  assert.ok(Buffer.byteLength(cappedEmoji, 'utf8') <= 255)
+  assert.ok(cappedEmoji.endsWith('.png'))
+  assert.equal(Buffer.from(cappedEmoji, 'utf8').toString('utf8'), cappedEmoji)
+
+  let archive = await collectZip([
+    sourceFrom(longAscii, Buffer.from('long-body')),
+  ])
+  let entries = parseZip(archive)
+  assert.equal(entries[0].name, cappedAscii)
+  assert.equal(entries[0].data.toString(), 'long-body')
+})
+
+test('dots-only entry names leave nothing usable', () => {
+  assert.equal(sanitizeZipEntryName('...'), '')
+  assert.equal(sanitizeZipEntryName(' . . '), '')
+  assert.equal(sanitizeZipEntryName('name...   '), 'name')
+})
+
 test('zip stream sanitises entry names that could escape the extraction folder', async () => {
   let archive = await collectZip([
     sourceFrom('../../evil.md', Buffer.from('evil')),

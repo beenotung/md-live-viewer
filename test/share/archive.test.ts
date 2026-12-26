@@ -433,6 +433,21 @@ test('archive falls back to the member slug when no safe filename remains', asyn
   )
 })
 
+test('archive falls back to the member slug for a dots-only filename', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive }) => {
+      let directory = await createDirectory('Dot Fallback')
+      let created = await upload(directory.slug, '...', 'text/plain', 'dots')
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].name, created.slug)
+      assert.equal(entries[0].data.toString(), 'dots')
+    },
+  )
+})
+
 test('archive rejects when a member blob is missing', async () => {
   await withArchiveServer(
     async ({ createDirectory, upload, archive, blobPathFor }) => {
