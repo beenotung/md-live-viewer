@@ -2557,6 +2557,30 @@ function showKeyPrompt() {
   input.focus()
 }
 
+/** Show the title only when it differs from the filename stem. */
+function fileDisplayName(file: {
+  title?: string
+  filename: string
+  slug: string
+}): { name: string; title: string; showTitle: boolean } {
+  let baseName = file.filename.replace(/\.[^.]+$/, '')
+  let title = file.title?.trim() ?? ''
+  let showTitle = Boolean(title) && title !== baseName
+  let name = showTitle ? title : file.filename || file.slug
+  return { name, title, showTitle }
+}
+
+function fileDocumentTitle(options: {
+  file: SharedFile
+  showingOld: boolean
+  brand: string
+}): string {
+  let label = fileDisplayName(options.file).name
+  return options.showingOld
+    ? `${label} (v${options.file.version}) - ${options.brand}`
+    : `${label} - ${options.brand}`
+}
+
 /**
  * Header breadcrumb for directory members; loose files keep the plain title.
  * Only the directory name navigates, so `#currentPath` clicks still reach the
@@ -2569,7 +2593,12 @@ function renderFileHeader(options: {
   title?: string
 }) {
   let { file, showingOld, share_key } = options
-  let fileTitle = options.title ?? file.title
+  let activeTitle = options.title ?? file.title
+  let fileTitle = fileDisplayName({
+    title: activeTitle,
+    filename: file.filename,
+    slug: file.slug,
+  }).name
   let label = showingOld ? `${fileTitle} · v${file.version}` : fileTitle
   if (!file.directory_slug) {
     currentPath.textContent = label
@@ -2676,7 +2705,11 @@ function startInlineRename(options: {
         return showToast(`Rename failed (${response.status})`)
       }
       file.title = title
-      document.title = `${title} - ${brandNode.textContent ?? 'md-share'}`
+      document.title = fileDocumentTitle({
+        file,
+        showingOld: options.showingOld,
+        brand: brandNode.textContent ?? 'md-share',
+      })
       showToast('Renamed')
     } catch {
       showTitle(file.title)
@@ -3868,6 +3901,139 @@ function setupForgetKey(file: SharedFile) {
   })
 }
 
+const DIRECTORY_VIEW_KEY = 'md-live-viewer:dir-view'
+type DirectoryView = 'list' | 'grid'
+
+function readDirectoryView(): DirectoryView {
+  try {
+    return localStorage.getItem(DIRECTORY_VIEW_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
+}
+
+function saveDirectoryView(view: DirectoryView) {
+  try {
+    localStorage.setItem(DIRECTORY_VIEW_KEY, view)
+  } catch {
+    // private mode / disabled storage: the toggle still works for this page
+  }
+}
+
+/** Preview block for a grid card; only images and videos fetch their bytes. */
+function renderDirectoryPreview(
+  directory: SharedDirectory,
+  entry: SharedDirectoryFile,
+): HTMLElement {
+  let preview = document.createElement('div')
+  preview.className = 'directory-preview'
+  if (entry.viewer === 'image') {
+    let image = document.createElement('img')
+    image.src = directoryRawUrl(directory.slug, entry.filename)
+    image.alt = ''
+    image.loading = 'lazy'
+    image.decoding = 'async'
+    preview.append(image)
+    return preview
+  }
+  if (entry.viewer === 'video') {
+    let video = document.createElement('video')
+    video.src = directoryRawUrl(directory.slug, entry.filename)
+    video.preload = 'metadata'
+    video.muted = true
+    video.setAttribute('muted', '')
+    video.playsInline = true
+    preview.append(video)
+    let play = document.createElement('span')
+    play.className = 'directory-play'
+    play.setAttribute('aria-hidden', 'true')
+    play.textContent = '▶'
+    preview.append(play)
+    return preview
+  }
+  let labels: Record<string, string> = {
+    markdown: 'MD',
+    text: 'TXT',
+    pdf: 'PDF',
+    audio: 'AUDIO',
+  }
+  let badge = document.createElement('span')
+  badge.className = 'directory-badge'
+  badge.dataset.kind = entry.viewer
+  badge.textContent = labels[entry.viewer] ?? 'FILE'
+  preview.append(badge)
+  return preview
+}
+
+function directoryFileLines(entry: SharedDirectoryFile): {
+  name: string
+  meta: string
+  hoverTitle: string
+} {
+  let display = fileDisplayName(entry)
+  let meta = (
+    display.showTitle
+      ? [entry.filename, formatBytes(entry.size), `v${entry.version}`]
+      : [formatBytes(entry.size), `v${entry.version}`]
+  )
+    .filter(Boolean)
+    .join(' · ')
+  let hoverTitle =
+    display.showTitle && entry.filename
+      ? `${display.title} (${entry.filename})`
+      : display.name
+  return { name: display.name, meta, hoverTitle }
+}
+
+function renderDirectoryList(directory: SharedDirectory): HTMLElement {
+  let list = document.createElement('ul')
+  list.className = 'directory-list'
+  for (let entry of directory.files) {
+    let item = document.createElement('li')
+    let link = document.createElement('a')
+    link.className = 'directory-file'
+    link.href = entry.url
+    let lines = directoryFileLines(entry)
+    let name = document.createElement('span')
+    name.className = 'name'
+    name.textContent = lines.name
+    let meta = document.createElement('span')
+    meta.className = 'meta'
+    meta.textContent = lines.meta
+    link.append(name, meta)
+    item.append(link)
+    list.append(item)
+  }
+  return list
+}
+
+function renderDirectoryGrid(directory: SharedDirectory): HTMLElement {
+  let grid = document.createElement('ul')
+  grid.className = 'directory-grid'
+  for (let entry of directory.files) {
+    let item = document.createElement('li')
+    let link = document.createElement('a')
+    link.className = 'directory-card'
+    link.href = entry.url
+    link.append(renderDirectoryPreview(directory, entry))
+    let info = document.createElement('div')
+    info.className = 'directory-card-info'
+    let lines = directoryFileLines(entry)
+    link.title = lines.hoverTitle
+    let name = document.createElement('span')
+    name.className = 'name'
+    name.textContent = lines.name
+    let meta = document.createElement('span')
+    meta.className = 'meta'
+    meta.textContent = lines.meta
+    info.append(name, meta)
+    link.append(info)
+    item.append(link)
+    grid.append(item)
+  }
+  return grid
+}
+
 function renderDirectoryPage(
   directory: SharedDirectory,
   share_key: string | null,
@@ -3963,30 +4129,38 @@ function renderDirectoryPage(
     empty.textContent = 'No files in this directory yet.'
     page.append(empty)
   } else {
-    let list = document.createElement('ul')
-    list.className = 'directory-list'
-    for (let entry of directory.files) {
-      let item = document.createElement('li')
-      let link = document.createElement('a')
-      link.className = 'directory-file'
-      link.href = entry.url
-      let name = document.createElement('span')
-      name.className = 'name'
-      name.textContent = entry.title || entry.filename || entry.slug
-      let meta = document.createElement('span')
-      meta.className = 'meta'
-      meta.textContent = [
-        entry.filename,
-        formatBytes(entry.size),
-        `v${entry.version}`,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-      link.append(name, meta)
-      item.append(link)
-      list.append(item)
+    let view: DirectoryView = readDirectoryView()
+    let toggle = document.createElement('div')
+    toggle.className = 'directory-view-toggle'
+    toggle.setAttribute('role', 'group')
+    toggle.setAttribute('aria-label', 'Directory layout')
+    let listBtn = document.createElement('button')
+    listBtn.type = 'button'
+    listBtn.textContent = 'List'
+    let gridBtn = document.createElement('button')
+    gridBtn.type = 'button'
+    gridBtn.textContent = 'Grid'
+    let body = document.createElement('div')
+    let applyView = () => {
+      listBtn.setAttribute('aria-pressed', String(view === 'list'))
+      gridBtn.setAttribute('aria-pressed', String(view === 'grid'))
+      body.replaceChildren(
+        view === 'grid'
+          ? renderDirectoryGrid(directory)
+          : renderDirectoryList(directory),
+      )
     }
-    page.append(list)
+    let setView = (next: DirectoryView) => {
+      if (next === view) return
+      view = next
+      saveDirectoryView(view)
+      applyView()
+    }
+    listBtn.onclick = () => setView('list')
+    gridBtn.onclick = () => setView('grid')
+    toggle.append(listBtn, gridBtn)
+    applyView()
+    page.append(toggle, body)
   }
   content.replaceChildren(page)
   content.scrollTop = 0
@@ -4113,9 +4287,7 @@ async function bootFiles(config: ServerConfig) {
   let showingOld = file.is_current === false
   renderFileHeader({ file, showingOld, share_key })
   currentPath.removeAttribute('title')
-  document.title = showingOld
-    ? `${file.title} (v${file.version}) - ${brand}`
-    : `${file.title} - ${brand}`
+  document.title = fileDocumentTitle({ file, showingOld, brand })
   // Copying: a keyed page copies its key; an admin page offers to issue one.
   setupCopyLink(file, share_key)
   setupForgetKey(file)
