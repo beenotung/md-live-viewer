@@ -1629,8 +1629,8 @@
         <button id="linkClose" type="button" title="Close">✕</button>
       </div>
       <div class="panel-body">
-        <p class="panel-note">Keys are stored with the file. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.</p>
-        <p id="adminNote" class="panel-note" hidden>Signed in as admin: this session opens every file, so the per-file keys here are only for sharing. Sign out on the <a href="/admin">admin page</a>.</p>
+        <p class="panel-note" id="keysNote">Keys are stored with the file. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.</p>
+        <p id="adminNote" class="panel-note" hidden>Signed in as admin: this session opens <span id="adminNoteScope">every file, so the per-file keys here are only for sharing.</span> Sign out on the <a href="/admin">admin page</a>.</p>
         <label class="panel-field">View key
           <input id="linkViewKey" spellcheck="false" autocomplete="off" minlength="8" maxlength="128" title="8-128 characters: letters, digits, - or _">
         </label>

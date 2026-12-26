@@ -3511,12 +3511,21 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
   }
 }
 
-/**
- * Copy-link behaviour. A page opened with a key copies that key (labelled by
- * kind); an admin page can't know a key, so it offers to issue a fresh one and
- * copies it — rotating is destructive, hence the confirm.
- */
-function setupCopyLink(file: SharedFile, share_key: string | null) {
+type KeysDialogOptions = {
+  keysUrl: string
+  rotateUrl: (kind: 'view' | 'edit') => string
+  linkFor: (key: string) => string
+  canEdit: boolean
+  isAdmin: boolean
+  keyKind: SharedFile['key_kind']
+  subject: 'file' | 'directory'
+}
+
+/** Shared key dialog: shows and rotates the pair, re-authorising its own key. */
+function setupKeysDialog(options: KeysDialogOptions): {
+  storedViewKey: () => Promise<string | null>
+  copy: (url: string, message: string) => Promise<void>
+} | null {
   let panel = document.querySelector<HTMLElement>('#linkPanel')
   let close = document.querySelector<HTMLButtonElement>('#linkClose')
   let viewInput = document.querySelector<HTMLInputElement>('#linkViewKey')
@@ -3527,19 +3536,6 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
   let saveEditBtn = document.querySelector<HTMLButtonElement>('#saveEditBtn')
   let randomViewBtn = document.querySelector<HTMLButtonElement>('#randomViewBtn')
   let randomEditBtn = document.querySelector<HTMLButtonElement>('#randomEditBtn')
-  let directorySlug = file.directory_slug ?? null
-  function sharePath(): string {
-    return directorySlug
-      ? `/d/${encodeURIComponent(directorySlug)}/${encodeURIComponent(file.slug)}`
-      : `/f/${encodeURIComponent(file.slug)}`
-  }
-  function rotateUrl(kind: 'view' | 'edit'): string {
-    return file.directory_id
-      ? `/api/admin/directories/${file.directory_id}/rotate-${kind}`
-      : `/api/admin/files/${file.id}/rotate-${kind}`
-  }
-  copyLinkBtn.disabled = false
-  copyLinkBtn.textContent = COPY_URL_ICON
   if (
     !panel ||
     !close ||
@@ -3550,26 +3546,26 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     !saveViewBtn ||
     !saveEditBtn
   ) {
-    // Older shell without the dialog: keep the simple behaviour instead of throwing.
-    copyLinkBtn.title = 'Copy link'
-    copyLinkBtn.onclick = () => {
-      let url = share_key
-        ? `${location.origin}${sharePath()}?key=${encodeURIComponent(share_key)}`
-        : new URL(location.pathname, location.origin).href
-      void copyText(url).then(ok => {
-        if (ok) showToast('Copied link')
-        else offerText(url, 'Clipboard blocked — copy the link below')
-      })
-    }
-    return
+    return null
   }
 
-  let editLink = file.key_kind === 'edit'
-  let canIssue = file.editable === true
+  let note = document.querySelector<HTMLElement>('#keysNote')
+  if (note) {
+    note.textContent = `Keys are stored with the ${options.subject}. Edit a field to set your own key, or leave it blank to issue a new random one — either way the old link for that role stops working.`
+  }
   let adminNote = document.querySelector<HTMLElement>('#adminNote')
-  if (adminNote && file.admin) adminNote.hidden = false
+  if (adminNote && options.isAdmin) {
+    adminNote.hidden = false
+    let scope = document.querySelector<HTMLElement>('#adminNoteScope')
+    if (scope) {
+      scope.textContent =
+        options.subject === 'directory'
+          ? 'every directory, so the per-directory keys here are only for sharing.'
+          : 'every file, so the per-file keys here are only for sharing.'
+    }
+  }
   let keysBtn = document.querySelector<HTMLButtonElement>('#keysBtn')
-  if (keysBtn && canIssue) {
+  if (keysBtn && options.canEdit) {
     // Editors only: a view-key visitor has nothing to manage here, and the
     // dialog would reduce to the same "copy link" the header already offers.
     keysBtn.hidden = false
@@ -3579,22 +3575,23 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     })
   }
 
-  copyLinkBtn.disabled = false
-  copyLinkBtn.textContent = COPY_URL_ICON
-  copyLinkBtn.title = file.key_kind === 'view' || canIssue
-    ? 'Copy share link (view key — read-only)'
-    : 'Copy page URL'
-
   close.addEventListener('click', () => (panel!.hidden = true))
 
-  function linkFor(key: string): string {
-    return `${location.origin}${sharePath()}?key=${encodeURIComponent(key)}`
+  // Save appears once a field differs from what is stored; Random stays
+  // visible, because "give me a random key" is an input action, not a save.
+  let stored: Record<'view' | 'edit', string> = { view: '', edit: '' }
+
+  function syncRow(kind: 'view' | 'edit') {
+    let input = kind === 'view' ? viewInput! : editInput!
+    let dirty = input.value.trim() !== stored[kind]
+    let save = kind === 'view' ? saveViewBtn : saveEditBtn
+    if (save) save.hidden = !dirty
   }
 
   /** The stored view key, for a one-click copy without opening the dialog. */
   async function storedViewKey(): Promise<string | null> {
     try {
-      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      let response = await fetch(options.keysUrl)
       if (!response.ok) return null
       let data = (await response.json()) as { view_key: string | null }
       return data.view_key
@@ -3605,7 +3602,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
 
   async function fillKeys() {
     try {
-      let response = await fetch(`/api/admin/files/${file.id}/keys`)
+      let response = await fetch(options.keysUrl)
       if (!response.ok) return
       let data = (await response.json()) as {
         view_key: string | null
@@ -3660,7 +3657,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
         headers[kind === 'view' ? 'X-View-Key' : 'X-Edit-Key'] =
           encodeURIComponent(value)
       }
-      let response = await fetch(rotateUrl(kind), {
+      let response = await fetch(options.rotateUrl(kind), {
         method: 'POST',
         headers,
       })
@@ -3690,9 +3687,9 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
       // Someone else's rotation should still lock us out, so only re-redeem
       // when the key just saved is the one this page was opened with.
       let mine =
-        !file.admin &&
-        ((kind === 'edit' && file.key_kind === 'edit') ||
-          (kind === 'view' && file.key_kind === 'view'))
+        !options.isAdmin &&
+        ((kind === 'edit' && options.keyKind === 'edit') ||
+          (kind === 'view' && options.keyKind === 'view'))
       if (mine && (await reauthorize(input.value))) {
         showToast(`${name === 'view' ? 'View' : 'Edit'} key saved — reloading`)
         setTimeout(() => location.reload(), 500)
@@ -3704,11 +3701,21 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     }
   }
 
+  async function copy(url: string, message: string) {
+    if (await copyText(url)) {
+      copyLinkBtn.textContent = '✓'
+      showToast(message)
+      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
+    } else {
+      offerText(url, 'Clipboard blocked — copy the link below')
+    }
+  }
+
   copyViewBtn!.addEventListener('click', () => {
-    void copy(linkFor(viewInput!.value.trim()), 'Copied view link')
+    void copy(options.linkFor(viewInput!.value.trim()), 'Copied view link')
   })
   copyEditBtn!.addEventListener('click', () => {
-    void copy(linkFor(editInput!.value.trim()), 'Copied edit link — anyone with it can update')
+    void copy(options.linkFor(editInput!.value.trim()), 'Copied edit link — anyone with it can update')
   })
   saveViewBtn!.addEventListener('click', () => void saveKey('view'))
   saveEditBtn!.addEventListener('click', () => void saveKey('edit'))
@@ -3721,37 +3728,74 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     syncRow('edit')
   })
 
-  // Save appears once a field differs from what is stored; Random stays
-  // visible, because "give me a random key" is an input action, not a save.
-  let stored: Record<'view' | 'edit', string> = { view: '', edit: '' }
-  function syncRow(kind: 'view' | 'edit') {
-    let input = kind === 'view' ? viewInput! : editInput!
-    let dirty = input.value.trim() !== stored[kind]
-    let save = kind === 'view' ? saveViewBtn : saveEditBtn
-    if (save) save.hidden = !dirty
-  }
   viewInput!.addEventListener('input', () => syncRow('view'))
   editInput!.addEventListener('input', () => syncRow('edit'))
   syncRow('view')
   syncRow('edit')
 
-  async function copy(url: string, message: string) {
-    if (await copyText(url)) {
-      copyLinkBtn.textContent = '✓'
-      showToast(message)
-      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
-    } else {
-      offerText(url, 'Clipboard blocked — copy the link below')
-    }
+  return { storedViewKey, copy }
+}
+
+/**
+ * Copy-link behaviour. A page opened with a key copies that key (labelled by
+ * kind); an admin page can't know a key, so it offers to issue a fresh one and
+ * copies it — rotating is destructive, hence the confirm.
+ */
+function setupCopyLink(file: SharedFile, share_key: string | null) {
+  let directorySlug = file.directory_slug ?? null
+  function sharePath(): string {
+    return directorySlug
+      ? `/d/${encodeURIComponent(directorySlug)}/${encodeURIComponent(file.slug)}`
+      : `/f/${encodeURIComponent(file.slug)}`
   }
+  let canIssue = file.editable === true
+  let dialog = setupKeysDialog({
+    keysUrl: `/api/admin/files/${file.id}/keys`,
+    rotateUrl: kind =>
+      file.directory_id
+        ? `/api/admin/directories/${file.directory_id}/rotate-${kind}`
+        : `/api/admin/files/${file.id}/rotate-${kind}`,
+    linkFor: key =>
+      `${location.origin}${sharePath()}?key=${encodeURIComponent(key)}`,
+    canEdit: canIssue,
+    isAdmin: file.admin === true,
+    keyKind: file.key_kind,
+    subject: 'file',
+  })
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  if (!dialog) {
+    // Older shell without the dialog: keep the simple behaviour instead of throwing.
+    copyLinkBtn.title = 'Copy link'
+    copyLinkBtn.onclick = () => {
+      let url = share_key
+        ? `${location.origin}${sharePath()}?key=${encodeURIComponent(share_key)}`
+        : new URL(location.pathname, location.origin).href
+      void copyText(url).then(ok => {
+        if (ok) showToast('Copied link')
+        else offerText(url, 'Clipboard blocked — copy the link below')
+      })
+    }
+    return
+  }
+
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  copyLinkBtn.title = file.key_kind === 'view' || canIssue
+    ? 'Copy share link (view key — read-only)'
+    : 'Copy page URL'
 
   copyLinkBtn.onclick = async () => {
     // Always the read-only link — the edit link lives behind the keys dialog.
     let key =
-      file.key_kind === 'view' && share_key ? share_key : await storedViewKey()
+      file.key_kind === 'view' && share_key
+        ? share_key
+        : await dialog.storedViewKey()
     if (!key) key = share_key
-    void copy(
-      key ? linkFor(key) : new URL(location.pathname, location.origin).href,
+    void dialog.copy(
+      key
+        ? `${location.origin}${sharePath()}?key=${encodeURIComponent(key)}`
+        : new URL(location.pathname, location.origin).href,
       key ? 'Copied share link' : 'Copied page URL',
     )
   }
@@ -3886,6 +3930,17 @@ function renderDirectoryPage(
       })
     }
   }
+
+  setupKeysDialog({
+    keysUrl: `/api/admin/directories/${directory.id}/keys`,
+    rotateUrl: kind => `/api/admin/directories/${directory.id}/rotate-${kind}`,
+    linkFor: key =>
+      `${location.origin}/d/${encodeURIComponent(directory.slug)}?key=${encodeURIComponent(key)}`,
+    canEdit: directory.admin === true || directory.key_kind === 'edit',
+    isAdmin: directory.admin === true,
+    keyKind: directory.key_kind,
+    subject: 'directory',
+  })
 
   let page = document.createElement('div')
   page.className = 'directory-page'
