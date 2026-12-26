@@ -195,6 +195,17 @@ test('zip stream clamps pre-1980 and far-future timestamps to the DOS range', as
   })
 })
 
+test('a 0-byte zip entry round-trips as an empty file', async () => {
+  let archive = await collectZip([sourceFrom('empty.txt', Buffer.alloc(0))])
+  let entries = parseZip(archive)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].name, 'empty.txt')
+  assert.equal(entries[0].data.length, 0)
+  assert.equal(entries[0].crc, 0)
+  assert.equal(entries[0].localUncompressedSize, 0)
+  assert.ok(entries[0].hasDescriptor)
+})
+
 test('zip stream of zero entries is a valid empty archive', async () => {
   let archive = await collectZip([])
   assert.equal(archive.length, 22)

@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -448,6 +449,280 @@ test('archive rejects when a member blob is missing', async () => {
       assert.match(await response.text(), /missing/i)
     },
   )
+})
+
+test('odd and unicode member filenames round-trip through the archive', async () => {
+  await withArchiveServer(async ({ createDirectory, upload, archive }) => {
+    let directory = await createDirectory('Odd Names')
+    let names = [
+      '遊戲.md',
+      '笔记 二.txt',
+      '😀.png',
+      'a b#c%.md',
+      `${'a'.repeat(196)}.txt`,
+    ]
+    let bodies = new Map<string, string>()
+    for (let name of names) {
+      let body = `body of ${name}\n`
+      bodies.set(name, body)
+      await upload(directory.slug, name, 'text/plain', body)
+    }
+    let response = await archive(directory.slug, directory.view_key)
+    assert.equal(response.status, 200)
+    let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+    assert.deepEqual(
+      entries.map(entry => entry.name).sort(),
+      [...names].sort(),
+    )
+    for (let entry of entries) {
+      assert.equal(entry.data.toString('utf8'), bodies.get(entry.name))
+    }
+  })
+})
+
+test('a 0-byte member round-trips through the archive', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, archive, store, uploadsDir }) => {
+      let directory = await createDirectory('Empty Member')
+      let now = new Date().toISOString()
+      store.createFileWithVersion(
+        {
+          slug: 'empty',
+          directory_id: directory.id,
+          view_key: null,
+          edit_key: null,
+          now,
+        },
+        {
+          filename: 'empty.txt',
+          size: 0,
+          title: 'empty',
+          mime_type: 'text/plain',
+          now,
+        },
+        versionId => {
+          let target = blobPath(uploadsDir, versionId, 'empty.txt')
+          fs.mkdirSync(path.dirname(target), { recursive: true })
+          fs.writeFileSync(target, Buffer.alloc(0))
+        },
+      )
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+      assert.equal(entries.length, 1)
+      assert.equal(entries[0].name, 'empty.txt')
+      assert.equal(entries[0].data.length, 0)
+    },
+  )
+})
+
+test('an empty directory download is a valid empty zip', async () => {
+  await withArchiveServer(async ({ createDirectory, archive }) => {
+    let directory = await createDirectory('Empty Download')
+    let response = await archive(directory.slug, directory.view_key)
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('content-type'), 'application/zip')
+    assert.equal(
+      response.headers.get('content-disposition'),
+      `attachment; filename="${directory.slug}.zip"`,
+    )
+    let bytes = Buffer.from(await response.arrayBuffer())
+    assert.equal(bytes.length, 22)
+    assert.equal(bytes.readUInt32LE(0), 0x06054b50)
+    assert.deepEqual(parseStoredZip(bytes), [])
+  })
+})
+
+test('a few-KB binary member round-trips byte for byte', async () => {
+  await withArchiveServer(async ({ createDirectory, upload, archive }) => {
+    let directory = await createDirectory('Binary Member')
+    let binary = Buffer.alloc(4096 + 13)
+    for (let index = 0; index < binary.length; index++) {
+      binary[index] = (index * 31 + 7) & 0xff
+    }
+    await upload(directory.slug, 'pic.png', 'image/png', binary)
+    let response = await archive(directory.slug, directory.view_key)
+    assert.equal(response.status, 200)
+    let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].name, 'pic.png')
+    assert.deepEqual(entries[0].data, binary)
+  })
+})
+
+test('a 20 MB member round-trips with a matching hash', async () => {
+  await withArchiveServer(async ({ createDirectory, upload, archive }) => {
+    let directory = await createDirectory('Large Member')
+    let size = 20 * 1024 * 1024
+    let content = Buffer.alloc(size)
+    for (let index = 0; index < size; index += 4096) {
+      content.writeUInt32LE(index, index)
+    }
+    content[size - 1] = 0xff
+    let hashOf = (value: Buffer) =>
+      createHash('sha256').update(value).digest('hex')
+    await upload(
+      directory.slug,
+      'large.bin',
+      'application/octet-stream',
+      content,
+    )
+    let response = await archive(directory.slug, directory.view_key)
+    assert.equal(response.status, 200)
+    let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+    assert.equal(entries.length, 1)
+    assert.equal(entries[0].name, 'large.bin')
+    assert.equal(entries[0].data.length, size)
+    assert.equal(hashOf(entries[0].data), hashOf(content))
+  })
+})
+
+test('a deleted member is omitted from the archive', async () => {
+  await withArchiveServer(
+    async ({ base, adminCookie, createDirectory, upload, archive }) => {
+      let directory = await createDirectory('Deleted Member')
+      let created = await upload(
+        directory.slug,
+        'gone.md',
+        'text/markdown',
+        '# Gone\n',
+      )
+      let deleted = await fetch(`${base}/api/admin/files/${created.id}`, {
+        method: 'DELETE',
+        headers: { cookie: adminCookie },
+      })
+      assert.equal(deleted.status, 204)
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      assert.deepEqual(
+        parseStoredZip(Buffer.from(await response.arrayBuffer())),
+        [],
+      )
+    },
+  )
+})
+
+test('a member whose only live version is deleted is omitted from the archive', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive, store }) => {
+      let directory = await createDirectory('Deleted Version')
+      let created = await upload(
+        directory.slug,
+        'only.txt',
+        'text/plain',
+        'body\n',
+      )
+      let deleted = store.deleteVersion(
+        created.id,
+        1,
+        new Date().toISOString(),
+      )
+      assert.ok(deleted)
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      assert.deepEqual(
+        parseStoredZip(Buffer.from(await response.arrayBuffer())),
+        [],
+      )
+    },
+  )
+})
+
+test('archive accepts view, edit and admin credentials and rejects missing or unknown keys', async () => {
+  await withArchiveServer(
+    async ({ base, adminCookie, createDirectory, upload }) => {
+      let directory = await createDirectory('Auth Matrix')
+      await upload(directory.slug, 'note.md', 'text/markdown', 'hi\n')
+      let status = async (
+        url: string,
+        headers: Record<string, string> = {},
+      ) => {
+        let response = await fetch(url, { headers })
+        await response.arrayBuffer()
+        return response.status
+      }
+      let url = `${base}/d/${directory.slug}/archive`
+      assert.equal(await status(url), 401)
+      assert.equal(
+        await status(
+          `${url}?key=${encodeURIComponent('v_not_a_real_key_123')}`,
+        ),
+        404,
+      )
+      assert.equal(
+        await status(`${url}?key=${encodeURIComponent(directory.view_key)}`),
+        200,
+      )
+      assert.equal(
+        await status(`${url}?key=${encodeURIComponent(directory.edit_key)}`),
+        200,
+      )
+      assert.equal(await status(url, { cookie: adminCookie }), 200)
+      assert.equal(
+        await status(url, { authorization: `Bearer ${directory.view_key}` }),
+        200,
+      )
+      assert.equal(
+        await status(url, { authorization: `Bearer ${directory.edit_key}` }),
+        200,
+      )
+      assert.equal(
+        await status(url, {
+          authorization: 'Bearer v_wrong_bearer_key_123',
+        }),
+        401,
+      )
+    },
+  )
+})
+
+test('HEAD returns the same archive headers as GET without a body', async () => {
+  await withArchiveServer(async ({ createDirectory, upload, archive }) => {
+    let directory = await createDirectory('Head Archive')
+    await upload(directory.slug, 'note.md', 'text/markdown', 'hi\n')
+    let get = await archive(directory.slug, directory.view_key)
+    let head = await archive(directory.slug, directory.view_key, {
+      method: 'HEAD',
+    })
+    assert.equal(get.status, 200)
+    assert.equal(head.status, 200)
+    for (let header of [
+      'content-type',
+      'content-disposition',
+      'cache-control',
+    ]) {
+      assert.equal(head.headers.get(header), get.headers.get(header))
+    }
+    assert.equal(head.headers.get('content-type'), 'application/zip')
+    assert.equal(
+      head.headers.get('content-disposition'),
+      `attachment; filename="${directory.slug}.zip"`,
+    )
+    assert.equal((await head.arrayBuffer()).byteLength, 0)
+    assert.ok((await get.arrayBuffer()).byteLength > 22)
+  })
+})
+
+test('archive headers cannot be injected by a filename or directory slug', async () => {
+  await withArchiveServer(async ({ createDirectory, upload, archive }) => {
+    let directory = await createDirectory('Header "\r\nX-Injected: yes')
+    assert.match(directory.slug, /^[A-Za-z0-9_-]+$/)
+    await upload(
+      directory.slug,
+      'evil"\r\nX-Injected: yes.md',
+      'text/plain',
+      'body\n',
+    )
+    let response = await archive(directory.slug, directory.view_key)
+    assert.equal(response.status, 200)
+    let disposition = response.headers.get('content-disposition') ?? ''
+    assert.equal(disposition, `attachment; filename="${directory.slug}.zip"`)
+    assert.doesNotMatch(disposition, /[\r\n]/)
+    assert.equal(response.headers.get('x-injected'), null)
+    let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+    assert.equal(entries.length, 1)
+    assert.doesNotMatch(entries[0].name, /[\r\n]/)
+  })
 })
 
 test('two members with the same filename get distinct entries', async () => {
