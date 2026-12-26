@@ -637,3 +637,26 @@ test('a failed import leaves no directory, rows, blobs or temp files', async () 
     await server.close()
   }
 })
+
+test('admin page wires the zip chooser and folder import controls', async () => {
+  let server = await startServer()
+  try {
+    let page = await fetch(`${server.base}/admin`, {
+      headers: { cookie: server.cookie },
+    })
+    assert.equal(page.status, 200)
+    let html = await page.text()
+    assert.match(html, /id="zipChooser"/)
+    assert.match(html, /Share as a zip/)
+    assert.match(html, /Unpack into a folder/)
+    assert.match(html, /webkitdirectory/)
+    assert.match(html, /webkitGetAsEntry/)
+    assert.match(html, /readEntries/)
+    assert.match(html, /X-Directory/)
+    assert.match(html, /X-Name/)
+    assert.match(html, /function walkDirectoryEntry/)
+    assert.match(html, /function uploadFolder/)
+  } finally {
+    await server.close()
+  }
+})

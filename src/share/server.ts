@@ -1216,8 +1216,10 @@ function adminAppHtml(brand: string): string {
     </header>
     <main>
       <div id="drop" class="drop">
-        Drop one or more files here, or <label for="file"><u>choose files</u></label>
+        Drop one or more files here (or a folder), or <label for="file"><u>choose files</u></label>
+        or <label for="folder"><u>choose a folder</u></label>
         <input id="file" type="file" multiple hidden>
+        <input id="folder" type="file" webkitdirectory multiple hidden>
         <div id="progress" class="progress"></div>
       </div>
       <div id="uploadTarget" class="upload-target" hidden>
@@ -1324,6 +1326,7 @@ function adminAppHtml(brand: string): string {
       (function () {
         var drop = document.querySelector('#drop')
         var input = document.querySelector('#file')
+        var folderInput = document.querySelector('#folder')
         var zipChooser = document.querySelector('#zipChooser')
         var zipChooserInfo = document.querySelector('#zipChooserInfo')
         var zipChooserShare = document.querySelector('#zipChooserShare')
@@ -1885,14 +1888,15 @@ function adminAppHtml(brand: string): string {
         // One request, reported through callbacks so the single-file panel and
         // the multi-file queue share it.
         function sendUpload(file, meta, handlers) {
+          var sourceName = meta.filename || file.name
           var xhr = new XMLHttpRequest()
           xhr.open('POST', '/api/admin/files')
           xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
-          xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name))
+          xhr.setRequestHeader('X-Filename', encodeURIComponent(sourceName))
           if (meta.title) xhr.setRequestHeader('X-Title', encodeURIComponent(meta.title))
           // An untouched slug means "infer from the filename", which also lets the
           // server add -2, -3 on a collision. A typed slug is sent as-is.
-          var slug = meta.slug && meta.slug !== inferSlug(file.name) ? meta.slug : ''
+          var slug = meta.slug && meta.slug !== inferSlug(sourceName) ? meta.slug : ''
           if (slug) xhr.setRequestHeader('X-Slug', encodeURIComponent(slug))
           if (meta.directory) {
             // A directory member shares the directory's keys; there is no
@@ -2200,11 +2204,212 @@ function adminAppHtml(brand: string): string {
           })
         }
 
+        function isJunkFolderPath(relativePath) {
+          var parts = relativePath.split('/')
+          for (var index = 0; index < parts.length; index++) {
+            if (parts[index] === '__MACOSX') return true
+          }
+          return parts[parts.length - 1] === '.DS_Store'
+        }
+
+        function readAllDirectoryEntries(reader) {
+          return new Promise(function (resolve, reject) {
+            var all = []
+            function readNext() {
+              reader.readEntries(function (batch) {
+                if (!batch.length) {
+                  resolve(all)
+                  return
+                }
+                for (var index = 0; index < batch.length; index++) {
+                  all.push(batch[index])
+                }
+                readNext()
+              }, reject)
+            }
+            readNext()
+          })
+        }
+
+        function fileFromEntry(entry) {
+          return new Promise(function (resolve, reject) {
+            entry.file(resolve, reject)
+          })
+        }
+
+        async function walkDirectoryEntry(directoryEntry, basePath, result) {
+          var reader = directoryEntry.createReader()
+          var children = await readAllDirectoryEntries(reader)
+          for (var index = 0; index < children.length; index++) {
+            var child = children[index]
+            var childPath = basePath ? basePath + '/' + child.name : child.name
+            if (child.isDirectory) {
+              if (child.name === '__MACOSX') {
+                result.skipped.push(childPath + '/')
+                continue
+              }
+              try {
+                await walkDirectoryEntry(child, childPath, result)
+              } catch (error) {
+                result.errors.push({
+                  path: childPath,
+                  message: String(error && error.message || error),
+                })
+              }
+              continue
+            }
+            if (!child.isFile) continue
+            if (child.name === '.DS_Store') {
+              result.skipped.push(childPath)
+              continue
+            }
+            try {
+              var file = await fileFromEntry(child)
+              result.files.push({ file: file, path: childPath })
+            } catch (error) {
+              result.errors.push({
+                path: childPath,
+                message: String(error && error.message || error),
+              })
+            }
+          }
+        }
+
+        function createDirectoryForImport(name) {
+          return fetch('/api/admin/directories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: name }),
+          }).then(function (response) {
+            return response.json().then(function (data) {
+              if (!response.ok) {
+                throw new Error(data.error || ('HTTP ' + response.status))
+              }
+              return data
+            })
+          })
+        }
+
+        async function uploadFolder(
+          folderName,
+          files,
+          skipped,
+          errors,
+          targetDirectory,
+        ) {
+          if (!files.length) {
+            addMessage(
+              'Folder "' + folderName +
+              '" is empty (or contains only ignored files) — nothing imported.',
+              true,
+            )
+            for (var e = 0; e < errors.length; e++) {
+              addMessage(
+                'Could not read ' + errors[e].path + ' (' + errors[e].message + ')',
+                true,
+              )
+            }
+            for (var s = 0; s < skipped.length; s++) {
+              addMessage('Skipped ' + skipped[s])
+            }
+            return
+          }
+          var directory = targetDirectory ? { slug: targetDirectory } : null
+          if (!directory) {
+            progress.textContent = 'Creating directory "' + folderName + '"...'
+            try {
+              directory = await createDirectoryForImport(folderName)
+            } catch (error) {
+              progress.textContent = ''
+              addMessage(
+                'Folder "' + folderName + '" failed (' +
+                (error && error.message || error) + ')',
+                true,
+              )
+              return
+            }
+          }
+          var total = files.length
+          var results = []
+          for (var index = 0; index < total; index++) {
+            var item = files[index]
+            var label = 'Importing folder "' + folderName + '" — ' +
+              (index + 1) + ' of ' + total + ': ' + item.path
+            progress.textContent = label
+            var outcome = await new Promise(function (resolve) {
+              sendUpload(item.file, {
+                directory: directory.slug,
+                filename: item.path,
+              }, {
+                onProgress: function (percent) {
+                  progress.textContent = label + ' — ' + percent + '%'
+                },
+                onResult: function (result) {
+                  resolve(result)
+                },
+              })
+            })
+            results.push({
+              name: item.path,
+              result: outcome.result,
+              error: outcome.error,
+            })
+          }
+          progress.textContent = ''
+          if (!targetDirectory) {
+            addLinkLine(
+              'Directory link: ',
+              directory.share_url,
+              directory.share_url,
+            )
+            addLinkLine(
+              'Admin page: ',
+              '/admin/directories/' + directory.id,
+              '/admin/directories/' + directory.id,
+            )
+          }
+          var imported = 0
+          for (var i = 0; i < results.length; i++) {
+            if (!results[i].error) imported++
+          }
+          addMessage(
+            'Folder "' + folderName + '": imported ' + imported + ' of ' +
+            total + ' file' + (total === 1 ? '' : 's') +
+            (targetDirectory
+              ? ' into /' + targetDirectory
+              : ' into /' + directory.slug),
+          )
+          for (var j = 0; j < results.length; j++) {
+            if (results[j].error) {
+              addMessage(
+                results[j].name + ' failed (' + results[j].error + ')',
+                true,
+              )
+            } else {
+              addMessage(
+                results[j].name + ' -> /' + directory.slug + '/' +
+                results[j].result.slug,
+              )
+            }
+          }
+          for (var k = 0; k < skipped.length; k++) {
+            addMessage('Skipped ' + skipped[k])
+          }
+          for (var m = 0; m < errors.length; m++) {
+            addMessage(
+              'Could not read ' + errors[m].path + ' (' + errors[m].message + ')',
+              true,
+            )
+          }
+          await load().catch(showLoadError)
+        }
+
         // Several files: no panel (a shared title makes no sense, and the slug
         // must stay inferred so the server can add -2, -3), and one at a time
         // because each upload is a streamed write of up to --max-upload.
         var batchActive = false
         var chooseBusy = false
+        var dropBusy = false
         function uploadBatch(files, keepLinks) {
           var total = files.length
           var results = []
@@ -2304,6 +2509,95 @@ function adminAppHtml(brand: string): string {
           }
         }
 
+        function collectDropped(event) {
+          var transfer = event.dataTransfer
+          var folders = []
+          var files = []
+          var fileEntries = []
+          if (transfer && transfer.items && transfer.items.length) {
+            for (var index = 0; index < transfer.items.length; index++) {
+              var item = transfer.items[index]
+              if (item.kind !== 'file') continue
+              var entry = null
+              try {
+                if (typeof item.webkitGetAsEntry === 'function') {
+                  entry = item.webkitGetAsEntry()
+                }
+              } catch (error) {
+                entry = null
+              }
+              if (entry && entry.isDirectory) {
+                folders.push(entry)
+                continue
+              }
+              if (entry && entry.isFile) {
+                fileEntries.push(entry)
+                continue
+              }
+              var file = item.getAsFile ? item.getAsFile() : null
+              if (file) files.push(file)
+            }
+          } else if (transfer && transfer.files) {
+            for (var fileIndex = 0; fileIndex < transfer.files.length; fileIndex++) {
+              files.push(transfer.files[fileIndex])
+            }
+          }
+          return { folders: folders, files: files, fileEntries: fileEntries }
+        }
+
+        async function handleDropped(collected) {
+          if (dropBusy || chooseBusy || batchActive) return
+          if (!collected.folders.length && !collected.files.length &&
+              !collected.fileEntries.length) return
+          dropBusy = true
+          try {
+            var hadFolders = collected.folders.length > 0
+            if (hadFolders) {
+              links.replaceChildren()
+              for (var index = 0; index < collected.folders.length; index++) {
+                var folderEntry = collected.folders[index]
+                var folderName = folderEntry.name || 'folder'
+                var walkResult = { files: [], skipped: [], errors: [] }
+                try {
+                  await walkDirectoryEntry(folderEntry, '', walkResult)
+                } catch (error) {
+                  walkResult.errors.push({
+                    path: folderName,
+                    message: String(error && error.message || error),
+                  })
+                }
+                await uploadFolder(
+                  folderName,
+                  walkResult.files,
+                  walkResult.skipped,
+                  walkResult.errors,
+                  uploadDirectory || null,
+                )
+              }
+            }
+            var files = collected.files.slice()
+            for (var entryIndex = 0; entryIndex < collected.fileEntries.length; entryIndex++) {
+              try {
+                files.push(await fileFromEntry(collected.fileEntries[entryIndex]))
+              } catch (error) {
+                addMessage(
+                  'Could not read dropped file (' +
+                  String(error && error.message || error) + ')',
+                  true,
+                )
+              }
+            }
+            if (files.length) {
+              await chooseFiles(files, { keepLinks: hadFolders })
+              if (hadFolders) {
+                addMessage('Folders were imported before the files in this drop.')
+              }
+            }
+          } finally {
+            dropBusy = false
+          }
+        }
+
         document.querySelector('#uploadStart').addEventListener('click', uploadPending)
         document.querySelector('#uploadCancel').addEventListener('click', function () {
           pending = null
@@ -2320,7 +2614,8 @@ function adminAppHtml(brand: string): string {
         drop.addEventListener('drop', function (event) {
           event.preventDefault()
           drop.classList.remove('over')
-          chooseFiles(event.dataTransfer.files).catch(function (error) {
+          var collected = collectDropped(event)
+          handleDropped(collected).catch(function (error) {
             addMessage(
               'Drop failed (' + (error && error.message || error) + ')',
               true,
@@ -2334,6 +2629,57 @@ function adminAppHtml(brand: string): string {
               true,
             )
           })
+        })
+        folderInput.addEventListener('change', function () {
+          var list = Array.prototype.slice.call(folderInput.files || [])
+          folderInput.value = ''
+          if (!list.length) {
+            addMessage('No files were found in the selected folder.', true)
+            return
+          }
+          var files = []
+          var skipped = []
+          var rootName = ''
+          for (var index = 0; index < list.length; index++) {
+            var file = list[index]
+            var relative = file.webkitRelativePath || file.name
+            var parts = relative.split('/')
+            if (parts.length > 1) {
+              if (!rootName) rootName = parts.shift()
+              else parts.shift()
+              relative = parts.join('/')
+            }
+            if (isJunkFolderPath(relative)) {
+              skipped.push(relative)
+              continue
+            }
+            files.push({ file: file, path: relative })
+          }
+          if (!rootName) rootName = 'folder'
+          if (!files.length) {
+            addMessage(
+              'Folder "' + rootName +
+              '" is empty (or contains only ignored files) — nothing imported.',
+              true,
+            )
+            for (var j = 0; j < skipped.length; j++) {
+              addMessage('Skipped ' + skipped[j])
+            }
+            return
+          }
+          if (dropBusy || chooseBusy || batchActive) return
+          dropBusy = true
+          uploadFolder(rootName, files, skipped, [], uploadDirectory || null)
+            .catch(function (error) {
+              addMessage(
+                'Folder import failed (' +
+                (error && error.message || error) + ')',
+                true,
+              )
+            })
+            .then(function () {
+              dropBusy = false
+            })
         })
         var mainNode = document.querySelector('main')
         mainNode.addEventListener('click', function (event) {
