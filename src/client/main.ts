@@ -1358,9 +1358,19 @@ function renderUnsupported(
   let link = document.createElement('a')
   link.className = 'file-open'
   link.href = rawUrl(relativePath)
-  link.target = '_blank'
-  link.rel = 'noreferrer'
-  link.textContent = 'Open ↗'
+  // In share mode this card is only rendered for the `download` viewer,
+  // whose raw response is always Content-Disposition: attachment. The folder
+  // viewer's /raw sends no attachment header, so unsupported files there keep
+  // the new-tab open affordance.
+  if (pageMode === 'files') {
+    link.download = name.slice(name.lastIndexOf('/') + 1)
+    link.rel = 'noreferrer'
+    link.textContent = 'Download'
+  } else {
+    link.target = '_blank'
+    link.rel = 'noreferrer'
+    link.textContent = 'Open ↗'
+  }
 
   card.append(icon, title, meta, link)
   wrap.append(card)
@@ -1725,9 +1735,11 @@ function renderArchive(file: SharedFile, share_key: string | null) {
   let link = document.createElement('a')
   link.className = 'file-open'
   link.href = file.raw_url
-  link.target = '_blank'
+  link.download = (file.filename || file.slug || 'archive')
+    .split('/')
+    .pop() || 'archive.zip'
   link.rel = 'noreferrer'
-  link.textContent = 'Open ↗'
+  link.textContent = 'Download'
 
   let panel = document.createElement('div')
   panel.id = 'archiveEntryList'
