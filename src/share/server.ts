@@ -1059,8 +1059,9 @@ function adminPage(brand: string, body: string): string {
   .upload-target[hidden] { display: none; }
   .upload-target label { margin-bottom: 0; white-space: nowrap; }
   .dir-list { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
-  .dir-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); }
-  .dir-list .grow { flex: 1 1 auto; }
+  .dir-list li { display: flex; flex-wrap: nowrap; align-items: center; gap: .5rem; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); }
+  .dir-list .grow { flex: 1 1 auto; min-width: 0; }
+  .dir-actions { display: inline-flex; align-items: center; gap: .4rem; flex: 0 0 auto; white-space: nowrap; }
   .dir-list .dir-title { font-weight: 500; }
   .dir-list .dir-slug { color: var(--muted); font-size: .8rem; }
   .dir-links { margin: .5rem 0; font-size: .9rem; word-break: break-all; }
@@ -1159,14 +1160,26 @@ function adminAppHtml(brand: string): string {
         </div>
         <p id="dirError" class="error"></p>
         <h2>Directories</h2>
-        <ul id="directories" class="dir-list"></ul>
+        <div class="filter-row">
+          <input id="dirFilter" type="search" placeholder="Filter by title or slug" autocomplete="off">
+          <span id="dirFilterCount" class="muted"></span>
+        </div>
+        <div class="table-wrap">
+          <ul id="directories" class="dir-list"></ul>
+        </div>
+        <div id="dirPager" class="pager">
+          <button id="prevDirPage" type="button" class="button neutral">Previous</button>
+          <span id="dirPageInfo" class="muted"></span>
+          <button id="nextDirPage" type="button" class="button neutral">Next</button>
+        </div>
         <h2>Files</h2>
         <div class="filter-row">
           <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
           <span id="filterCount" class="muted"></span>
           <label class="page-size">Per page
             <select id="pageSize">
-              <option value="25" selected>25</option>
+              <option value="10" selected>10</option>
+              <option value="20">20</option>
               <option value="50">50</option>
               <option value="100">100</option>
               <option value="200">200</option>
@@ -1210,6 +1223,11 @@ function adminAppHtml(brand: string): string {
         var nextPageBtn = document.querySelector('#nextPage')
         var pageSizeSelect = document.querySelector('#pageSize')
         var pageInfo = document.querySelector('#pageInfo')
+        var dirFilter = document.querySelector('#dirFilter')
+        var dirFilterCount = document.querySelector('#dirFilterCount')
+        var dirPrevPageBtn = document.querySelector('#prevDirPage')
+        var dirNextPageBtn = document.querySelector('#nextDirPage')
+        var dirPageInfo = document.querySelector('#dirPageInfo')
         var keyBox = document.querySelector('#keyBox')
         var keyValue = document.querySelector('#adminKeyValue')
         var revealKey = document.querySelector('#revealKey')
@@ -1236,8 +1254,8 @@ function adminAppHtml(brand: string): string {
         var loadedKey = null
         var revealed = false
         var FILE_PAGE_SIZE_KEY = 'md-live-viewer:admin-page-size'
-        var FILE_PAGE_SIZES = [25, 50, 100, 200]
-        var FILE_PAGE_SIZE = 25
+        var FILE_PAGE_SIZES = [10, 20, 50, 100, 200]
+        var FILE_PAGE_SIZE = 10
         function readFilePageSize() {
           try {
             var stored = Number(localStorage.getItem(FILE_PAGE_SIZE_KEY))
@@ -1252,6 +1270,12 @@ function adminAppHtml(brand: string): string {
         var fileTotal = 0
         var fileRequest = 0
         var filterTimer = null
+        var dirQuery = ''
+        var dirOffset = 0
+        var dirLimit = fileLimit
+        var dirTotal = 0
+        var dirRequest = 0
+        var dirFilterTimer = null
         function paintKey() {
           if (!loadedKey) {
             keyValue.textContent = '\u2022'.repeat(16)
@@ -1435,13 +1459,18 @@ function adminAppHtml(brand: string): string {
           var next = Number(pageSizeSelect.value)
           if (FILE_PAGE_SIZES.indexOf(next) === -1) return
           fileLimit = next
+          dirLimit = next
           try { localStorage.setItem(FILE_PAGE_SIZE_KEY, String(next)) } catch (error) {}
           fileOffset = 0
+          dirOffset = 0
           loadFiles(0).catch(showLoadError)
+          if (!directoryPageId) loadDirectories(0).catch(showLoadError)
         })
         function renderDirectories(list) {
           if (!list.length) {
-            directoriesList.innerHTML = '<li class="muted">No directories yet.</li>'
+            directoriesList.innerHTML = '<li class="muted">' +
+              (dirQuery ? 'No matching directories' : 'No directories yet.') +
+              '</li>'
             return
           }
           directoriesList.innerHTML = list.map(function (item) {
@@ -1453,11 +1482,39 @@ function adminAppHtml(brand: string): string {
                 '<span class="dir-title">' + escapeText(item.title) + '</span></a> ' +
                 '<span class="dir-slug">/' + escapeText(item.slug) + ' \u00b7 ' +
                 item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span></span>' +
+              '<span class="dir-actions">' +
               '<a class="button neutral" href="' + escapeText(viewUrl) + '" target="_blank" rel="noreferrer" title="Open with the view key (read-only)">View</a>' +
               '<a class="button" href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer" title="Open with the edit key (write access)">Edit</a>' +
               '<button type="button" class="button" data-copy="' + escapeText(item.share_url) + '">Copy link</button>' +
+              '</span>' +
               '</li>'
           }).join('')
+        }
+        function renderDirSummary(data) {
+          dirLimit = data.limit
+          dirTotal = data.total
+          var shown = data.directories.length
+          if (data.total === 0) {
+            dirFilterCount.textContent = '0 directories'
+          } else if (shown === 0) {
+            dirFilterCount.textContent = 'showing 0 of ' + data.total.toLocaleString()
+          } else {
+            var start = data.offset + 1
+            var end = data.offset + shown
+            dirFilterCount.textContent = 'showing ' +
+              start.toLocaleString() + '\u2013' +
+              end.toLocaleString() + ' of ' + data.total.toLocaleString()
+          }
+          dirPrevPageBtn.disabled = data.offset <= 0
+          dirNextPageBtn.disabled = data.offset + data.limit >= data.total
+          if (data.total === 0) {
+            dirPageInfo.textContent = ''
+          } else {
+            var page = Math.floor(data.offset / data.limit) + 1
+            var pages = Math.ceil(data.total / data.limit)
+            dirPageInfo.textContent = 'Page ' + page.toLocaleString() +
+              ' of ' + pages.toLocaleString()
+          }
         }
         function populateUploadTarget(list) {
           if (!directoryPageId) {
@@ -1499,20 +1556,69 @@ function adminAppHtml(brand: string): string {
               ? '<p>Archive: <a href="/d/' + encodeURIComponent(current.slug) + '/archive" download="' + escapeText(current.slug) + '.zip">Download .zip</a></p>'
               : '')
         }
-        function loadDirectories() {
-          return fetch('/api/admin/directories?limit=200')
+        function loadDirectories(offset) {
+          var targetOffset = typeof offset === 'number' ? offset : dirOffset
+          var requestId = ++dirRequest
+          var params = new URLSearchParams()
+          params.set('limit', String(dirLimit))
+          params.set('offset', String(targetOffset))
+          if (dirQuery) params.set('q', dirQuery)
+          return fetch('/api/admin/directories?' + params.toString())
             .then(function (response) {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
             .then(function (data) {
-              var list = data.directories
-              directories = list
-              renderDirectories(list)
-              populateUploadTarget(list)
+              if (requestId !== dirRequest) return
+              if (data.directories.length === 0 && data.total > 0 && targetOffset > 0) {
+                var lastOffset = Math.floor((data.total - 1) / data.limit) * data.limit
+                if (lastOffset !== targetOffset) return loadDirectories(lastOffset)
+              }
+              dirOffset = targetOffset
+              directories = data.directories
+              renderDirectories(data.directories)
+              renderDirSummary(data)
+              populateUploadTarget(data.directories)
               if (directoryPageId) renderDirectoryView()
             })
         }
+        function loadDirectoryForPage(id) {
+          function fetchPage(offset) {
+            return fetch('/api/admin/directories?limit=200&offset=' + offset)
+              .then(function (response) {
+                if (!response.ok) throw new Error('HTTP ' + response.status)
+                return response.json()
+              })
+              .then(function (data) {
+                var current = null
+                for (var i = 0; i < data.directories.length; i++) {
+                  if (data.directories[i].id === id) current = data.directories[i]
+                }
+                if (current) return current
+                var nextOffset = offset + data.directories.length
+                if (data.directories.length === 0 || nextOffset >= data.total) return null
+                return fetchPage(nextOffset)
+              })
+          }
+          return fetchPage(0)
+        }
+        dirFilter.addEventListener('input', function () {
+          if (dirFilterTimer) clearTimeout(dirFilterTimer)
+          dirFilterTimer = setTimeout(function () {
+            dirFilterTimer = null
+            dirQuery = dirFilter.value.trim()
+            dirOffset = 0
+            loadDirectories(0).catch(showLoadError)
+          }, 250)
+        })
+        dirPrevPageBtn.addEventListener('click', function () {
+          if (dirOffset <= 0) return
+          loadDirectories(Math.max(0, dirOffset - dirLimit)).catch(showLoadError)
+        })
+        dirNextPageBtn.addEventListener('click', function () {
+          if (dirOffset + dirLimit >= dirTotal) return
+          loadDirectories(dirOffset + dirLimit).catch(showLoadError)
+        })
         function renderDirectoryFiles(list) {
           if (!list.length) {
             directoryFiles.innerHTML = '<tr><td colspan="5">No files in this directory yet.</td></tr>'
@@ -1555,8 +1661,16 @@ function adminAppHtml(brand: string): string {
             })
         }
         function load() {
-          return loadDirectories().then(function () {
-            return directoryPageId ? loadDirectoryFiles() : loadFiles(fileOffset)
+          if (directoryPageId) {
+            return loadDirectoryForPage(directoryPageId).then(function (current) {
+              directories = current ? [current] : []
+              populateUploadTarget(directories)
+              renderDirectoryView()
+              return loadDirectoryFiles()
+            })
+          }
+          return loadDirectories(dirOffset).then(function () {
+            return loadFiles(fileOffset)
           })
         }
         dirTitle.addEventListener('input', function () {
