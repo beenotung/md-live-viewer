@@ -2557,6 +2557,30 @@ function showKeyPrompt() {
   input.focus()
 }
 
+/** Show the title only when it differs from the filename stem. */
+function fileDisplayName(file: {
+  title?: string
+  filename: string
+  slug: string
+}): { name: string; title: string; showTitle: boolean } {
+  let baseName = file.filename.replace(/\.[^.]+$/, '')
+  let title = file.title?.trim() ?? ''
+  let showTitle = Boolean(title) && title !== baseName
+  let name = showTitle ? title : file.filename || file.slug
+  return { name, title, showTitle }
+}
+
+function fileDocumentTitle(options: {
+  file: SharedFile
+  showingOld: boolean
+  brand: string
+}): string {
+  let label = fileDisplayName(options.file).name
+  return options.showingOld
+    ? `${label} (v${options.file.version}) - ${options.brand}`
+    : `${label} - ${options.brand}`
+}
+
 /**
  * Header breadcrumb for directory members; loose files keep the plain title.
  * Only the directory name navigates, so `#currentPath` clicks still reach the
@@ -2569,7 +2593,12 @@ function renderFileHeader(options: {
   title?: string
 }) {
   let { file, showingOld, share_key } = options
-  let fileTitle = options.title ?? file.title
+  let activeTitle = options.title ?? file.title
+  let fileTitle = fileDisplayName({
+    title: activeTitle,
+    filename: file.filename,
+    slug: file.slug,
+  }).name
   let label = showingOld ? `${fileTitle} · v${file.version}` : fileTitle
   if (!file.directory_slug) {
     currentPath.textContent = label
@@ -2676,7 +2705,11 @@ function startInlineRename(options: {
         return showToast(`Rename failed (${response.status})`)
       }
       file.title = title
-      document.title = `${title} - ${brandNode.textContent ?? 'md-share'}`
+      document.title = fileDocumentTitle({
+        file,
+        showingOld: options.showingOld,
+        brand: brandNode.textContent ?? 'md-share',
+      })
       showToast('Renamed')
     } catch {
       showTitle(file.title)
@@ -3937,20 +3970,19 @@ function directoryFileLines(entry: SharedDirectoryFile): {
   meta: string
   hoverTitle: string
 } {
-  let baseName = entry.filename.replace(/\.[^.]+$/, '')
-  let title = entry.title?.trim() ?? ''
-  let showTitle = Boolean(title) && title !== baseName
-  let name = showTitle ? title : entry.filename || entry.slug
+  let display = fileDisplayName(entry)
   let meta = (
-    showTitle
+    display.showTitle
       ? [entry.filename, formatBytes(entry.size), `v${entry.version}`]
       : [formatBytes(entry.size), `v${entry.version}`]
   )
     .filter(Boolean)
     .join(' · ')
   let hoverTitle =
-    showTitle && entry.filename ? `${title} (${entry.filename})` : name
-  return { name, meta, hoverTitle }
+    display.showTitle && entry.filename
+      ? `${display.title} (${entry.filename})`
+      : display.name
+  return { name: display.name, meta, hoverTitle }
 }
 
 function renderDirectoryList(directory: SharedDirectory): HTMLElement {
@@ -4255,9 +4287,7 @@ async function bootFiles(config: ServerConfig) {
   let showingOld = file.is_current === false
   renderFileHeader({ file, showingOld, share_key })
   currentPath.removeAttribute('title')
-  document.title = showingOld
-    ? `${file.title} (v${file.version}) - ${brand}`
-    : `${file.title} - ${brand}`
+  document.title = fileDocumentTitle({ file, showingOld, brand })
   // Copying: a keyed page copies its key; an admin page offers to issue one.
   setupCopyLink(file, share_key)
   setupForgetKey(file)
