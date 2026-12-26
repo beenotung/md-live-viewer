@@ -852,6 +852,89 @@
       #content a.file-open:hover {
         background: var(--accent-soft);
       }
+      /* Zip archive listing: entries grouped by folder, each downloadable. */
+      #content .archive-view {
+        display: flex;
+        flex-direction: column;
+        gap: 1rem;
+      }
+      #content .archive-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      #content .archive-title {
+        font-size: 1.25rem;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      #content .archive-meta {
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      #content .archive-empty {
+        color: var(--muted);
+      }
+      #content .archive-list,
+      #content .archive-entries {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+      #content .archive-list {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+      #content .archive-folder {
+        color: var(--muted);
+        font-size: 0.8rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        overflow-wrap: anywhere;
+      }
+      #content .archive-entries {
+        display: flex;
+        flex-direction: column;
+        gap: 0.35rem;
+        margin-top: 0.35rem;
+      }
+      #content .archive-entry {
+        display: flex;
+        align-items: baseline;
+        gap: 0.75rem;
+        padding: 0.55rem 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.45rem;
+        background: var(--panel);
+      }
+      #content .archive-path {
+        flex: 1;
+        min-width: 0;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      #content .archive-size {
+        flex: none;
+        color: var(--muted);
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
+      #content a.archive-download {
+        flex: none;
+        padding: 0.2rem 0.6rem;
+        border: 1px solid var(--border);
+        border-radius: 0.35rem;
+        color: var(--accent);
+        font-size: 0.8rem;
+        text-decoration: none;
+      }
+      #content a.archive-download:hover {
+        background: var(--accent-soft);
+        border-color: var(--accent);
+      }
       /* Non-Markdown text/code files are shown verbatim, not parsed. */
       #content pre.plain-text {
         white-space: pre;

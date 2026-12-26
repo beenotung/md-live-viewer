@@ -1301,8 +1301,19 @@ const FILE_KIND: Record<string, string> = {
   psd: 'Photoshop', ai: 'Illustrator', db: 'Database', sqlite: 'Database',
 }
 
+type SharedArchiveEntry = {
+  path: string
+  size: number
+  compressedSize: number
+}
+
 /** Card for a file the viewer cannot display (Office files, archives, ...). */
-function renderUnsupported(relativePath: string, size?: number, displayName?: string) {
+function renderUnsupported(
+  relativePath: string,
+  size?: number,
+  displayName?: string,
+  reason?: string,
+) {
   let name = displayName || relativePath.slice(relativePath.lastIndexOf('/') + 1)
   let ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
 
@@ -1321,7 +1332,11 @@ function renderUnsupported(relativePath: string, size?: number, displayName?: st
 
   let meta = document.createElement('div')
   meta.className = 'file-meta'
-  meta.textContent = [FILE_KIND[ext], typeof size === 'number' ? formatBytes(size) : null, 'preview not supported']
+  meta.textContent = [
+    FILE_KIND[ext],
+    typeof size === 'number' ? formatBytes(size) : null,
+    reason ? `cannot open archive: ${reason}` : 'preview not supported',
+  ]
     .filter(Boolean)
     .join(' · ')
 
@@ -1335,6 +1350,106 @@ function renderUnsupported(relativePath: string, size?: number, displayName?: st
   card.append(icon, title, meta, link)
   wrap.append(card)
   content.replaceChildren(wrap)
+}
+
+function archiveEntryUrl(file: SharedFile, entryPath: string): string {
+  let separator = file.raw_url.includes('?') ? '&' : '?'
+  return `${file.raw_url}${separator}entry=${encodeURIComponent(entryPath)}`
+}
+
+/** List a shared zip's entries grouped by folder, each downloadable. */
+function renderArchive(file: SharedFile) {
+  let entries = file.entries ?? []
+  let view = document.createElement('div')
+  view.className = 'archive-view'
+
+  let head = document.createElement('div')
+  head.className = 'archive-head'
+  let title = document.createElement('div')
+  title.className = 'archive-title'
+  title.textContent = file.filename || file.title
+  let meta = document.createElement('div')
+  meta.className = 'archive-meta'
+  meta.textContent = `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}`
+  if (typeof file.size === 'number') meta.textContent += ` · ${formatBytes(file.size)}`
+  head.append(title, meta)
+  view.append(head)
+
+  if (entries.length === 0) {
+    let empty = document.createElement('p')
+    empty.className = 'archive-empty'
+    empty.textContent = 'This archive has no files.'
+    view.append(empty)
+    content.replaceChildren(view)
+    content.scrollTop = 0
+    return
+  }
+
+  let groups = new Map<string, SharedArchiveEntry[]>()
+  let sorted = [...entries].sort((left, right) =>
+    left.path.localeCompare(right.path),
+  )
+  for (let entry of sorted) {
+    let slash = entry.path.lastIndexOf('/')
+    let folder = slash === -1 ? '' : entry.path.slice(0, slash)
+    let group = groups.get(folder)
+    if (!group) {
+      group = []
+      groups.set(folder, group)
+    }
+    group.push(entry)
+  }
+  let folders = [...groups.keys()].sort((left, right) => {
+    if (left === '') return -1
+    if (right === '') return 1
+    return left.localeCompare(right)
+  })
+
+  let list = document.createElement('ul')
+  list.className = 'archive-list'
+  for (let folder of folders) {
+    let group = groups.get(folder)!
+    let groupItem = document.createElement('li')
+    groupItem.className = 'archive-group'
+    if (folder) {
+      let folderRow = document.createElement('div')
+      folderRow.className = 'archive-folder'
+      folderRow.style.paddingLeft = `${folder.split('/').length * 0.75}rem`
+      folderRow.textContent = `${folder}/`
+      groupItem.append(folderRow)
+    }
+    let items = document.createElement('ul')
+    items.className = 'archive-entries'
+    for (let entry of group) {
+      let item = document.createElement('li')
+      item.className = 'archive-entry'
+      item.dataset.path = entry.path
+
+      let pathText = document.createElement('span')
+      pathText.className = 'archive-path'
+      pathText.textContent = entry.path
+
+      let size = document.createElement('span')
+      size.className = 'archive-size'
+      size.title = `${entry.size} bytes`
+      size.textContent = formatBytes(entry.size)
+
+      let link = document.createElement('a')
+      link.className = 'archive-download'
+      link.href = archiveEntryUrl(file, entry.path)
+      link.download = entry.path.split('/').pop() || entry.path
+      link.rel = 'noreferrer'
+      link.textContent = 'Download'
+
+      item.append(pathText, size, link)
+      items.append(item)
+    }
+    groupItem.append(items)
+    list.append(groupItem)
+  }
+  view.append(list)
+  content.replaceChildren(view)
+  content.scrollTop = 0
 }
 
 /** Point the UI at a file the viewer can't display, then show the card. */
@@ -2352,12 +2467,22 @@ async function fetchConfig(): Promise<ServerConfig> {
 type SharedFile = {
   id: string
   slug: string
-  viewer: 'markdown' | 'text' | 'image' | 'pdf' | 'audio' | 'video' | 'download'
+  viewer:
+    | 'markdown'
+    | 'text'
+    | 'image'
+    | 'pdf'
+    | 'audio'
+    | 'video'
+    | 'archive'
+    | 'download'
   title: string
   filename: string
   mime_type: string
   size: number
   content?: string
+  entries?: SharedArchiveEntry[]
+  archive_error?: string
   raw_url: string
   version: number
   updated_at: string
@@ -3956,6 +4081,7 @@ function renderDirectoryPreview(
     text: 'TXT',
     pdf: 'PDF',
     audio: 'AUDIO',
+    archive: 'ZIP',
   }
   let badge = document.createElement('span')
   badge.className = 'directory-badge'
@@ -4327,8 +4453,19 @@ async function bootFiles(config: ServerConfig) {
     return
   }
 
+  if (file.viewer === 'archive' && file.entries) {
+    printBtn.disabled = true
+    renderArchive(file)
+    return
+  }
+
   printBtn.disabled = true
-  renderUnsupported(file.slug, file.size, file.filename || file.title)
+  renderUnsupported(
+    file.slug,
+    file.size,
+    file.filename || file.title,
+    file.archive_error,
+  )
 }
 
 // ---------------------------------------------------------------------------
