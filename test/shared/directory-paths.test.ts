@@ -53,6 +53,37 @@ test('anything that escapes the directory is rejected', () => {
   }
 })
 
+test('nested member references resolve against the member folder', () => {
+  let image = resolveDirectoryPath('./assets/pic.png', 'notes')
+  assert.deepEqual(image, {
+    ok: true,
+    path: 'notes/assets/pic.png',
+    suffix: '',
+  })
+  assert.equal(
+    directoryRawUrl('docs', image.path, image.suffix),
+    '/d/docs/raw/notes/assets/pic.png',
+  )
+
+  let sibling = resolveDirectoryPath('./other.md', 'notes/day1')
+  assert.deepEqual(sibling, { ok: true, path: 'notes/day1/other.md', suffix: '' })
+  assert.equal(
+    directoryPageUrl('docs', sibling.path, sibling.suffix),
+    '/d/docs/notes-day1-other',
+  )
+
+  // climbing to an upper folder inside the directory still works
+  let parent = resolveDirectoryPath('../shared/pic.png', 'notes/day1')
+  assert.deepEqual(parent, { ok: true, path: 'notes/shared/pic.png', suffix: '' })
+
+  // climbing above the directory root from a nested member is rejected
+  let escape = resolveDirectoryPath('../../secret.md', 'notes')
+  assert.equal(escape.ok, false)
+  for (let value of ['../../../x', '/abs.png', 'https://example.com/x.png']) {
+    assert.equal(resolveDirectoryPath(value, 'notes').ok, false, value)
+  }
+})
+
 test('member slug matches the server filename slug rule', () => {
   assert.equal(memberSlugFromPath('other.md'), 'other')
   assert.equal(memberSlugFromPath('Other File.MD'), 'other-file')

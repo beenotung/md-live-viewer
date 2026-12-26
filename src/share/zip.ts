@@ -142,6 +142,51 @@ export function sanitizeZipEntryName(name: string): string {
   return capZipEntryName(base)
 }
 
+/**
+ * Sanitise a relative path from an untrusted archive without flattening its
+ * folder structure: separators are normalised, leading slashes and drive
+ * letters are dropped, `..` may not climb above the root, and every segment
+ * follows the same Windows-safe and 255-byte rules as a plain entry name.
+ */
+export function sanitizeZipEntryPath(name: string): string {
+  let stack: string[] = []
+  let normalized = name
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/^[a-zA-Z]:/, '')
+  for (let rawSegment of normalized.split('/')) {
+    if (rawSegment === '' || rawSegment === '.') continue
+    if (rawSegment === '..') {
+      stack.pop()
+      continue
+    }
+    let segment = rawSegment.replace(WINDOWS_CONTROL_CHARS, '')
+    segment = replaceInvalidWindowsChars(segment)
+    segment = segment.replace(/[. ]+$/, '')
+    if (segment === '' || segment === '.' || segment === '..') continue
+    let stem = segment.split('.')[0].replace(/[. ]+$/, '')
+    if (WINDOWS_RESERVED_NAME.test(stem)) segment = `_${segment}`
+    stack.push(segment)
+  }
+  if (stack.length === 0) return ''
+  return capZipEntryName(stack.join('/'))
+}
+
+/** Suffix a path already in `used` (case-insensitively), preserving its folder and extension. */
+export function uniqueZipEntryPath(path: string, used: Set<string>): string {
+  let candidate = path
+  let counter = 2
+  while (used.has(candidate.toLowerCase())) {
+    let slash = path.lastIndexOf('/')
+    let folder = slash === -1 ? '' : path.slice(0, slash + 1)
+    let base = path.slice(slash + 1)
+    candidate = capZipEntryName(folder + suffixZipEntryName(base, counter))
+    counter++
+  }
+  used.add(candidate.toLowerCase())
+  return candidate
+}
+
 function dosDateTime(date: Date): { dosTime: number; dosDate: number } {
   let year = Math.min(2107, Math.max(1980, date.getFullYear()))
   let month = date.getMonth() + 1

@@ -5,9 +5,14 @@ export type DirectoryPathResolution =
 /**
  * Resolve a relative reference inside a directory, keeping it from escaping
  * that directory. Absolute paths and schemes are rejected; `..` may step
- * within the directory but never above its root.
+ * within the directory but never above its root. `baseDirectory` is the
+ * folder of the referencing member (e.g. `notes` for `notes/index.md`), so a
+ * nested document's `./assets/img.png` resolves under `notes/`.
  */
-export function resolveDirectoryPath(value: string): DirectoryPathResolution {
+export function resolveDirectoryPath(
+  value: string,
+  baseDirectory = '',
+): DirectoryPathResolution {
   let hash = ''
   let rest = value
   let hashIndex = rest.indexOf('#')
@@ -41,6 +46,16 @@ export function resolveDirectoryPath(value: string): DirectoryPathResolution {
   if (decoded.startsWith('/')) return { ok: false, reason: 'absolute' }
 
   let stack: string[] = []
+  if (baseDirectory) {
+    if (baseDirectory.startsWith('/') || baseDirectory.includes('\\')) {
+      return { ok: false, reason: 'escape' }
+    }
+    for (let segment of baseDirectory.split('/')) {
+      if (segment === '' || segment === '.') continue
+      if (segment === '..') return { ok: false, reason: 'escape' }
+      stack.push(segment)
+    }
+  }
   for (let segment of decoded.split('/')) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') {
