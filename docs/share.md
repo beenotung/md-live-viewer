@@ -36,6 +36,8 @@ admin key: a_x1Y2...
 
 On `/admin`, drop a file on the page (or choose one), set a title or slug if you want, and upload it. The file page then offers a view link and an edit link.
 
+Drop or choose several files at once and each becomes its own file — the title/slug panel is skipped, every slug is inferred (so a collision gets `-2`, `-3`), and every file gets fresh keys. They upload one after another, and the results list each link; a file that fails (`413` too large, a network drop) is reported under its own name and the rest still upload.
+
 The **view key** is the read-only link: whoever has it can read that file and its versions, nothing else. The **edit key** can also upload a new version, retitle, delete the file, delete and restore versions, and rotate either key.
 
 Send the view link to readers. The edit link is a management credential — anyone holding it can replace or delete what you shared — so keep it for a collaborator and never paste it into a chat room or a public channel.
@@ -45,6 +47,8 @@ Send the view link to readers. The edit link is a management credential — anyo
 Title precedence for a markdown upload: the title you type in the form, front matter `title:`, the first `# H1` outside a code fence, the filename without its extension, then the filename itself. Non-markdown uploads skip the middle two, and inline markdown in a derived title is stripped so a heading reads as plain text in the page title.
 
 The slug is inferred from the filename — extension dropped, lower-cased, runs of other characters replaced with `-`, leading and trailing dashes trimmed, capped at 64 characters — and a taken slug gets `-2`, `-3` and so on up to `-50`, then a random suffix. The form pre-fills that inferred slug, so leaving it alone lets the server disambiguate; a slug you type yourself is used as given and collides with `409`. Slugs are 1-64 URL-safe characters (`A-Z`, `a-z`, `0-9`, `_`, `-`), and a file's slug is fixed once it exists — retitling does not change the URL.
+
+A file is addressed by its slug and has no siblings, so relative links and images inside a markdown upload cannot resolve.
 
 ## Replace, restore and delete a file
 

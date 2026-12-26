@@ -57,6 +57,19 @@ export type Instance = {
   root: string
   /** Secret for `POST /api/shutdown`. */
   token: string
+  /** The process that wrote the entry; absent from older registries. */
+  pid?: number
+}
+
+/** A pid is alive unless the OS says it is gone (ESRCH). A reused pid still
+ *  counts as alive: the port check decides which process actually serves it. */
+function isProcessAlive(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
 }
 
 export async function scanInstances(): Promise<Instance[]> {
@@ -68,17 +81,31 @@ export async function scanInstances(): Promise<Instance[]> {
     line = line.trim()
     if (!line) continue
 
-    let instance = JSON.parse(line) as Instance
+    let instance: Instance
+    try {
+      instance = JSON.parse(line) as Instance
+    } catch {
+      // An append interrupted by a crash leaves a torn line. Ignore it rather
+      // than refuse to start: the file is append-only from several processes,
+      // so rewriting it here could drop a concurrent viewer's entry.
+      continue
+    }
 
     // skip invalid lines
     if (!instance.status || !instance.port || !instance.root) continue
     // an entry written before the token existed has no field.
     if (typeof instance.token !== 'string') instance.token = ''
+    // an entry written before the pid existed has no field; the port check
+    // remains the authority on liveness for it.
+    let alive =
+      instance.status !== 'running' ||
+      typeof instance.pid !== 'number' ||
+      isProcessAlive(instance.pid)
 
     let index = instances.findIndex(i => i.port === instance.port)
 
-    // check for stopped instance (from file)
-    if (instance.status === 'stopped') {
+    // check for stopped or dead instance (from file)
+    if (instance.status === 'stopped' || !alive) {
       if (index !== -1) {
         instances.splice(index, 1)
       }
@@ -115,7 +142,7 @@ export function logInstance(instance: Instance) {
   // The registry holds the shutdown token; keep it private to the user.
   // `mode` only applies at creation, so enforce it for existing files too.
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  let line = JSON.stringify(instance) + '\n'
+  let line = JSON.stringify({ ...instance, pid: process.pid }) + '\n'
   appendFileSync(file, line, { mode: 0o600 })
   try {
     chmodSync(dir, 0o700)
