@@ -414,17 +414,22 @@ function updateChangeHighlights(trackChanges: boolean) {
   if (recentChanges.size > 0) ensureRecentTimer()
 }
 
+/** Render sanitised markdown, KaTeX, Mermaid and Prism into a container. */
+async function renderMarkdownInto(container: HTMLElement, markdownText: string) {
+  let html = markdownToHtml(markdownText)
+  container.innerHTML = html
+  normalizeTableCells(container)
+  renderLatex(container)
+  highlightCodeBlocks(container)
+  addCodeCopyButtons(container)
+  addInlineCodeCopy(container)
+  await renderMermaid(container)
+}
+
 /** Render raw markdown into the content pane. */
 async function renderMarkdown(markdownText: string, options: { trackChanges?: boolean } = {}) {
   let token = ++renderToken
-  let html = markdownToHtml(markdownText)
-  content.innerHTML = html
-  normalizeTableCells(content)
-  renderLatex(content)
-  highlightCodeBlocks(content)
-  addCodeCopyButtons(content)
-  addInlineCodeCopy(content)
-  await renderMermaid(content)
+  await renderMarkdownInto(content, markdownText)
   if (token !== renderToken) return
   rewriteRelativeUrls()
   updateChangeHighlights(options.trackChanges === true)
@@ -1211,7 +1216,7 @@ const CODE_LANGUAGES: Record<string, string> = {
  * Render a non-Markdown text file verbatim — no Markdown interpretation — so
  * `.py`/`.json`/config files are not mangled into headings and emphasis.
  */
-function renderPlainText(filePath: string, text: string) {
+function renderPlainTextInto(container: HTMLElement, filePath: string, text: string) {
   let language = CODE_LANGUAGES[fileExtension(filePath)]
   let pre = document.createElement('pre')
   pre.className = 'plain-text'
@@ -1219,9 +1224,13 @@ function renderPlainText(filePath: string, text: string) {
   if (language) code.className = `language-${language}`
   code.textContent = text
   pre.append(code)
-  content.replaceChildren(pre)
-  if (language) highlightCodeBlocks(content)
-  addCodeCopyButtons(content)
+  container.replaceChildren(pre)
+  if (language) highlightCodeBlocks(container)
+  addCodeCopyButtons(container)
+}
+
+function renderPlainText(filePath: string, text: string) {
+  renderPlainTextInto(content, filePath, text)
 }
 
 /** Show a non-Markdown file directly (never through the Markdown renderer). */
@@ -1363,7 +1372,148 @@ function archiveEntriesUrl(file: SharedFile): string {
   return `${base}?version=${encodeURIComponent(String(file.version))}`
 }
 
-/** List a shared zip's entries grouped by folder, each downloadable. */
+const ARCHIVE_PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
+const ARCHIVE_PREVIEW_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+const ARCHIVE_TEXT_EXTENSIONS = new Set([
+  'txt', 'log', 'csv', 'tsv',
+  'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env',
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx',
+  'sh', 'bash', 'zsh', 'py', 'go', 'rs', 'sql', 'css',
+  'c', 'h', 'cc', 'cpp', 'hpp', 'java', 'rb', 'php', 'lua', 'swift', 'kt', 'kts',
+])
+type ArchivePreviewKind = 'image' | 'pdf' | 'video' | 'audio' | 'markdown' | 'text'
+
+function archivePreviewKind(entryPath: string): ArchivePreviewKind | null {
+  let ext = fileExtension(entryPath)
+  if (IMAGE_EXTENSIONS.has(ext) && ext !== 'svg') return 'image'
+  if (VIDEO_EXTENSIONS.has(ext)) return 'video'
+  if (AUDIO_EXTENSIONS.has(ext)) return 'audio'
+  if (ext === 'pdf') return 'pdf'
+  if (isMarkdownPath(entryPath)) return 'markdown'
+  if (ARCHIVE_TEXT_EXTENSIONS.has(ext)) return 'text'
+  return null
+}
+
+function archivePreviewWithinCap(
+  entry: SharedArchiveEntry,
+  kind: ArchivePreviewKind,
+): boolean {
+  if (kind === 'text' || kind === 'markdown') {
+    return entry.size <= ARCHIVE_PREVIEW_TEXT_MAX_BYTES
+  }
+  if (kind === 'image') {
+    return entry.size <= ARCHIVE_PREVIEW_IMAGE_MAX_BYTES
+  }
+  return true
+}
+
+function showArchivePreviewMessage(panel: HTMLElement, message: string) {
+  let status = document.createElement('p')
+  status.className = 'archive-empty'
+  status.textContent = message
+  panel.replaceChildren(status)
+}
+
+async function archivePreviewError(response: Response): Promise<string> {
+  let message = `HTTP ${response.status}`
+  let contentType = response.headers.get('content-type') ?? ''
+  try {
+    if (contentType.includes('application/json')) {
+      let data = (await response.json()) as { error?: unknown }
+      if (typeof data.error === 'string' && data.error) message = data.error
+    } else {
+      let text = (await response.text()).trim()
+      if (text) message = `${text} (HTTP ${response.status})`
+    }
+  } catch {
+    // keep the status fallback
+  }
+  return message.startsWith('Could not read this zip:')
+    ? message
+    : `Could not preview this entry: ${message}`
+}
+
+async function openArchivePreview(options: {
+  panel: HTMLElement
+  kind: ArchivePreviewKind
+  entry: SharedArchiveEntry
+  url: string
+  isCurrent: () => boolean
+}): Promise<void> {
+  let { panel, kind, entry, url, isCurrent } = options
+  let fileName = entry.path.split('/').pop() || entry.path
+
+  if (kind === 'image') {
+    let img = document.createElement('img')
+    img.src = url
+    img.alt = fileName
+    panel.replaceChildren(img)
+    return
+  }
+  if (kind === 'video') {
+    let video = document.createElement('video')
+    video.controls = true
+    video.preload = 'metadata'
+    video.src = url
+    panel.replaceChildren(video)
+    return
+  }
+  if (kind === 'audio') {
+    let audio = document.createElement('audio')
+    audio.controls = true
+    audio.preload = 'metadata'
+    audio.src = url
+    panel.replaceChildren(audio)
+    return
+  }
+  if (kind === 'pdf') {
+    let frame = document.createElement('iframe')
+    frame.src = url
+    frame.title = fileName
+    panel.replaceChildren(frame)
+    return
+  }
+
+  showArchivePreviewMessage(panel, 'Loading…')
+  let response: Response
+  try {
+    response = await fetch(url, { credentials: 'same-origin' })
+  } catch (error) {
+    if (!isCurrent()) return
+    showArchivePreviewMessage(
+      panel,
+      `Could not preview this entry: ${(error as Error).message}`,
+    )
+    return
+  }
+  if (!isCurrent()) return
+  if (!response.ok) {
+    let message = await archivePreviewError(response)
+    if (!isCurrent()) return
+    showArchivePreviewMessage(panel, message)
+    return
+  }
+  let text: string
+  try {
+    text = await response.text()
+  } catch (error) {
+    if (!isCurrent()) return
+    showArchivePreviewMessage(
+      panel,
+      `Could not preview this entry: ${(error as Error).message}`,
+    )
+    return
+  }
+  if (!isCurrent()) return
+  if (kind === 'markdown') {
+    await renderMarkdownInto(panel, text)
+    if (!isCurrent()) return
+  } else {
+    renderPlainTextInto(panel, entry.path, text)
+  }
+}
+
+/** List a shared zip's entries as flat paths, each with preview and download. */
 function renderArchiveListing(
   file: SharedFile,
   entries: SharedArchiveEntry[],
@@ -1379,12 +1529,29 @@ function renderArchiveListing(
     left.path.localeCompare(right.path),
   )
 
+  let activePreview: {
+    button: HTMLButtonElement
+    panel: HTMLElement
+  } | null = null
+  let previewToken = 0
+  let closeActivePreview = () => {
+    if (!activePreview) return
+    activePreview.button.setAttribute('aria-expanded', 'false')
+    activePreview.panel.hidden = true
+    activePreview.panel.replaceChildren()
+    activePreview = null
+    previewToken++
+  }
+
   let list = document.createElement('ul')
   list.className = 'archive-list'
-  for (let entry of sorted) {
+  for (let [index, entry] of sorted.entries()) {
     let item = document.createElement('li')
     item.className = 'archive-entry'
     item.dataset.path = entry.path
+
+    let row = document.createElement('div')
+    row.className = 'archive-row'
 
     let pathText = document.createElement('span')
     pathText.className = 'archive-path'
@@ -1417,7 +1584,53 @@ function renderArchiveListing(
     link.rel = 'noreferrer'
     link.textContent = 'Download'
 
-    item.append(pathText, size, link)
+    let kind = archivePreviewKind(entry.path)
+    let previewButton: HTMLButtonElement | null = null
+    let previewPanel: HTMLElement | null = null
+    if (kind && archivePreviewWithinCap(entry, kind)) {
+      let previewId = `archivePreview-${index}`
+      previewPanel = document.createElement('div')
+      previewPanel.id = previewId
+      previewPanel.className = 'archive-preview'
+      previewPanel.hidden = true
+      previewButton = document.createElement('button')
+      previewButton.type = 'button'
+      previewButton.className = 'archive-preview-toggle'
+      previewButton.textContent = 'Preview'
+      previewButton.setAttribute('aria-expanded', 'false')
+      previewButton.setAttribute('aria-controls', previewId)
+      let button = previewButton
+      let panel = previewPanel
+      let entryUrl = archiveEntryUrl(file, entry.path)
+      button.addEventListener('click', () => {
+        if (activePreview?.panel === panel) {
+          previewToken++
+          button.setAttribute('aria-expanded', 'false')
+          panel.hidden = true
+          panel.replaceChildren()
+          activePreview = null
+          return
+        }
+        closeActivePreview()
+        let token = ++previewToken
+        button.setAttribute('aria-expanded', 'true')
+        panel.hidden = false
+        activePreview = { button, panel }
+        void openArchivePreview({
+          panel,
+          kind,
+          entry,
+          url: entryUrl,
+          isCurrent: () => token === previewToken && activePreview?.panel === panel,
+        })
+      })
+    }
+
+    row.append(pathText, size)
+    if (previewButton) row.append(previewButton)
+    row.append(link)
+    item.append(row)
+    if (previewPanel) item.append(previewPanel)
     list.append(item)
   }
   return list
