@@ -1,0 +1,155 @@
+import { strict as assert } from 'node:assert'
+import { Readable } from 'node:stream'
+import test from 'node:test'
+import { crc32, createCrc32, zipStream } from '../../src/share/zip.ts'
+import type { ZipSource } from '../../src/share/zip.ts'
+
+type ParsedEntry = {
+  name: string
+  flags: number
+  method: number
+  crc: number
+  data: Buffer
+  localFlags: number
+  localCrc: number
+  localCompressedSize: number
+  localUncompressedSize: number
+  hasDescriptor: boolean
+}
+
+function sourceFrom(name: string, content: Buffer): ZipSource {
+  return {
+    name,
+    size: content.length,
+    open: () =>
+      Readable.from(
+        content.length === 0
+          ? []
+          : content
+              .toString('binary')
+              .match(/.{1,2}/gs)!
+              .map(part => Buffer.from(part, 'binary')),
+      ),
+  }
+}
+
+async function collectZip(sources: ZipSource[]): Promise<Buffer> {
+  let chunks: Buffer[] = []
+  for await (let chunk of zipStream(sources)) {
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks)
+}
+
+function parseZip(archive: Buffer): ParsedEntry[] {
+  let eocdSignature = Buffer.from([0x50, 0x4b, 0x05, 0x06])
+  let eocdOffset = archive.lastIndexOf(eocdSignature)
+  assert.ok(eocdOffset >= 0, 'EOCD signature is present')
+  let entryCount = archive.readUInt16LE(eocdOffset + 10)
+  let centralOffset = archive.readUInt32LE(eocdOffset + 16)
+  let entries: ParsedEntry[] = []
+  let cursor = centralOffset
+  for (let index = 0; index < entryCount; index++) {
+    assert.equal(archive.readUInt32LE(cursor), 0x02014b50)
+    let flags = archive.readUInt16LE(cursor + 8)
+    let method = archive.readUInt16LE(cursor + 10)
+    let crc = archive.readUInt32LE(cursor + 16)
+    let compressedSize = archive.readUInt32LE(cursor + 20)
+    let uncompressedSize = archive.readUInt32LE(cursor + 24)
+    let nameLength = archive.readUInt16LE(cursor + 28)
+    let extraLength = archive.readUInt16LE(cursor + 30)
+    let commentLength = archive.readUInt16LE(cursor + 32)
+    let localOffset = archive.readUInt32LE(cursor + 42)
+    let name = archive
+      .subarray(cursor + 46, cursor + 46 + nameLength)
+      .toString('utf8')
+    cursor += 46 + nameLength + extraLength + commentLength
+
+    assert.equal(archive.readUInt32LE(localOffset), 0x04034b50)
+    let localFlags = archive.readUInt16LE(localOffset + 6)
+    let localCrc = archive.readUInt32LE(localOffset + 14)
+    let localCompressedSize = archive.readUInt32LE(localOffset + 18)
+    let localUncompressedSize = archive.readUInt32LE(localOffset + 22)
+    let localNameLength = archive.readUInt16LE(localOffset + 26)
+    let localExtraLength = archive.readUInt16LE(localOffset + 28)
+    let dataStart = localOffset + 30 + localNameLength + localExtraLength
+    let data = archive.subarray(dataStart, dataStart + compressedSize)
+    let descriptorOffset = dataStart + compressedSize
+    let hasDescriptor =
+      archive.readUInt32LE(descriptorOffset) === 0x08074b50 &&
+      archive.readUInt32LE(descriptorOffset + 4) === crc &&
+      archive.readUInt32LE(descriptorOffset + 8) === compressedSize &&
+      archive.readUInt32LE(descriptorOffset + 12) === uncompressedSize
+    entries.push({
+      name,
+      flags,
+      method,
+      crc,
+      data,
+      localFlags,
+      localCrc,
+      localCompressedSize,
+      localUncompressedSize,
+      hasDescriptor,
+    })
+  }
+  return entries
+}
+
+test('crc32 matches the standard check vector, incrementally too', () => {
+  assert.equal(crc32(Buffer.from('123456789')), 0xcbf43926)
+  assert.equal(crc32(new Uint8Array(0)), 0)
+  let incremental = createCrc32()
+  incremental.update(Buffer.from('1234'))
+  incremental.update(Buffer.from('56789'))
+  assert.equal(incremental.digest(), 0xcbf43926)
+})
+
+test('zip stream stores text and binary entries with valid headers and descriptors', async () => {
+  let text = Buffer.from('# Hello\n\nBody\n')
+  let binary = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0a, 0x0d])
+  let archive = await collectZip([
+    sourceFrom('index.md', text),
+    sourceFrom('pic.png', binary),
+  ])
+
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    ['index.md', 'pic.png'],
+  )
+  assert.deepEqual(entries[0].data, text)
+  assert.deepEqual(entries[1].data, binary)
+  for (let entry of entries) {
+    assert.equal(entry.method, 0)
+    assert.equal(entry.flags & 0x0008, 0x0008)
+    assert.equal(entry.flags & 0x0800, 0x0800)
+    assert.equal(entry.localFlags & 0x0008, 0x0008)
+    assert.equal(entry.localCrc, 0)
+    assert.equal(entry.localCompressedSize, 0)
+    assert.equal(entry.localUncompressedSize, 0)
+    assert.ok(entry.hasDescriptor)
+    assert.equal(entry.crc, crc32(entry.data))
+  }
+})
+
+test('zip stream of zero entries is a valid empty archive', async () => {
+  let archive = await collectZip([])
+  assert.equal(archive.length, 22)
+  assert.equal(archive.readUInt32LE(0), 0x06054b50)
+  assert.deepEqual(parseZip(archive), [])
+})
+
+test('zip stream rejects a source whose bytes do not match its declared size', async () => {
+  let mismatched: ZipSource = {
+    name: 'short.txt',
+    size: 10,
+    open: () => Readable.from([Buffer.from('abc')]),
+  }
+  let chunks: Buffer[] = []
+  await assert.rejects(async () => {
+    for await (let chunk of zipStream([mismatched])) {
+      chunks.push(chunk)
+    }
+  }, /size mismatch/)
+})

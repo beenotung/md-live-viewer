@@ -1,0 +1,211 @@
+import type { Readable } from 'node:stream'
+
+/**
+ * Minimal streaming ZIP writer: store-only entries (method 0) with data
+ * descriptors (general purpose bit 3), so each source is read once and never
+ * buffered whole. 32-bit fields only; ZIP64 is rejected as an error.
+ */
+
+export type ZipSource = {
+  name: string
+  size: number
+  mtime?: Date
+  open: () => Readable
+}
+
+type CentralRecord = {
+  name: Buffer
+  crc: number
+  size: number
+  offset: number
+  dosTime: number
+  dosDate: number
+}
+
+let crcTable = buildCrcTable()
+
+function buildCrcTable(): Uint32Array {
+  let table = new Uint32Array(256)
+  for (let index = 0; index < 256; index++) {
+    let value = index
+    for (let bit = 0; bit < 8; bit++) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1
+    }
+    table[index] = value >>> 0
+  }
+  return table
+}
+
+export function createCrc32(): {
+  update(chunk: Uint8Array): void
+  digest(): number
+} {
+  let state = 0xffffffff
+  return {
+    update(chunk: Uint8Array) {
+      for (let byte of chunk) {
+        state = crcTable[(state ^ byte) & 0xff] ^ (state >>> 8)
+      }
+    },
+    digest() {
+      return (state ^ 0xffffffff) >>> 0
+    },
+  }
+}
+
+export function crc32(data: Uint8Array): number {
+  let checksum = createCrc32()
+  checksum.update(data)
+  return checksum.digest()
+}
+
+function dosDateTime(date: Date): { dosTime: number; dosDate: number } {
+  let year = Math.max(1980, date.getFullYear())
+  let month = date.getMonth() + 1
+  let day = date.getDate()
+  let hours = date.getHours()
+  let minutes = date.getMinutes()
+  let seconds = Math.floor(date.getSeconds() / 2)
+  return {
+    dosTime: (hours << 11) | (minutes << 5) | seconds,
+    dosDate: ((year - 1980) << 9) | (month << 5) | day,
+  }
+}
+
+function localFileHeader(
+  name: Buffer,
+  dosTime: number,
+  dosDate: number,
+): Buffer {
+  let header = Buffer.alloc(30)
+  header.writeUInt32LE(0x04034b50, 0)
+  header.writeUInt16LE(20, 4)
+  header.writeUInt16LE(0x0808, 6)
+  header.writeUInt16LE(0, 8)
+  header.writeUInt16LE(dosTime, 10)
+  header.writeUInt16LE(dosDate, 12)
+  header.writeUInt32LE(0, 14)
+  header.writeUInt32LE(0, 18)
+  header.writeUInt32LE(0, 22)
+  header.writeUInt16LE(name.length, 26)
+  header.writeUInt16LE(0, 28)
+  return Buffer.concat([header, name])
+}
+
+function dataDescriptor(
+  crc: number,
+  compressedSize: number,
+  uncompressedSize: number,
+): Buffer {
+  let descriptor = Buffer.alloc(16)
+  descriptor.writeUInt32LE(0x08074b50, 0)
+  descriptor.writeUInt32LE(crc, 4)
+  descriptor.writeUInt32LE(compressedSize, 8)
+  descriptor.writeUInt32LE(uncompressedSize, 12)
+  return descriptor
+}
+
+function centralDirectoryHeader(record: CentralRecord): Buffer {
+  let header = Buffer.alloc(46)
+  header.writeUInt32LE(0x02014b50, 0)
+  header.writeUInt16LE(20, 4)
+  header.writeUInt16LE(20, 6)
+  header.writeUInt16LE(0x0808, 8)
+  header.writeUInt16LE(0, 10)
+  header.writeUInt16LE(record.dosTime, 12)
+  header.writeUInt16LE(record.dosDate, 14)
+  header.writeUInt32LE(record.crc, 16)
+  header.writeUInt32LE(record.size, 20)
+  header.writeUInt32LE(record.size, 24)
+  header.writeUInt16LE(record.name.length, 28)
+  header.writeUInt16LE(0, 30)
+  header.writeUInt16LE(0, 32)
+  header.writeUInt16LE(0, 34)
+  header.writeUInt16LE(0, 36)
+  header.writeUInt32LE(0, 38)
+  header.writeUInt32LE(record.offset, 42)
+  return Buffer.concat([header, record.name])
+}
+
+function endOfCentralDirectory(
+  entryCount: number,
+  centralSize: number,
+  centralOffset: number,
+): Buffer {
+  let eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(entryCount, 8)
+  eocd.writeUInt16LE(entryCount, 10)
+  eocd.writeUInt32LE(centralSize, 12)
+  eocd.writeUInt32LE(centralOffset, 16)
+  eocd.writeUInt16LE(0, 20)
+  return eocd
+}
+
+export async function* zipStream(
+  sources: readonly ZipSource[],
+): AsyncGenerator<Buffer> {
+  if (sources.length > 0xffff) {
+    throw new Error('zip archive has too many entries')
+  }
+  let offset = 0
+  let records: CentralRecord[] = []
+
+  for (let source of sources) {
+    let name = Buffer.from(source.name, 'utf8')
+    let { dosTime, dosDate } = dosDateTime(source.mtime ?? new Date())
+    let localOffset = offset
+
+    let header = localFileHeader(name, dosTime, dosDate)
+    yield header
+    offset += header.length
+
+    let checksum = createCrc32()
+    let written = 0
+    let stream = source.open()
+    try {
+      for await (let chunk of stream) {
+        let buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        checksum.update(buffer)
+        written += buffer.length
+        if (written > 0xffffffff || offset + buffer.length > 0xffffffff) {
+          throw new Error('zip archive exceeds 32-bit size limit')
+        }
+        offset += buffer.length
+        yield buffer
+      }
+    } finally {
+      if (!stream.destroyed) stream.destroy()
+    }
+    if (written !== source.size) {
+      throw new Error(`zip entry size mismatch for ${source.name}`)
+    }
+
+    let crc = checksum.digest()
+    let descriptor = dataDescriptor(crc, written, written)
+    yield descriptor
+    offset += descriptor.length
+    records.push({
+      name,
+      crc,
+      size: written,
+      offset: localOffset,
+      dosTime,
+      dosDate,
+    })
+  }
+
+  let centralOffset = offset
+  if (centralOffset > 0xffffffff) {
+    throw new Error('zip archive exceeds 32-bit size limit')
+  }
+  let centralSize = 0
+  for (let record of records) {
+    let header = centralDirectoryHeader(record)
+    yield header
+    centralSize += header.length
+  }
+  yield endOfCentralDirectory(records.length, centralSize, centralOffset)
+}
