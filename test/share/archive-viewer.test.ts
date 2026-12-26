@@ -71,6 +71,13 @@ type ViewerHarness = {
     body: string | Buffer
     directory?: string
   }) => Promise<{ id: number; slug: string; version: number; view_key?: string | null }>
+  uploadVersion: (input: {
+    id: number
+    filename: string
+    mime: string
+    body: string | Buffer
+    expected: number
+  }) => Promise<{ version: number; viewer: string }>
   createDirectory: (title: string) => Promise<{
     id: number
     slug: string
@@ -127,6 +134,23 @@ async function withViewerServer(
         view_key?: string | null
       }
     }
+    let uploadVersion: ViewerHarness['uploadVersion'] = async input => {
+      let response = await fetch(
+        `${base}/api/admin/files/${input.id}/versions`,
+        {
+          method: 'POST',
+          headers: {
+            cookie: adminCookie,
+            'Content-Type': input.mime,
+            'X-Filename': encodeURIComponent(input.filename),
+            'X-Expected-Version': String(input.expected),
+          },
+          body: input.body as BodyInit,
+        },
+      )
+      assert.equal(response.status, 200)
+      return (await response.json()) as { version: number; viewer: string }
+    }
     let createDirectory: ViewerHarness['createDirectory'] = async title => {
       let response = await fetch(`${base}/api/admin/directories`, {
         method: 'POST',
@@ -141,7 +165,14 @@ async function withViewerServer(
         edit_key: string
       }
     }
-    await run({ base, adminCookie, store, upload, createDirectory })
+    await run({
+      base,
+      adminCookie,
+      store,
+      upload,
+      uploadVersion,
+      createDirectory,
+    })
   } finally {
     store.close()
     await new Promise<void>(resolve => {
@@ -317,6 +348,130 @@ test('non-zip is download with no entries route and corrupt zip keeps viewer arc
     let corruptError = (await corruptEntries.json()) as { error: string }
     assert.match(corruptError.error, /Could not read this zip:/)
     assert.match(corruptError.error, /not a zip archive/i)
+  })
+})
+
+test('archive entries and downloads respect ?version for loose and member zips', async () => {
+  await withViewerServer(async harness => {
+    let oldBytes = Buffer.from('v1 old bytes\n')
+    let newBytes = Buffer.from('v2 replacement bytes\n')
+    let extraBytes = Buffer.from('v2 extra bytes\n')
+    let zipV1 = makeStoredZip([{ path: 'dir/old.txt', data: oldBytes }])
+    let zipV2 = makeStoredZip([
+      { path: 'dir/old.txt', data: newBytes },
+      { path: 'dir/new.txt', data: extraBytes },
+    ])
+
+    let loose = await harness.upload({
+      filename: 'versioned.zip',
+      mime: 'application/zip',
+      body: zipV1,
+    })
+    let looseV2 = await harness.uploadVersion({
+      id: loose.id,
+      filename: 'versioned.zip',
+      mime: 'application/zip',
+      body: zipV2,
+      expected: 1,
+    })
+    assert.equal(looseV2.version, 2)
+    assert.equal(looseV2.viewer, 'archive')
+    let looseEntries = async (query: string) =>
+      fetch(`${harness.base}/api/files/${loose.slug}/entries${query}`, {
+        headers: { cookie: harness.adminCookie },
+      })
+    let looseCurrent = await looseEntries('')
+    assert.equal(looseCurrent.status, 200)
+    assert.deepEqual(
+      (
+        (await looseCurrent.json()) as {
+          entries: { path: string }[]
+        }
+      ).entries.map(entry => entry.path),
+      ['dir/old.txt', 'dir/new.txt'],
+    )
+    let looseOld = await looseEntries('?version=1')
+    assert.equal(looseOld.status, 200)
+    assert.deepEqual(
+      (
+        (await looseOld.json()) as {
+          entries: { path: string }[]
+        }
+      ).entries.map(entry => entry.path),
+      ['dir/old.txt'],
+    )
+    let looseMissing = await looseEntries('?version=9')
+    assert.equal(looseMissing.status, 404)
+    assert.deepEqual(await looseMissing.json(), { error: 'Version not found' })
+    let looseRaw = async (version: string) =>
+      fetch(
+        `${harness.base}/raw/${loose.slug}?version=${version}&entry=${encodeURIComponent('dir/old.txt')}`,
+        { headers: { cookie: harness.adminCookie } },
+      )
+    let looseOldRaw = await looseRaw('1')
+    assert.equal(looseOldRaw.status, 200)
+    assert.deepEqual(Buffer.from(await looseOldRaw.arrayBuffer()), oldBytes)
+    let looseCurrentRaw = await looseRaw('2')
+    assert.equal(looseCurrentRaw.status, 200)
+    assert.deepEqual(Buffer.from(await looseCurrentRaw.arrayBuffer()), newBytes)
+
+    let directory = await harness.createDirectory('Versioned Members')
+    let member = await harness.upload({
+      filename: 'member.zip',
+      mime: 'application/zip',
+      body: zipV1,
+      directory: directory.slug,
+    })
+    let memberV2 = await harness.uploadVersion({
+      id: member.id,
+      filename: 'member.zip',
+      mime: 'application/zip',
+      body: zipV2,
+      expected: 1,
+    })
+    assert.equal(memberV2.version, 2)
+    let memberAuth = {
+      authorization: `Bearer ${directory.view_key}`,
+    }
+    let memberEntries = async (query: string) =>
+      fetch(
+        `${harness.base}/api/directories/${directory.slug}/files/${member.slug}/entries${query}`,
+        { headers: memberAuth },
+      )
+    let memberCurrent = await memberEntries('')
+    assert.equal(memberCurrent.status, 200)
+    assert.deepEqual(
+      (
+        (await memberCurrent.json()) as {
+          entries: { path: string }[]
+        }
+      ).entries.map(entry => entry.path),
+      ['dir/old.txt', 'dir/new.txt'],
+    )
+    let memberOld = await memberEntries('?version=1')
+    assert.equal(memberOld.status, 200)
+    assert.deepEqual(
+      (
+        (await memberOld.json()) as {
+          entries: { path: string }[]
+        }
+      ).entries.map(entry => entry.path),
+      ['dir/old.txt'],
+    )
+    let memberMissing = await memberEntries('?version=9')
+    assert.equal(memberMissing.status, 404)
+    assert.deepEqual(await memberMissing.json(), { error: 'Version not found' })
+    let memberRaw = async (version: string) =>
+      fetch(
+        `${harness.base}/d/${directory.slug}/raw/${member.slug}?version=${version}&entry=${encodeURIComponent('dir/old.txt')}`,
+        { headers: memberAuth },
+      )
+    let memberOldRaw = await memberRaw('1')
+    assert.equal(memberOldRaw.status, 200)
+    assert.deepEqual(Buffer.from(await memberOldRaw.arrayBuffer()), oldBytes)
+    let memberCurrentRaw = await memberRaw('2')
+    assert.equal(memberCurrentRaw.status, 200)
+    assert.deepEqual(Buffer.from(await memberCurrentRaw.arrayBuffer()), newBytes)
   })
 })
 

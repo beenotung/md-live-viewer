@@ -1375,67 +1375,50 @@ function renderArchiveListing(
     return empty
   }
 
-  let groups = new Map<string, SharedArchiveEntry[]>()
   let sorted = [...entries].sort((left, right) =>
     left.path.localeCompare(right.path),
   )
-  for (let entry of sorted) {
-    let slash = entry.path.lastIndexOf('/')
-    let folder = slash === -1 ? '' : entry.path.slice(0, slash)
-    let group = groups.get(folder)
-    if (!group) {
-      group = []
-      groups.set(folder, group)
-    }
-    group.push(entry)
-  }
-  let folders = [...groups.keys()].sort((left, right) => {
-    if (left === '') return -1
-    if (right === '') return 1
-    return left.localeCompare(right)
-  })
 
   let list = document.createElement('ul')
   list.className = 'archive-list'
-  for (let folder of folders) {
-    let group = groups.get(folder)!
-    let groupItem = document.createElement('li')
-    groupItem.className = 'archive-group'
-    if (folder) {
-      let folderRow = document.createElement('div')
-      folderRow.className = 'archive-folder'
-      folderRow.style.paddingLeft = `${folder.split('/').length * 0.75}rem`
-      folderRow.textContent = `${folder}/`
-      groupItem.append(folderRow)
+  for (let entry of sorted) {
+    let item = document.createElement('li')
+    item.className = 'archive-entry'
+    item.dataset.path = entry.path
+
+    let pathText = document.createElement('span')
+    pathText.className = 'archive-path'
+    pathText.title = entry.path
+    let slash = entry.path.lastIndexOf('/')
+    if (slash === -1) {
+      let name = document.createElement('span')
+      name.className = 'archive-path-name'
+      name.textContent = entry.path
+      pathText.append(name)
+    } else {
+      let dir = document.createElement('span')
+      dir.className = 'archive-path-dir'
+      dir.textContent = entry.path.slice(0, slash + 1)
+      let name = document.createElement('span')
+      name.className = 'archive-path-name'
+      name.textContent = entry.path.slice(slash + 1)
+      pathText.append(dir, name)
     }
-    let items = document.createElement('ul')
-    items.className = 'archive-entries'
-    for (let entry of group) {
-      let item = document.createElement('li')
-      item.className = 'archive-entry'
-      item.dataset.path = entry.path
 
-      let pathText = document.createElement('span')
-      pathText.className = 'archive-path'
-      pathText.textContent = entry.path
+    let size = document.createElement('span')
+    size.className = 'archive-size'
+    size.title = `${entry.size} bytes`
+    size.textContent = formatBytes(entry.size)
 
-      let size = document.createElement('span')
-      size.className = 'archive-size'
-      size.title = `${entry.size} bytes`
-      size.textContent = formatBytes(entry.size)
+    let link = document.createElement('a')
+    link.className = 'archive-download'
+    link.href = archiveEntryUrl(file, entry.path)
+    link.download = entry.path.split('/').pop() || entry.path
+    link.rel = 'noreferrer'
+    link.textContent = 'Download'
 
-      let link = document.createElement('a')
-      link.className = 'archive-download'
-      link.href = archiveEntryUrl(file, entry.path)
-      link.download = entry.path.split('/').pop() || entry.path
-      link.rel = 'noreferrer'
-      link.textContent = 'Download'
-
-      item.append(pathText, size, link)
-      items.append(item)
-    }
-    groupItem.append(items)
-    list.append(groupItem)
+    item.append(pathText, size, link)
+    list.append(item)
   }
   return list
 }
