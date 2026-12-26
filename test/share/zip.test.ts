@@ -22,12 +22,15 @@ type ParsedEntry = {
   localCompressedSize: number
   localUncompressedSize: number
   hasDescriptor: boolean
+  dosTime: number
+  dosDate: number
 }
 
-function sourceFrom(name: string, content: Buffer): ZipSource {
+function sourceFrom(name: string, content: Buffer, mtime?: Date): ZipSource {
   return {
     name,
     size: content.length,
+    mtime,
     open: () =>
       Readable.from(
         content.length === 0
@@ -61,6 +64,8 @@ function parseZip(archive: Buffer): ParsedEntry[] {
     let versionMadeBy = archive.readUInt16LE(cursor + 4)
     let flags = archive.readUInt16LE(cursor + 8)
     let method = archive.readUInt16LE(cursor + 10)
+    let dosTime = archive.readUInt16LE(cursor + 12)
+    let dosDate = archive.readUInt16LE(cursor + 14)
     let crc = archive.readUInt32LE(cursor + 16)
     let compressedSize = archive.readUInt32LE(cursor + 20)
     let uncompressedSize = archive.readUInt32LE(cursor + 24)
@@ -102,6 +107,8 @@ function parseZip(archive: Buffer): ParsedEntry[] {
       localCompressedSize,
       localUncompressedSize,
       hasDescriptor,
+      dosTime,
+      dosDate,
     })
   }
   return entries
@@ -142,6 +149,50 @@ test('zip stream stores text and binary entries with valid headers and descripto
     assert.ok(entry.hasDescriptor)
     assert.equal(entry.crc, crc32(entry.data))
   }
+})
+
+test('zip stream clamps pre-1980 and far-future timestamps to the DOS range', async () => {
+  let oldDate = new Date(1970, 0, 2, 3, 4, 5)
+  let futureDate = new Date(2200, 5, 15, 12, 30, 40)
+  let veryFutureDate = new Date(9999, 11, 31, 23, 59, 58)
+  let archive = await collectZip([
+    sourceFrom('old.txt', Buffer.from('old'), oldDate),
+    sourceFrom('future.txt', Buffer.from('future'), futureDate),
+    sourceFrom('far.txt', Buffer.from('far'), veryFutureDate),
+  ])
+  let entries = parseZip(archive)
+  let decode = (entry: ParsedEntry) => ({
+    year: 1980 + (entry.dosDate >> 9),
+    month: (entry.dosDate >> 5) & 0x0f,
+    day: entry.dosDate & 0x1f,
+    hours: entry.dosTime >> 11,
+    minutes: (entry.dosTime >> 5) & 0x3f,
+    seconds: (entry.dosTime & 0x1f) * 2,
+  })
+  assert.deepEqual(decode(entries[0]), {
+    year: 1980,
+    month: 1,
+    day: 2,
+    hours: 3,
+    minutes: 4,
+    seconds: 4,
+  })
+  assert.deepEqual(decode(entries[1]), {
+    year: 2107,
+    month: 6,
+    day: 15,
+    hours: 12,
+    minutes: 30,
+    seconds: 40,
+  })
+  assert.deepEqual(decode(entries[2]), {
+    year: 2107,
+    month: 12,
+    day: 31,
+    hours: 23,
+    minutes: 59,
+    seconds: 58,
+  })
 })
 
 test('zip stream of zero entries is a valid empty archive', async () => {

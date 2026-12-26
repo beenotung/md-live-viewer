@@ -72,7 +72,7 @@ export function sanitizeZipEntryName(name: string): string {
 }
 
 function dosDateTime(date: Date): { dosTime: number; dosDate: number } {
-  let year = Math.max(1980, date.getFullYear())
+  let year = Math.min(2107, Math.max(1980, date.getFullYear()))
   let month = date.getMonth() + 1
   let day = date.getDate()
   let hours = date.getHours()
