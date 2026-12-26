@@ -61,6 +61,7 @@ A **directory** is a shared set of related files — typically a markdown docume
 | `/d/<dir>` | The directory page: lists its files. Needs the directory key. |
 | `/d/<dir>/<slug>` | A member file's page. |
 | `/d/<dir>/raw/<path>` | A member's bytes, for downloads, embeds and relative images such as `./img.png`. |
+| `/d/<dir>/archive` | A zip of every live member named by its filename, so `./img.png` still resolves after unzip; deleted files and deleted versions are excluded. Needs the directory cookie, `Authorization: Bearer`, admin session or `?key=` (view or edit); answers `application/zip` as `attachment; filename="<dir-slug>.zip"` with `Cache-Control: no-store`. A directory with no files returns a valid empty zip. |
 
 Redeeming a directory key at `/d/<dir>?key=<key>` (or at a member page, `/d/<dir>/<slug>?key=<key>`) sets a cookie named `v_<directoryId>` whose signed payload is `{ role, directory_id, key, exp }`. Like the per-file cookie, it records the key it was redeemed with, so rotating the directory view or edit key revokes every session minted from the old key immediately. `POST /api/view-key` also accepts a directory key from the in-page key prompt and answers `{ ok: true, directory, directory_id, url }`. Authorisation for `/d/<dir>...` is that cookie, an admin session, or `Authorization: Bearer` with the directory view/edit key.
 
