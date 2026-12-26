@@ -28,11 +28,14 @@ import { openZip } from './unzip.ts'
 import type { ZipArchive } from './unzip.ts'
 import { sanitizeZipEntryName, zipStream } from './zip.ts'
 import type { ZipSource } from './zip.ts'
+import { openZip, ZipError } from './unzip.ts'
+import type { ZipEntry } from './unzip.ts'
 import { memberSlugFromPath } from '../shared/directory-paths.ts'
 import type {
   DirectoryRow,
   FileRow,
   FileVersionRow,
+  NewDirectory,
   Store,
 } from './store.ts'
 
@@ -58,6 +61,8 @@ const DEFAULT_BRAND = 'md-share'
 const DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 const DEFAULT_ADMIN_PAGE_SIZE = 50
 const MAX_ADMIN_PAGE_SIZE = 200
+/** Total uncompressed size a zip import may extract (200 MiB). */
+export const MAX_IMPORT_TOTAL_BYTES = 200 * 1024 * 1024
 
 
 export type CliOptions = {
@@ -573,6 +578,50 @@ function isUnhelpfulMime(type: string): boolean {
 const MAX_DIFF_BYTES = 2 * 1024 * 1024
 
 /** Which built-in viewer fits this payload; `other` means "let the bytes decide". */
+const IMAGE_TYPES: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  bmp: 'image/bmp',
+  ico: 'image/x-icon',
+  svg: 'image/svg+xml',
+}
+
+const TEXT_TYPES: Record<string, string> = {
+  txt: 'text/plain',
+  text: 'text/plain',
+  log: 'text/plain',
+  csv: 'text/csv',
+  json: 'application/json',
+  yaml: 'text/yaml',
+  yml: 'text/yaml',
+  html: 'text/html',
+  htm: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  xml: 'application/xml',
+}
+
+/** MIME type inferred from a zip entry's filename, since the archive carries none. */
+function mimeForFilename(filename: string): string {
+  let ext = fileExtensionOf(filename)
+  if (ext === 'md' || ext === 'markdown' || ext === 'mdx' || ext === 'mdown' || ext === 'mkd') {
+    return 'text/markdown'
+  }
+  if (ext === 'pdf') return 'application/pdf'
+  return IMAGE_TYPES[ext] ?? MEDIA_TYPES[ext] ?? TEXT_TYPES[ext] ?? 'application/octet-stream'
+}
+
+/** OS archive droppings skipped by imports and reported in `skipped`. */
+function isJunkImportPath(filename: string): boolean {
+  let segments = filename.split('/')
+  if (segments.some(segment => segment.toLowerCase() === '__macosx')) return true
+  return segments[segments.length - 1].toLowerCase() === '.ds_store'
+}
+
 function viewerForMime(mime: string, filename: string): string {
   let type = mime.toLowerCase()
   let ext = fileExtensionOf(filename)
@@ -767,11 +816,13 @@ function nextFreeSlug(
   store: Store,
   base: string,
   directory_id: number | null = null,
+  reserved: Set<string> = new Set(),
 ): string {
   let exists = (candidate: string) =>
-    directory_id === null
+    reserved.has(candidate) ||
+    (directory_id === null
       ? Boolean(store.getFileBySlug(candidate))
-      : Boolean(store.getMemberFile(directory_id, candidate))
+      : Boolean(store.getMemberFile(directory_id, candidate)))
   if (!exists(base)) return base
   for (let i = 2; i <= 50; i++) {
     let suffix = `-${i}`
@@ -3588,6 +3639,240 @@ export function createShareServer(
           return
         }
         sendJson(response, 500, { error: message })
+      }
+      return
+    }
+
+    if (pathname === '/api/admin/directories/import' && method === 'POST') {
+      let suppliedDirectory = decodeHeader(request.headers['x-directory']).trim()
+      let suppliedName = decodeHeader(request.headers['x-name']).trim()
+      if (suppliedDirectory && suppliedName) {
+        sendJson(response, 400, {
+          error: 'Send either X-Directory or X-Name, not both',
+        })
+        return
+      }
+      if (!suppliedDirectory && !suppliedName) {
+        sendJson(response, 400, {
+          error: 'X-Directory or X-Name is required',
+        })
+        return
+      }
+      let existingDirectory: DirectoryRow | null = null
+      if (suppliedDirectory) {
+        let found = store.getDirectoryBySlug(suppliedDirectory)
+        if (!found || found.deleted_at) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
+        if (!canEditDirectory(request, secrets, store, found.id)) {
+          sendJson(response, 401, { error: 'Unauthorized' })
+          return
+        }
+        existingDirectory = found
+      } else {
+        if (!isAdmin(request, secrets)) {
+          sendJson(response, 401, { error: 'Unauthorized' })
+          return
+        }
+        let inferred = inferDirectorySlug(suppliedName)
+        if (store.getDirectoryBySlug(inferred)) {
+          sendJson(response, 409, { error: 'Slug already in use' })
+          return
+        }
+      }
+
+      let upload = await receiveUpload(
+        request,
+        response,
+        uploadsDir,
+        options.maxUploadBytes,
+      )
+      if (!upload) return
+      let tmpFile = upload.tmpFile
+      let archive: Awaited<ReturnType<typeof openZip>> | null = null
+      let staging: {
+        entry: ZipEntry
+        stagedFile: string
+        filename: string
+        size: number
+      }[] = []
+      let skipped: string[] = []
+      let targets: string[] = []
+      let committed = false
+      try {
+        try {
+          archive = await openZip(tmpFile, {
+            maxEntries: 0xffff,
+            maxEntrySize: options.maxUploadBytes,
+            maxTotalSize: MAX_IMPORT_TOTAL_BYTES,
+          })
+        } catch (error) {
+          let status =
+            error instanceof ZipError &&
+            (error.code === 'too-many-entries' || error.code === 'size-limit')
+              ? 413
+              : 400
+          sendJson(response, status, {
+            error: error instanceof Error ? error.message : 'Not a zip archive',
+          })
+          return
+        }
+
+        let usable = archive.entries.filter(entry => {
+          if (isJunkImportPath(entry.path)) {
+            skipped.push(entry.path)
+            return false
+          }
+          return true
+        })
+        if (usable.length === 0) {
+          sendJson(response, 400, { error: 'Zip archive has no usable files' })
+          return
+        }
+
+        // Extract to staging files first: every entry's declared size, actual
+        // size and CRC are verified before any database row is created.
+        for (let entry of usable) {
+          let stagedFile = path.join(tmpDir, randomUUID())
+          try {
+            await pipeline(
+              archive.openEntry(entry),
+              fs.createWriteStream(stagedFile, { mode: 0o600 }),
+            )
+          } catch (error) {
+            fs.rmSync(stagedFile, { force: true })
+            let status =
+              error instanceof ZipError && error.code === 'size-limit'
+                ? 413
+                : 400
+            sendJson(response, status, {
+              error:
+                error instanceof Error
+                  ? error.message
+                  : 'Could not extract zip entry',
+            })
+            return
+          }
+          staging.push({
+            entry,
+            stagedFile,
+            filename: entry.path,
+            size: entry.size,
+          })
+        }
+        await archive.close()
+        archive = null
+
+        let now = new Date().toISOString()
+        let directoryInput: NewDirectory | undefined
+        if (!existingDirectory) {
+          let slug = inferDirectorySlug(suppliedName)
+          if (store.getDirectoryBySlug(slug)) {
+            sendJson(response, 409, { error: 'Slug already in use' })
+            return
+          }
+          directoryInput = {
+            slug,
+            title: suppliedName.slice(0, 200),
+            view_key: randomKey(VIEW_KEY_PREFIX),
+            edit_key: randomKey(EDIT_KEY_PREFIX),
+            now,
+          }
+        }
+
+        let reserved = new Set<string>()
+        let plan = staging.map(item => {
+          let mime = mimeForFilename(item.filename)
+          let slug = nextFreeSlug(
+            store,
+            inferSlug(item.filename),
+            existingDirectory?.id ?? null,
+            reserved,
+          )
+          reserved.add(slug)
+          let title =
+            viewerForMime(mime, item.filename) === 'markdown'
+              ? deriveMarkdownTitle(
+                  readHead(item.stagedFile).toString('utf8'),
+                ) ?? titleFromFilename(item.filename)
+              : titleFromFilename(item.filename)
+          return { ...item, mime, slug, title }
+        })
+
+        let result
+        try {
+          result = store.createFilesWithVersions({
+            directory: directoryInput,
+            files: plan.map(item => ({
+              file: {
+                slug: item.slug,
+                directory_id: existingDirectory?.id ?? null,
+                view_key: null,
+                edit_key: null,
+                now,
+              },
+              version: {
+                filename: item.filename,
+                size: item.size,
+                title: item.title,
+                mime_type: item.mime,
+                now,
+              },
+              onBlobReady: versionId => {
+                let target = blobPath(uploadsDir, versionId, item.filename)
+                fs.mkdirSync(path.dirname(target), { recursive: true })
+                fs.renameSync(item.stagedFile, target)
+                targets.push(target)
+              },
+            })),
+          })
+          committed = true
+        } catch (error) {
+          let message = (error as Error).message
+          if (/UNIQUE constraint failed/i.test(message)) {
+            sendJson(response, 409, { error: 'Slug already in use' })
+            return
+          }
+          sendJson(response, 500, { error: message })
+          return
+        }
+
+        let directoryRow = result.directory ?? existingDirectory
+        if (!directoryRow) {
+          sendJson(response, 500, { error: 'Directory vanished after import' })
+          return
+        }
+        let files = result.files.map((item, index) => ({
+          slug: item.file.slug,
+          filename: item.version?.filename ?? plan[index].filename,
+          size: item.version?.size ?? plan[index].size,
+          viewer: item.version
+            ? resolveViewer(uploadsDir, item.version)
+            : 'download',
+        }))
+        sendJson(response, 201, {
+          directory: {
+            id: directoryRow.id,
+            slug: directoryRow.slug,
+            title: directoryRow.title,
+            url: `/d/${directoryRow.slug}`,
+            share_url: `/d/${directoryRow.slug}?key=${encodeURIComponent(directoryRow.view_key)}`,
+            view_key: directoryRow.view_key,
+            edit_key: directoryRow.edit_key,
+          },
+          files,
+          skipped,
+        })
+      } finally {
+        if (archive) await Promise.resolve(archive.close()).catch(() => {})
+        fs.rmSync(tmpFile, { force: true })
+        for (let item of staging) {
+          fs.rmSync(item.stagedFile, { force: true })
+        }
+        if (!committed) {
+          for (let target of targets) fs.rmSync(target, { force: true })
+        }
       }
       return
     }

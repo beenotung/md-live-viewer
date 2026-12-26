@@ -100,6 +100,19 @@ export type InsertResult =
   | { ok: true; version: FileVersionRow }
   | { ok: false; current_version: number }
 
+export type ImportFile = {
+  file: NewFile
+  version: NewVersion
+  /** Receives the new version id before COMMIT so its blob can be moved into place. */
+  onBlobReady?: (versionId: number) => void
+}
+
+export type ImportResult = {
+  /** The newly created directory, or null when importing into an existing one. */
+  directory: DirectoryRow | null
+  files: FileWithVersion[]
+}
+
 export type FileListOptions = {
   includeDeleted?: boolean
   /** Number = members of that directory; null = loose files only. */
@@ -141,6 +154,15 @@ export type Store = {
     version: NewVersion,
     onBlobReady?: (versionId: number) => void,
   ): FileWithVersion
+  /**
+   * Insert an optional new directory and all its member files in one
+   * transaction, so a failed import leaves neither a half-built directory nor
+   * partial members. Each blob is moved through `onBlobReady` before COMMIT.
+   */
+  createFilesWithVersions(input: {
+    directory?: NewDirectory
+    files: ImportFile[]
+  }): ImportResult
   getFile(id: number): FileRow | null
   /** A loose file by slug; directory members are addressed by directory_id + slug. */
   getFileBySlug(slug: string): FileRow | null
@@ -435,6 +457,88 @@ export async function openStore(options: StoreOptions): Promise<Store> {
       throw new Error('file vanished after insert')
     }
     return { file: createdFile, version: createdVersion }
+  }
+
+  function createFilesWithVersions(input: {
+    directory?: NewDirectory
+    files: ImportFile[]
+  }): ImportResult {
+    let directoryId: number | null = null
+    let fileIds: number[] = []
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      if (input.directory) {
+        let directoryResult = db
+          .prepare(
+            /* sql */ `INSERT INTO directory (
+               slug, title, view_key, edit_key, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            input.directory.slug,
+            input.directory.title,
+            input.directory.view_key,
+            input.directory.edit_key,
+            input.directory.now,
+            input.directory.now,
+          )
+        directoryId = Number(directoryResult.lastInsertRowid)
+      }
+      for (let item of input.files) {
+        let directory_id = directoryId ?? item.file.directory_id ?? null
+        let fileResult = db
+          .prepare(
+            /* sql */ `INSERT INTO file (
+               slug, directory_id, view_key, edit_key, view_expires_at,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            item.file.slug,
+            directory_id,
+            item.file.view_key,
+            item.file.edit_key,
+            item.file.view_expires_at ?? null,
+            item.file.now,
+            item.file.now,
+          )
+        let fileId = Number(fileResult.lastInsertRowid)
+        let versionResult = db
+          .prepare(
+            /* sql */ `INSERT INTO file_version (
+               file_id, version, filename, size, title, mime_type,
+               lines_added, lines_removed, created_at, updated_at
+             ) VALUES (?, 1, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+          )
+          .run(
+            fileId,
+            item.version.filename,
+            item.version.size,
+            item.version.title,
+            item.version.mime_type,
+            item.version.now,
+            item.version.now,
+          )
+        item.onBlobReady?.(Number(versionResult.lastInsertRowid))
+        db.prepare(
+          /* sql */ 'UPDATE file SET current_version = 1 WHERE id = ?',
+        ).run(fileId)
+        fileIds.push(fileId)
+      }
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+
+    let directory = directoryId === null ? null : getDirectory(directoryId)
+    let files = fileIds.map(id => {
+      let file = getFile(id)
+      let version = getCurrentVersion(id)
+      if (!file || !version) throw new Error('file vanished after insert')
+      return { file, version }
+    })
+    return { directory, files }
   }
 
   function insertVersion(input: {
@@ -864,6 +968,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
   return {
     close: () => db.close(),
     createFileWithVersion,
+    createFilesWithVersions,
     getFile,
     getFileBySlug,
     getMemberFile,
