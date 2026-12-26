@@ -3868,6 +3868,128 @@ function setupForgetKey(file: SharedFile) {
   })
 }
 
+const DIRECTORY_VIEW_KEY = 'md-live-viewer:dir-view'
+type DirectoryView = 'list' | 'grid'
+
+function readDirectoryView(): DirectoryView {
+  try {
+    return localStorage.getItem(DIRECTORY_VIEW_KEY) === 'grid' ? 'grid' : 'list'
+  } catch {
+    return 'list'
+  }
+}
+
+function saveDirectoryView(view: DirectoryView) {
+  try {
+    localStorage.setItem(DIRECTORY_VIEW_KEY, view)
+  } catch {
+    // private mode / disabled storage: the toggle still works for this page
+  }
+}
+
+/** Preview block for a grid card; only images and videos fetch their bytes. */
+function renderDirectoryPreview(
+  directory: SharedDirectory,
+  entry: SharedDirectoryFile,
+): HTMLElement {
+  let preview = document.createElement('div')
+  preview.className = 'directory-preview'
+  if (entry.viewer === 'image') {
+    let image = document.createElement('img')
+    image.src = directoryRawUrl(directory.slug, entry.filename)
+    image.alt = ''
+    image.loading = 'lazy'
+    image.decoding = 'async'
+    preview.append(image)
+    return preview
+  }
+  if (entry.viewer === 'video') {
+    let video = document.createElement('video')
+    video.src = directoryRawUrl(directory.slug, entry.filename)
+    video.preload = 'metadata'
+    video.muted = true
+    video.setAttribute('muted', '')
+    video.playsInline = true
+    preview.append(video)
+    let play = document.createElement('span')
+    play.className = 'directory-play'
+    play.setAttribute('aria-hidden', 'true')
+    play.textContent = '▶'
+    preview.append(play)
+    return preview
+  }
+  let labels: Record<string, string> = {
+    markdown: 'MD',
+    text: 'TXT',
+    pdf: 'PDF',
+    audio: 'AUDIO',
+  }
+  let badge = document.createElement('span')
+  badge.className = 'directory-badge'
+  badge.dataset.kind = entry.viewer
+  badge.textContent = labels[entry.viewer] ?? 'FILE'
+  preview.append(badge)
+  return preview
+}
+
+function renderDirectoryList(directory: SharedDirectory): HTMLElement {
+  let list = document.createElement('ul')
+  list.className = 'directory-list'
+  for (let entry of directory.files) {
+    let item = document.createElement('li')
+    let link = document.createElement('a')
+    link.className = 'directory-file'
+    link.href = entry.url
+    let name = document.createElement('span')
+    name.className = 'name'
+    name.textContent = entry.title || entry.filename || entry.slug
+    let meta = document.createElement('span')
+    meta.className = 'meta'
+    meta.textContent = [
+      entry.filename,
+      formatBytes(entry.size),
+      `v${entry.version}`,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    link.append(name, meta)
+    item.append(link)
+    list.append(item)
+  }
+  return list
+}
+
+function renderDirectoryGrid(directory: SharedDirectory): HTMLElement {
+  let grid = document.createElement('ul')
+  grid.className = 'directory-grid'
+  for (let entry of directory.files) {
+    let item = document.createElement('li')
+    let link = document.createElement('a')
+    link.className = 'directory-card'
+    link.href = entry.url
+    link.append(renderDirectoryPreview(directory, entry))
+    let info = document.createElement('div')
+    info.className = 'directory-card-info'
+    let name = document.createElement('span')
+    name.className = 'name'
+    name.textContent = entry.title || entry.filename || entry.slug
+    let meta = document.createElement('span')
+    meta.className = 'meta'
+    meta.textContent = [
+      entry.filename,
+      formatBytes(entry.size),
+      `v${entry.version}`,
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    info.append(name, meta)
+    link.append(info)
+    item.append(link)
+    grid.append(item)
+  }
+  return grid
+}
+
 function renderDirectoryPage(
   directory: SharedDirectory,
   share_key: string | null,
@@ -3963,30 +4085,38 @@ function renderDirectoryPage(
     empty.textContent = 'No files in this directory yet.'
     page.append(empty)
   } else {
-    let list = document.createElement('ul')
-    list.className = 'directory-list'
-    for (let entry of directory.files) {
-      let item = document.createElement('li')
-      let link = document.createElement('a')
-      link.className = 'directory-file'
-      link.href = entry.url
-      let name = document.createElement('span')
-      name.className = 'name'
-      name.textContent = entry.title || entry.filename || entry.slug
-      let meta = document.createElement('span')
-      meta.className = 'meta'
-      meta.textContent = [
-        entry.filename,
-        formatBytes(entry.size),
-        `v${entry.version}`,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-      link.append(name, meta)
-      item.append(link)
-      list.append(item)
+    let view: DirectoryView = readDirectoryView()
+    let toggle = document.createElement('div')
+    toggle.className = 'directory-view-toggle'
+    toggle.setAttribute('role', 'group')
+    toggle.setAttribute('aria-label', 'Directory layout')
+    let listBtn = document.createElement('button')
+    listBtn.type = 'button'
+    listBtn.textContent = 'List'
+    let gridBtn = document.createElement('button')
+    gridBtn.type = 'button'
+    gridBtn.textContent = 'Grid'
+    let body = document.createElement('div')
+    let applyView = () => {
+      listBtn.setAttribute('aria-pressed', String(view === 'list'))
+      gridBtn.setAttribute('aria-pressed', String(view === 'grid'))
+      body.replaceChildren(
+        view === 'grid'
+          ? renderDirectoryGrid(directory)
+          : renderDirectoryList(directory),
+      )
     }
-    page.append(list)
+    let setView = (next: DirectoryView) => {
+      if (next === view) return
+      view = next
+      saveDirectoryView(view)
+      applyView()
+    }
+    listBtn.onclick = () => setView('list')
+    gridBtn.onclick = () => setView('grid')
+    toggle.append(listBtn, gridBtn)
+    applyView()
+    page.append(toggle, body)
   }
   content.replaceChildren(page)
   content.scrollTop = 0

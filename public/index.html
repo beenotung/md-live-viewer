@@ -88,6 +88,12 @@
         background: var(--panel);
         flex: none;
       }
+      @media (max-width: 32rem) {
+        header {
+          gap: 0.4rem;
+          padding: 0.5rem;
+        }
+      }
       header .brand {
         font-weight: 600;
         white-space: nowrap;
@@ -1597,6 +1603,129 @@
         color: var(--muted);
         font-size: 0.8rem;
         white-space: nowrap;
+      }
+      .directory-view-toggle {
+        display: inline-flex;
+        margin-top: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.45rem;
+        overflow: hidden;
+        background: var(--panel);
+      }
+      .directory-view-toggle button {
+        margin: 0;
+        padding: 0.35rem 0.75rem;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 0.85rem;
+        cursor: pointer;
+      }
+      .directory-view-toggle button + button {
+        border-left: 1px solid var(--border);
+      }
+      .directory-view-toggle button:hover {
+        color: var(--fg);
+      }
+      .directory-view-toggle button[aria-pressed='true'] {
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-weight: 600;
+      }
+      .directory-grid {
+        list-style: none;
+        margin: 1rem 0 0;
+        padding: 0;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr));
+        gap: 0.75rem;
+      }
+      .directory-grid li {
+        min-width: 0;
+      }
+      .directory-card {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        min-width: 0;
+        overflow: hidden;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background: var(--panel);
+        color: inherit;
+        text-decoration: none;
+      }
+      .directory-card:hover {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .directory-preview {
+        position: relative;
+        width: 100%;
+        height: 9rem;
+        flex: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        border-bottom: 1px solid var(--border);
+        background: rgba(127, 127, 127, 0.1);
+      }
+      #content .directory-card img.zoomable {
+        cursor: pointer;
+      }
+      .directory-preview img,
+      .directory-preview video {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        background: var(--bg);
+      }
+      .directory-play {
+        position: absolute;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        width: 2.25rem;
+        height: 2.25rem;
+        padding-left: 0.15rem;
+        border-radius: 999px;
+        background: rgba(0, 0, 0, 0.55);
+        color: #fff;
+        font-size: 0.9rem;
+        pointer-events: none;
+      }
+      .directory-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0.35rem 0.6rem;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+        background: var(--bg);
+        color: var(--muted);
+        font-size: 0.85rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+      }
+      .directory-card-info {
+        display: flex;
+        flex-direction: column;
+        gap: 0.15rem;
+        min-width: 0;
+        padding: 0.65rem 0.75rem 0.75rem;
+      }
+      .directory-card-info .name {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .directory-card-info .meta {
+        color: var(--muted);
+        font-size: 0.8rem;
+        overflow-wrap: anywhere;
       }
       .key-prompt .error {
         color: #dc2626;
