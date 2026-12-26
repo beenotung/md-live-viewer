@@ -431,3 +431,24 @@ test('archive falls back to the member slug when no safe filename remains', asyn
     },
   )
 })
+
+test('two members with the same filename get distinct entries', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive }) => {
+      let directory = await createDirectory('Duplicate Names')
+      await upload(directory.slug, 'index.md', 'text/markdown', 'first\n')
+      await upload(directory.slug, 'index.md', 'text/markdown', 'second\n')
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+      assert.deepEqual(
+        entries.map(entry => entry.name).sort(),
+        ['index (2).md', 'index.md'],
+      )
+      assert.deepEqual(
+        entries.map(entry => entry.data.toString()).sort(),
+        ['first\n', 'second\n'],
+      )
+    },
+  )
+})

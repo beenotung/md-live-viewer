@@ -168,13 +168,26 @@ export async function* zipStream(
   }
   let offset = 0
   let records: CentralRecord[] = []
+  let usedNames = new Set<string>()
 
   for (let source of sources) {
     let safeName = sanitizeZipEntryName(source.name)
     if (!safeName) {
       throw new Error(`zip entry name is empty after sanitisation: ${source.name}`)
     }
-    let name = Buffer.from(safeName, 'utf8')
+    let entryName = safeName
+    if (usedNames.has(entryName)) {
+      let dot = safeName.lastIndexOf('.')
+      let stem = dot > 0 ? safeName.slice(0, dot) : safeName
+      let ext = dot > 0 ? safeName.slice(dot) : ''
+      let counter = 2
+      do {
+        entryName = `${stem} (${counter})${ext}`
+        counter++
+      } while (usedNames.has(entryName))
+    }
+    usedNames.add(entryName)
+    let name = Buffer.from(entryName, 'utf8')
     let { dosTime, dosDate } = dosDateTime(source.mtime ?? new Date())
     let localOffset = offset
 

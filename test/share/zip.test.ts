@@ -205,6 +205,24 @@ test('zip stream rejects an entry name with nothing safe left', async () => {
   )
 })
 
+test('duplicate entry names are suffixed and keep their own data', async () => {
+  let archive = await collectZip([
+    sourceFrom('index.md', Buffer.from('first')),
+    sourceFrom('index.md', Buffer.from('second')),
+    sourceFrom('index.md', Buffer.from('third')),
+    sourceFrom('sub/index.md', Buffer.from('nested')),
+  ])
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    ['index.md', 'index (2).md', 'index (3).md', 'index (4).md'],
+  )
+  assert.deepEqual(
+    entries.map(entry => entry.data.toString()),
+    ['first', 'second', 'third', 'nested'],
+  )
+})
+
 test('zip stream keeps UTF-8 names and marks entries Unix files so unzip decodes them', async () => {
   let files: [string, string][] = [
     ['遊戲.md', '# 遊戲\n'],
