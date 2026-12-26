@@ -70,7 +70,7 @@ type ViewerHarness = {
     mime: string
     body: string | Buffer
     directory?: string
-  }) => Promise<{ id: number; slug: string; version: number }>
+  }) => Promise<{ id: number; slug: string; version: number; view_key?: string | null }>
   createDirectory: (title: string) => Promise<{
     id: number
     slug: string
@@ -120,7 +120,12 @@ async function withViewerServer(
         body: input.body as BodyInit,
       })
       assert.equal(response.status, 201)
-      return (await response.json()) as { id: number; slug: string; version: number }
+      return (await response.json()) as {
+        id: number
+        slug: string
+        version: number
+        view_key?: string | null
+      }
     }
     let createDirectory: ViewerHarness['createDirectory'] = async title => {
       let response = await fetch(`${base}/api/admin/directories`, {
@@ -248,5 +253,132 @@ test('non-zip and corrupt zip keep viewer download', async () => {
     assert.equal(corruptFile.viewer, 'download')
     assert.equal(corruptFile.entries, undefined)
     assert.equal(typeof corruptFile.archive_error, 'string')
+  })
+})
+
+test('a loose zip entry streams decompressed bytes and gates credentials and paths', async () => {
+  await withViewerServer(async harness => {
+    let notes = Buffer.from('# Notes\n\nSome notes.\n')
+    let picture = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x10,
+    ])
+    let zip = makeStoredZip([
+      { path: 'notes/index.md', data: notes },
+      { path: 'notes/assets/pic.png', data: picture },
+    ])
+    let created = await harness.upload({
+      filename: 'bundle.zip',
+      mime: 'application/zip',
+      body: zip,
+    })
+    assert.ok(created.view_key)
+    let auth = { authorization: `Bearer ${created.view_key}` }
+
+    let md = await fetch(
+      `${harness.base}/raw/${created.slug}?entry=${encodeURIComponent('notes/index.md')}`,
+      { headers: auth },
+    )
+    assert.equal(md.status, 200)
+    assert.equal(md.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    assert.equal(md.headers.get('content-length'), String(notes.length))
+    assert.equal(md.headers.get('accept-ranges'), null)
+    assert.deepEqual(Buffer.from(await md.arrayBuffer()), notes)
+
+    let png = await fetch(
+      `${harness.base}/raw/${created.slug}?entry=${encodeURIComponent('notes/assets/pic.png')}`,
+      { headers: auth },
+    )
+    assert.equal(png.status, 200)
+    assert.equal(png.headers.get('content-type'), 'image/png')
+    assert.equal(png.headers.get('content-length'), String(picture.length))
+    assert.match(png.headers.get('content-disposition') ?? '', /^inline; filename\*=UTF-8''pic\.png$/)
+    assert.deepEqual(Buffer.from(await png.arrayBuffer()), picture)
+
+    let range = await fetch(
+      `${harness.base}/raw/${created.slug}?entry=${encodeURIComponent('notes/index.md')}`,
+      { headers: { ...auth, range: 'bytes=0-3' } },
+    )
+    assert.equal(range.status, 200)
+    assert.equal(range.headers.get('content-range'), null)
+    assert.deepEqual(Buffer.from(await range.arrayBuffer()), notes)
+
+    for (let badEntry of [
+      '../x',
+      '/etc/passwd',
+      'notes/../index.md',
+      'notes/missing.md',
+      '',
+    ]) {
+      let missing = await fetch(
+        `${harness.base}/raw/${created.slug}?entry=${encodeURIComponent(badEntry)}`,
+        { headers: auth },
+      )
+      assert.equal(missing.status, 404, badEntry)
+      await missing.arrayBuffer()
+    }
+
+    let anonymous = await fetch(
+      `${harness.base}/raw/${created.slug}?entry=${encodeURIComponent('notes/index.md')}`,
+    )
+    assert.equal(anonymous.status, 401)
+    await anonymous.arrayBuffer()
+  })
+})
+
+test('a directory member zip entry downloads through the directory raw route', async () => {
+  await withViewerServer(async harness => {
+    let notes = Buffer.from('directory member note\n')
+    let picture = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03])
+    let zip = makeStoredZip([
+      { path: 'notes/index.md', data: notes },
+      { path: 'notes/assets/pic.png', data: picture },
+    ])
+    let directory = await harness.createDirectory('Zip Members')
+    let member = await harness.upload({
+      filename: 'bundle.zip',
+      mime: 'application/zip',
+      body: zip,
+      directory: directory.slug,
+    })
+    let auth = { authorization: `Bearer ${directory.view_key}` }
+    let prefix = `${harness.base}/d/${directory.slug}/raw/${member.slug}`
+
+    let md = await fetch(
+      `${prefix}?entry=${encodeURIComponent('notes/index.md')}`,
+      { headers: auth },
+    )
+    assert.equal(md.status, 200)
+    assert.equal(md.headers.get('content-type'), 'text/markdown; charset=utf-8')
+    assert.equal(md.headers.get('content-length'), String(notes.length))
+    assert.deepEqual(Buffer.from(await md.arrayBuffer()), notes)
+
+    let png = await fetch(
+      `${prefix}?entry=${encodeURIComponent('notes/assets/pic.png')}`,
+      { headers: auth },
+    )
+    assert.equal(png.status, 200)
+    assert.equal(png.headers.get('content-type'), 'image/png')
+    assert.equal(png.headers.get('content-length'), String(picture.length))
+    assert.deepEqual(Buffer.from(await png.arrayBuffer()), picture)
+
+    let missing = await fetch(
+      `${prefix}?entry=${encodeURIComponent('notes/../secret')}`,
+      { headers: auth },
+    )
+    assert.equal(missing.status, 404)
+    await missing.arrayBuffer()
+
+    let anonymous = await fetch(
+      `${prefix}?entry=${encodeURIComponent('notes/index.md')}`,
+    )
+    assert.equal(anonymous.status, 401)
+    await anonymous.arrayBuffer()
+
+    let admin = await fetch(
+      `${prefix}?entry=${encodeURIComponent('notes/index.md')}`,
+      { headers: { cookie: harness.adminCookie } },
+    )
+    assert.equal(admin.status, 200)
+    assert.deepEqual(Buffer.from(await admin.arrayBuffer()), notes)
   })
 })

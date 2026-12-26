@@ -2639,6 +2639,65 @@ export function createShareServer(
     return null
   }
 
+  async function serveZipEntry(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    version: FileVersionRow,
+    entryPath: string,
+    method: string,
+  ): Promise<void> {
+    let archive: ZipArchive | null = null
+    try {
+      try {
+        archive = await openZip(
+          blobPath(uploadsDir, version.id, version.filename),
+        )
+      } catch {
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      let entry = archive.entries.find(candidate => candidate.path === entryPath)
+      if (!entry) {
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      let contentType = contentTypeForPath(entry.path)
+      let active = isActiveContent(contentType, entry.path)
+      let baseName = entry.path.split('/').pop() || entry.path
+      let headers: http.OutgoingHttpHeaders = {
+        'Content-Type': active ? 'text/plain; charset=utf-8' : contentType,
+        'Content-Length': entry.size,
+        'Content-Disposition': `${active ? 'attachment' : 'inline'}; filename*=UTF-8''${encodeURIComponent(baseName)}`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'private, no-cache',
+      }
+      let stream: Readable
+      try {
+        stream = archive.openEntry(entry)
+      } catch {
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      if (method === 'HEAD') {
+        stream.destroy()
+        response.writeHead(200, headers)
+        response.end()
+        return
+      }
+      response.writeHead(200, headers)
+      try {
+        await pipeline(stream, response)
+      } catch {
+        response.destroy()
+      }
+    } finally {
+      if (archive) await archive.close()
+    }
+  }
+
   async function serveRawVersion(
     request: http.IncomingMessage,
     response: http.ServerResponse,
@@ -4042,6 +4101,11 @@ export function createShareServer(
         response.end('Not found')
         return
       }
+      let entryPath = url.searchParams.get('entry')
+      if (entryPath !== null) {
+        await serveZipEntry(request, response, version, entryPath, method)
+        return
+      }
       await serveRawVersion(request, response, version, method)
       return
     }
@@ -4090,6 +4154,11 @@ export function createShareServer(
       if (!version || version.deleted_at) {
         response.writeHead(404)
         response.end('Not found')
+        return
+      }
+      let entryPath = url.searchParams.get('entry')
+      if (entryPath !== null) {
+        await serveZipEntry(request, response, version, entryPath, method)
         return
       }
       await serveRawVersion(request, response, version, method)
