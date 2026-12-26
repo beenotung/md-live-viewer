@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { blobPath } from '../../src/share/blob.ts'
 import { createShareServer, parseShareArgs } from '../../src/share/server.ts'
 import { openStore } from '../../src/share/store.ts'
 
@@ -549,6 +550,778 @@ test('--max-upload caps the body and leaves no temp file behind', async () => {
       await fetch(`${base}/api/admin/files`, { headers: { cookie } })
     ).json()
     assert.deepEqual(list, [])
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share /raw serves byte ranges without bypassing the key', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Ranges'])
+  let secrets = {
+    adminKey: 'a_range_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('ten.txt'),
+        'X-Slug': 'ten',
+      },
+      body: 'abcdefghij',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number; view_key: string }
+    let raw = `${base}/raw/ten`
+
+    let full = await fetch(raw, { headers: { cookie } })
+    assert.equal(full.status, 200)
+    assert.equal(full.headers.get('accept-ranges'), 'bytes')
+    assert.equal(full.headers.get('content-length'), '10')
+    assert.match(full.headers.get('content-disposition') ?? '', /^inline;/)
+    assert.equal(await full.text(), 'abcdefghij')
+
+    let partial = await fetch(raw, {
+      headers: { cookie, range: 'bytes=2-5' },
+    })
+    assert.equal(partial.status, 206)
+    assert.equal(partial.headers.get('content-range'), 'bytes 2-5/10')
+    assert.equal(partial.headers.get('content-length'), '4')
+    assert.equal(await partial.text(), 'cdef')
+
+    let open = await fetch(raw, { headers: { cookie, range: 'bytes=7-' } })
+    assert.equal(open.status, 206)
+    assert.equal(open.headers.get('content-range'), 'bytes 7-9/10')
+    assert.equal(await open.text(), 'hij')
+
+    let suffix = await fetch(raw, { headers: { cookie, range: 'bytes=-4' } })
+    assert.equal(suffix.status, 206)
+    assert.equal(suffix.headers.get('content-range'), 'bytes 6-9/10')
+    assert.equal(await suffix.text(), 'ghij')
+
+    let clamped = await fetch(raw, {
+      headers: { cookie, range: 'bytes=8-500' },
+    })
+    assert.equal(clamped.status, 206)
+    assert.equal(clamped.headers.get('content-range'), 'bytes 8-9/10')
+    assert.equal(await clamped.text(), 'ij')
+
+    let beyond = await fetch(raw, { headers: { cookie, range: 'bytes=10-' } })
+    assert.equal(beyond.status, 416)
+    assert.equal(beyond.headers.get('content-range'), 'bytes */10')
+    assert.equal((await beyond.text()).length, 0)
+
+    let malformed = await fetch(raw, {
+      headers: { cookie, range: 'bytes=abc' },
+    })
+    assert.equal(malformed.status, 200)
+    assert.equal(malformed.headers.get('content-range'), null)
+    assert.equal(await malformed.text(), 'abcdefghij')
+
+    let multiple = await fetch(raw, {
+      headers: { cookie, range: 'bytes=0-1,5-6' },
+    })
+    assert.equal(multiple.status, 200)
+    assert.equal(multiple.headers.get('content-range'), null)
+    assert.equal(await multiple.text(), 'abcdefghij')
+
+    // HEAD carries the same headers as GET and no body.
+    let headFull = await fetch(raw, { method: 'HEAD', headers: { cookie } })
+    assert.equal(headFull.status, 200)
+    assert.equal(headFull.headers.get('accept-ranges'), 'bytes')
+    assert.equal(headFull.headers.get('content-length'), '10')
+    assert.equal((await headFull.text()).length, 0)
+
+    let headPartial = await fetch(raw, {
+      method: 'HEAD',
+      headers: { cookie, range: 'bytes=2-5' },
+    })
+    assert.equal(headPartial.status, 206)
+    assert.equal(headPartial.headers.get('content-range'), 'bytes 2-5/10')
+    assert.equal(headPartial.headers.get('content-length'), '4')
+    assert.equal((await headPartial.text()).length, 0)
+
+    let headBeyond = await fetch(raw, {
+      method: 'HEAD',
+      headers: { cookie, range: 'bytes=10-' },
+    })
+    assert.equal(headBeyond.status, 416)
+    assert.equal(headBeyond.headers.get('content-range'), 'bytes */10')
+    assert.equal((await headBeyond.text()).length, 0)
+
+    // The view key works for a range; no key is still refused.
+    let bearer = await fetch(raw, {
+      headers: {
+        authorization: `Bearer ${created.view_key}`,
+        range: 'bytes=0-3',
+      },
+    })
+    assert.equal(bearer.status, 206)
+    assert.equal(await bearer.text(), 'abcd')
+
+    let anonymous = await fetch(raw, { headers: { range: 'bytes=0-3' } })
+    assert.equal(anonymous.status, 401)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share /raw sends a strong ETag per version, and answers 304', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Validators'])
+  let secrets = {
+    adminKey: 'a_etag_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('validators.txt'),
+        'X-Slug': 'validators',
+      },
+      body: 'first version',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+
+    let first = await fetch(`${base}/raw/validators`, { headers: { cookie } })
+    assert.equal(first.status, 200)
+    let etag = first.headers.get('etag')
+    // A strong validator: quoted, not `W/`, and tied to the version row.
+    assert.match(etag ?? '', /^"v\d+"$/)
+    assert.equal(await first.text(), 'first version')
+
+    let notModified = await fetch(`${base}/raw/validators`, {
+      headers: { cookie, 'if-none-match': etag! },
+    })
+    assert.equal(notModified.status, 304)
+    assert.equal(notModified.headers.get('etag'), etag)
+    assert.equal((await notModified.text()).length, 0)
+
+    // The property that makes resume safe: a new version changes the ETag.
+    let versionUpload = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent('validators.txt'),
+          'X-Expected-Version': '1',
+        },
+        body: 'second version, longer',
+      },
+    )
+    assert.equal(versionUpload.status, 200)
+
+    let second = await fetch(`${base}/raw/validators`, { headers: { cookie } })
+    assert.equal(second.status, 200)
+    assert.notEqual(second.headers.get('etag'), etag)
+    assert.equal(await second.text(), 'second version, longer')
+
+    // An old validator must not be answered with 304 for the new content.
+    let stale = await fetch(`${base}/raw/validators`, {
+      headers: { cookie, 'if-none-match': etag! },
+    })
+    assert.equal(stale.status, 200)
+    assert.equal(await stale.text(), 'second version, longer')
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share /raw answers a stale If-Range with the whole new version', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'If-Range'])
+  let secrets = {
+    adminKey: 'a_ifrange_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/plain',
+        'X-Filename': encodeURIComponent('resume.txt'),
+        'X-Slug': 'resume',
+      },
+      body: 'first version',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number }
+    let old = (await fetch(`${base}/raw/resume`, { headers: { cookie } }))
+      .headers.get('etag')!
+    assert.match(old, /^"v\d+"$/)
+
+    // A new upload of the same slug: the bytes behind the URL changed.
+    let versionUpload = await fetch(
+      `${base}/api/admin/files/${created.id}/versions`,
+      {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent('resume.txt'),
+          'X-Expected-Version': '1',
+        },
+        body: 'second version, longer',
+      },
+    )
+    assert.equal(versionUpload.status, 200)
+    let current = 'second version, longer'
+    let fresh = (await fetch(`${base}/raw/resume`, { headers: { cookie } }))
+      .headers.get('etag')!
+    assert.notEqual(fresh, old)
+
+    // The current validator honours the range.
+    let matched = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, range: 'bytes=0-5', 'if-range': fresh },
+    })
+    assert.equal(matched.status, 206)
+    assert.equal(matched.headers.get('content-range'), `bytes 0-5/${current.length}`)
+    assert.equal(matched.headers.get('content-length'), '6')
+    assert.equal(await matched.text(), 'second')
+
+    // The validator from before the upload must not splice: whole body, 200.
+    let stale = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, range: 'bytes=0-5', 'if-range': old },
+    })
+    assert.equal(stale.status, 200)
+    assert.equal(stale.headers.get('content-range'), null)
+    assert.equal(stale.headers.get('content-length'), String(current.length))
+    assert.equal(await stale.text(), current)
+
+    // A stale validator wins over an unsatisfiable range too: 200, not 416.
+    let unsatisfiable = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, range: 'bytes=999999-', 'if-range': old },
+    })
+    assert.equal(unsatisfiable.status, 200)
+    assert.equal(unsatisfiable.headers.get('content-range'), null)
+    assert.equal(await unsatisfiable.text(), current)
+
+    // Without a Range, If-Range is meaningless and changes nothing.
+    let plain = await fetch(`${base}/raw/resume`, {
+      headers: { cookie, 'if-range': old },
+    })
+    assert.equal(plain.status, 200)
+    assert.equal(await plain.text(), current)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share /raw answers 404 when the row exists but its blob is gone', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Lost blob'])
+  let secrets = {
+    adminKey: 'a_lost_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = async (slug: string, filename: string, body: string) => {
+      let response = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/plain',
+          'X-Filename': encodeURIComponent(filename),
+          'X-Slug': slug,
+        },
+        body,
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as { id: number; slug: string }
+    }
+    let lost = await upload('lost', 'lost.txt', 'gone soon')
+    let kept = await upload('kept', 'kept.txt', 'kept!')
+
+    // Delete the payload but not the row: the same window as a row inserted
+    // before its atomic rename lands, or a purge that raced the request.
+    let version = store.getCurrentVersion(lost.id)
+    assert.ok(version, 'the upload must have a current version')
+    let blob = blobPath(path.join(dataDir, 'uploads'), version.id, version.filename)
+    assert.ok(fs.existsSync(blob), 'the upload must have written a blob')
+    fs.rmSync(blob)
+
+    let missing = await fetch(`${base}/raw/${lost.slug}`, { headers: { cookie } })
+    assert.equal(missing.status, 404)
+    assert.equal(await missing.text(), 'Not found')
+    assert.equal(store.getFileBySlug('lost')?.deleted_at, null)
+
+    // The same instance still serves the untouched blob, whole and ranged.
+    let healthy = await fetch(`${base}/raw/${kept.slug}`, { headers: { cookie } })
+    assert.equal(healthy.status, 200)
+    assert.equal(healthy.headers.get('content-length'), '5')
+    assert.equal(await healthy.text(), 'kept!')
+
+    let partial = await fetch(`${base}/raw/${kept.slug}`, {
+      headers: { cookie, range: 'bytes=1-3' },
+    })
+    assert.equal(partial.status, 206)
+    assert.equal(partial.headers.get('content-range'), 'bytes 1-3/5')
+    assert.equal(partial.headers.get('content-length'), '3')
+    assert.equal(await partial.text(), 'ept')
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('share recognises audio and video by extension when the upload declares no usable type', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Media'])
+  let secrets = {
+    adminKey: 'a_media_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    // A Buffer body makes fetch send no Content-Type at all, like `curl -T`.
+    let upload = async (
+      filename: string,
+      mime: string | null,
+      slug: string,
+      body: BodyInit,
+    ) => {
+      let headers: Record<string, string> = {
+        cookie,
+        'X-Filename': encodeURIComponent(filename),
+        'X-Slug': slug,
+      }
+      if (mime !== null) headers['Content-Type'] = mime
+      let response = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers,
+        body,
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as {
+        id: number
+        slug: string
+        viewer: string
+      }
+    }
+
+    let octets = 'application/octet-stream'
+
+    // the regression: curl -T song.m4a sends application/octet-stream
+    let m4a = await upload(
+      'mime-check.m4a',
+      octets,
+      'mime-m4a',
+      Buffer.from([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]),
+    )
+    assert.equal(m4a.viewer, 'audio')
+
+    // absent type is as unhelpful as application/octet-stream
+    let mp3 = await upload('track.mp3', null, 'mime-mp3', Buffer.alloc(32, 0x55))
+    assert.equal(mp3.viewer, 'audio')
+
+    let mp4 = await upload('clip.mp4', octets, 'mime-mp4', Buffer.alloc(32, 0x55))
+    assert.equal(mp4.viewer, 'video')
+
+    let webm = await upload('clip.webm', octets, 'mime-webm', Buffer.alloc(32, 0x55))
+    assert.equal(webm.viewer, 'video')
+
+    // raw bytes need a playable type, not octet-stream: the browser checks it
+    let rawM4a = await fetch(`${base}/raw/mime-m4a`, { headers: { cookie } })
+    assert.equal(rawM4a.status, 200)
+    assert.equal(rawM4a.headers.get('content-type'), 'audio/mp4')
+    assert.match(rawM4a.headers.get('content-disposition') ?? '', /^inline;/)
+
+    // active content must keep the byte probe and the containment headers
+    let html = await upload(
+      'page.html',
+      octets,
+      'mime-html',
+      Buffer.from('<!doctype html>\u0000<script>alert(1)</script>'),
+    )
+    assert.equal(html.viewer, 'download')
+    let rawHtml = await fetch(`${base}/raw/mime-html`, { headers: { cookie } })
+    assert.equal(rawHtml.status, 200)
+    assert.equal(rawHtml.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.match(rawHtml.headers.get('content-disposition') ?? '', /^attachment;/)
+
+    let svg = await upload(
+      'icon.svg',
+      octets,
+      'mime-svg',
+      Buffer.from('<svg xmlns="http://www.w3.org/2000/svg">\u0000</svg>'),
+    )
+    assert.notEqual(svg.viewer, 'image')
+    assert.equal(svg.viewer, 'download')
+    let rawSvg = await fetch(`${base}/raw/mime-svg`, { headers: { cookie } })
+    assert.equal(rawSvg.status, 200)
+    assert.equal(rawSvg.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.match(rawSvg.headers.get('content-disposition') ?? '', /^attachment;/)
+
+    // a real declared type still wins over the extension
+    let declared = await upload(
+      'clip-declared.mp4',
+      'text/plain',
+      'mime-declared',
+      Buffer.from('plain words'),
+    )
+    assert.equal(declared.viewer, 'text')
+    let declaredFile = (await (
+      await fetch(`${base}/api/files/mime-declared`, { headers: { cookie } })
+    ).json()) as { viewer: string; content?: string }
+    assert.equal(declaredFile.viewer, 'text')
+    assert.equal(declaredFile.content, 'plain words')
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('a multi-chunk upload keeps one error listener on the write stream', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Bulk'])
+  let secrets = {
+    adminKey: 'a_bulk_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  let leaks: Error[] = []
+  let collect = (warning: Error) => {
+    if (warning.name === 'MaxListenersExceededWarning') leaks.push(warning)
+  }
+  process.on('warning', collect)
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    // 4 MB arrives as ~64 KB socket reads; measured locally at 56 drain waits,
+    // five times past the 11th listener, where a per-wait leak goes public.
+    let response = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': encodeURIComponent('bulk.bin'),
+      },
+      body: Buffer.alloc(4 * 1024 * 1024, 0x61),
+    })
+    assert.equal(response.status, 201)
+
+    // a warning is emitted on the tick after the listener that tripped it
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.deepEqual(
+      leaks.map(warning => warning.message),
+      [],
+      'the write stream leaked an error listener per backpressure wait',
+    )
+  } finally {
+    process.off('warning', collect)
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('rotate-edit answers 409 when another file owns the key', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Keys'])
+  let secrets = {
+    adminKey: 'a_keys_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let createFile = async (filename: string) => {
+      let upload = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers: {
+          cookie,
+          'Content-Type': 'text/markdown',
+          'X-Filename': encodeURIComponent(filename),
+        },
+        body: '# ' + filename,
+      })
+      assert.equal(upload.status, 201)
+      return (await upload.json()) as {
+        id: number
+        edit_key: string
+      }
+    }
+    let first = await createFile('first.md')
+    let second = await createFile('second.md')
+
+    // The second file owns this key, so the constraint must reject the first
+    let taken = await fetch(
+      `${base}/api/admin/files/${first.id}/rotate-edit`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${first.edit_key}`,
+          'X-Edit-Key': second.edit_key,
+        },
+      },
+    )
+    assert.equal(taken.status, 409)
+    assert.deepEqual(await taken.json(), {
+      error: 'Edit key already in use',
+    })
+
+    // The failed rotation must leave the first file on its original key
+    let keys = await fetch(`${base}/api/admin/files/${first.id}/keys`, {
+      headers: { authorization: `Bearer ${first.edit_key}` },
+    })
+    assert.equal(keys.status, 200)
+    assert.equal(
+      ((await keys.json()) as { edit_key: string }).edit_key,
+      first.edit_key,
+    )
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('rotate-edit accepts a free key and drops the old one', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Keys'])
+  let secrets = {
+    adminKey: 'a_keys_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+
+    let upload = await fetch(`${base}/api/admin/files`, {
+      method: 'POST',
+      headers: {
+        cookie,
+        'Content-Type': 'text/markdown',
+        'X-Filename': encodeURIComponent('note.md'),
+      },
+      body: '# hello',
+    })
+    assert.equal(upload.status, 201)
+    let created = (await upload.json()) as { id: number; edit_key: string }
+
+    let chosen = 'e_free_key_for_this_test'
+    let rotate = await fetch(
+      `${base}/api/admin/files/${created.id}/rotate-edit`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${created.edit_key}`,
+          'X-Edit-Key': chosen,
+        },
+      },
+    )
+    assert.equal(rotate.status, 200)
+    assert.deepEqual(await rotate.json(), { edit_key: chosen })
+
+    let keys = await fetch(`${base}/api/admin/files/${created.id}/keys`, {
+      headers: { authorization: `Bearer ${chosen}` },
+    })
+    assert.equal(keys.status, 200)
+    assert.equal(
+      ((await keys.json()) as { edit_key: string }).edit_key,
+      chosen,
+    )
+
+    // The replaced key must stop opening the file
+    let oldKey = await fetch(`${base}/api/admin/files/${created.id}/keys`, {
+      headers: { authorization: `Bearer ${created.edit_key}` },
+    })
+    assert.equal(oldKey.status, 401)
   } finally {
     store.close()
     await new Promise<void>(resolve => {

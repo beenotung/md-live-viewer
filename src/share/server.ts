@@ -5,25 +5,33 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto'
+import { once } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
+import { planByteRange } from '../shared/byte-range.ts'
+import { ifRangeMatches, matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
+import {
+  answerRequestError,
+  parseRequestUrl,
+} from '../shared/request.ts'
 import { openStore } from './store.ts'
 import type { FileRow, FileVersionRow, Store } from './store.ts'
 
 /**
  * md-share: a key-gated file host.
  *
- * Skeleton stage: serves the shared page in `files` mode and one in-memory
- * demo file. No store and no auth yet.
+ * Every file is a slug with a chain of versions, stored in SQLite with its
+ * view/edit keys and metadata; the payloads live in `uploads/`. Admin access
+ * needs the admin key file, and `/f/<slug>` is the page handed out.
  *
- * The layout this is being built towards:
+ * On disk:
  *
- *   <data>/db.sqlite3                  metadata + markdown content
+ *   <data>/db.sqlite3                  file and file_version rows (the index)
  *   <data>/uploads/<id digits>/<last>.<ext>  payloads, orar-app style sharding
  *   <data>/uploads/.tmp/               in-progress uploads (same fs, atomic rename)
  *
@@ -174,7 +182,7 @@ export function parseShareArgs(
   return options
 }
 
-const HELP = `md-share v${PACKAGE_VERSION} - key-gated markdown host
+const HELP = `md-share v${PACKAGE_VERSION} - key-gated file host
 
 Usage:
   md-share [options]
@@ -189,8 +197,8 @@ Options:
   -h, --help        Show this help
 
 Layout:
-  <data>/db.sqlite3   metadata + markdown content (next stage)
-  <data>/uploads/     pdf/image payloads, sharded under 2-char folders
+  <data>/db.sqlite3   file + file_version rows: slugs, keys, version metadata
+  <data>/uploads/     payload blobs, sharded under 2-char folders
 `
 
 const STATIC_TYPES: Record<string, string> = {
@@ -278,12 +286,10 @@ function sendJson(
 
 function decodeId(raw: string): string | null {
   if (!raw || raw.includes('/')) return null
-  try {
-    let id = decodeURIComponent(raw)
-    return id === '' ? null : id
-  } catch {
-    return null
-  }
+  // A malformed escape is the client's mistake, so it must surface as a 400:
+  // swallowing the URIError here would report it as a missing id instead.
+  let id = decodeURIComponent(raw)
+  return id === '' ? null : id
 }
 
 function servePublic(
@@ -319,6 +325,139 @@ const ADMIN_DAYS = 7
 const VIEW_KEY_PREFIX = 'v_'
 const EDIT_KEY_PREFIX = 'e_'
 
+/**
+ * Consecutive-failure limiter. Ten wrong keys in a row block that purpose for
+ * this client until the window ends; a correct key clears the count, so a
+ * reader who eventually gets in is never locked out. The window starts at the
+ * first failure and is not extended by later ones, and misses that arrive
+ * while blocked are not counted, so a burst cannot extend its own cooldown.
+ *
+ * State lives in memory, so it resets on restart and is per instance — enough
+ * to make online guessing hopeless, not a substitute for a proxy limit.
+ */
+const FAILURE_LIMIT = 10
+const FAILURE_WINDOW_MS = 3 * 60 * 1000
+const failures = new Map<string, { count: number; resetAt: number }>()
+
+/**
+ * Client address for rate limiting.
+ *
+ * Headers are only believed when the immediate peer is a trusted proxy:
+ * loopback, a private LAN, link-local, or a unique-local IPv6 address. That
+ * covers nginx on the same host and a proxy or sidecar on a container network
+ * without configuration, while a client that reaches the app directly from a
+ * public address is never believed — otherwise one request claiming a fresh
+ * `X-Forwarded-For` would mint a fresh bucket per guess and dodge the limit.
+ *
+ * Between the trusted forms, `Forwarded`/`X-Real-IP` are preferred over
+ * `X-Forwarded-For`, because `$proxy_add_x_forwarded_for` *appends*: a client
+ * that sends its own XFF leaves a spoofed address at the left, and only the
+ * hop our proxy added (the rightmost) is trustworthy.
+ */
+function clientIp(request: http.IncomingMessage): string {
+  let peer = normaliseAddress(request.socket.remoteAddress ?? '')
+  if (!isTrustedProxy(peer)) return bucketKey(peer)
+
+  let forwarded = request.headers['forwarded']
+  if (typeof forwarded === 'string') {
+    let match = /for=("?\[?)([^;,"]+)/i.exec(forwarded)
+    if (match) return bucketKey(normaliseAddress(match[2]))
+  }
+  let real = request.headers['x-real-ip']
+  if (typeof real === 'string' && real.trim()) {
+    return bucketKey(normaliseAddress(real.trim()))
+  }
+  let chain = request.headers['x-forwarded-for']
+  if (typeof chain === 'string' && chain.trim()) {
+    let hops = chain.split(',')
+    return bucketKey(normaliseAddress(hops[hops.length - 1].trim()))
+  }
+  return bucketKey(peer)
+}
+
+/** `::ffff:127.0.0.1` → `127.0.0.1`; brackets and ports are stripped. */
+function normaliseAddress(value: string): string {
+  let address = value.trim()
+  // `Forwarded` may carry `[2001:db8::1]:443`, or leave a dangling `]` once
+  // its quotes are gone; in both cases the port is not part of the key.
+  let bracketed = /^\[?([^\]]+)\]:\d+$/.exec(address)
+  if (bracketed) address = bracketed[1]
+  address = address.replace(/^\[|\]$/g, '')
+  if (/^::ffff:/i.test(address)) address = address.slice(7)
+  let withPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/.exec(address)
+  return withPort ? withPort[1] : address
+}
+
+/**
+ * Peers whose forwarded-address headers are believed: loopback, RFC1918,
+ * link-local and unique-local IPv6. A real proxy sits on one of these; a
+ * public peer is never trusted, because the header it sends is its own claim.
+ */
+export function isTrustedProxy(address: string): boolean {
+  if (!address.includes(':')) {
+    let octets = address.split('.').map(Number)
+    if (
+      octets.length !== 4 ||
+      octets.some(octet => !Number.isInteger(octet) || octet < 0 || octet > 255)
+    ) {
+      return false
+    }
+    if (octets[0] === 127 || octets[0] === 10) return true
+    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true
+    if (octets[0] === 192 && octets[1] === 168) return true
+    if (octets[0] === 169 && octets[1] === 254) return true
+    return false
+  }
+  if (address === '::1') return true
+  let first = parseInt(address.split(':')[0] || '0', 16)
+  if (!Number.isFinite(first)) return false
+  // fe80::/10 (link-local) and fc00::/7 (unique-local)
+  return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00
+}
+
+/**
+ * Bucket by the /64 for IPv6: one host usually owns a whole prefix, so
+ * per-address buckets would let it rotate through millions of them.
+ */
+function bucketKey(address: string): string {
+  if (!address.includes(':')) return address
+  return address
+    .split(':')
+    .slice(0, 4)
+    .join(':')
+}
+
+/** Seconds until this client may try this purpose again; 0 when allowed. */
+function retryAfterSeconds(name: string, request: http.IncomingMessage): number {
+  let entry = failures.get(`${name}:${clientIp(request)}`)
+  if (!entry || entry.count < FAILURE_LIMIT) return 0
+  let remaining = entry.resetAt - Date.now()
+  return remaining > 0 ? Math.ceil(remaining / 1000) : 0
+}
+
+function recordFailure(name: string, request: http.IncomingMessage): void {
+  let now = Date.now()
+  if (failures.size > 5000) {
+    for (let [key, entry] of failures) if (entry.resetAt <= now) failures.delete(key)
+  }
+  // Still full of live entries: drop the counters rather than grow without
+  // bound. Losing them beats being trivially exhaustible from many hosts.
+  if (failures.size > 20000) failures.clear()
+
+  let key = `${name}:${clientIp(request)}`
+  let entry = failures.get(key)
+  if (!entry || entry.resetAt <= now) {
+    failures.set(key, { count: 1, resetAt: now + FAILURE_WINDOW_MS })
+    return
+  }
+  entry.count += 1
+}
+
+/** A correct key proves this client is not guessing: forget its misses. */
+function clearFailures(name: string, request: http.IncomingMessage): void {
+  failures.delete(`${name}:${clientIp(request)}`)
+}
+
 function sha256(value: string): string {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -327,12 +466,54 @@ function randomKey(prefix: string): string {
   return prefix + randomBytes(15).toString('base64url')
 }
 
-function validKey(value: string): boolean {
-  return /^[A-Za-z0-9_-]{20,128}$/.test(value)
+/** Why a hand-typed key is unusable, or null when it is fine. */
+function keyProblem(value: string): string | null {
+  if (value.length < 8) {
+    return `too short (${value.length} characters, minimum 8)`
+  }
+  if (value.length > 128) {
+    return `too long (${value.length} characters, maximum 128)`
+  }
+  let invalid = /[^A-Za-z0-9_-]/.exec(value)
+  if (invalid) {
+    return `may only use letters, digits, - and _ (found ${JSON.stringify(invalid[0])})`
+  }
+  return null
 }
 
 function validSlug(value: string): boolean {
   return /^[A-Za-z0-9_-]{1,64}$/.test(value)
+}
+
+/**
+ * Canonical media types by extension, for uploads whose declared type is
+ * useless. Only audio and video: active content must not be guessed here.
+ */
+const MEDIA_TYPES: Record<string, string> = {
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  opus: 'audio/ogg',
+  wav: 'audio/wav',
+  flac: 'audio/flac',
+  weba: 'audio/webm',
+  mp4: 'video/mp4',
+  m4v: 'video/mp4',
+  mov: 'video/quicktime',
+  webm: 'video/webm',
+  ogv: 'video/ogg',
+  mkv: 'video/x-matroska',
+}
+
+/** A declared type that carries no signal, so the extension may decide. */
+function isUnhelpfulMime(type: string): boolean {
+  return (
+    type === '' ||
+    type === 'application/octet-stream' ||
+    type === 'application/binary'
+  )
 }
 
 /** Which built-in viewer fits this payload; `other` means "let the bytes decide". */
@@ -346,7 +527,24 @@ function viewerForMime(mime: string, filename: string): string {
   if (type.startsWith('image/') && type !== 'image/svg+xml') return 'image'
   if (type.startsWith('audio/')) return 'audio'
   if (type.startsWith('video/')) return 'video'
+  // A client that does not know the type (`curl -T song.m4a`) declares
+  // application/octet-stream, so fall back to the extension for media only.
+  // HTML/SVG/XML are deliberately excluded: they must keep landing on `other`,
+  // where the byte probe and the text/plain + attachment headers contain them,
+  // and a declared type still wins when it is a real one.
+  if (isUnhelpfulMime(type)) {
+    let media = MEDIA_TYPES[ext]
+    if (media) return media.startsWith('audio/') ? 'audio' : 'video'
+  }
   return 'other'
+}
+
+/** Content-Type for stored bytes: the declared one unless it says nothing. */
+function contentTypeFor(version: FileVersionRow): string {
+  if (!isUnhelpfulMime(version.mime_type.toLowerCase())) {
+    return version.mime_type
+  }
+  return MEDIA_TYPES[fileExtensionOf(version.filename)] || 'application/octet-stream'
 }
 
 /** Lower-case extension without the dot, or '' when there is none. */
@@ -549,10 +747,9 @@ async function saveUpload(
       size += buffer.length
       if (size > limit) throw new Error('upload too large')
       if (!stream.write(buffer)) {
-        await new Promise<void>((resolve, reject) => {
-          stream.once('drain', resolve)
-          stream.once('error', reject)
-        })
+        // `once` removes both its listeners when either fires, so the wait
+        // leaves nothing behind and an error still rejects into the catch.
+        await once(stream, 'drain')
       }
     }
     await new Promise<void>((resolve, reject) => {
@@ -1135,11 +1332,13 @@ function sendHtml(
   response: http.ServerResponse,
   status: number,
   body: string,
+  headers: Record<string, string> = {},
 ): void {
   response.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
     'Referrer-Policy': 'no-referrer',
+    ...headers,
   })
   response.end(body)
 }
@@ -1246,9 +1445,32 @@ function isViewer(
   if (header?.startsWith('Bearer ')) {
     let key = header.slice('Bearer '.length).trim()
     let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
-    if (file?.id === file_id) return true
+    if (file?.id === file_id) {
+      clearFailures('bearer', request)
+      return true
+    }
   }
   return false
+}
+
+/**
+ * Guard the two endpoints that accept `Authorization: Bearer`.
+ *
+ * A bearer key that names no file is a guess, so it counts against the same
+ * per-address window as the typed forms. A key that is valid for *another*
+ * file does not count: the caller simply lacked permission for this slug.
+ * Returns the seconds to wait once the window is spent, which makes the caller
+ * answer 429 before any lookup and stops a guesser from testing a key.
+ */
+function bearerRetryAfter(store: Store, request: http.IncomingMessage): number {
+  let header = request.headers.authorization
+  if (!header?.startsWith('Bearer ')) return 0
+  let blocked = retryAfterSeconds('bearer', request)
+  if (blocked) return blocked
+  let key = header.slice('Bearer '.length).trim()
+  let file = store.findFileByViewKey(key) ?? store.findFileByEditKey(key)
+  if (!file) recordFailure('bearer', request)
+  return 0
 }
 
 function readBlob(uploadsDir: string, version: FileVersionRow): string {
@@ -1412,11 +1634,11 @@ export function createShareServer(
     response.end(renderShare(request, file, pagePath))
   }
 
-  return http.createServer(async (request, response) => {
-    let url = new URL(
-      request.url ?? '/',
-      `http://${request.headers.host ?? 'localhost'}`,
-    )
+  async function handle(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+  ) {
+    let url = parseRequestUrl(request)
     let pathname = url.pathname
     let method = request.method ?? 'GET'
 
@@ -1426,6 +1648,15 @@ export function createShareServer(
     }
 
     if (pathname === '/api/view-key' && method === 'POST') {
+      let retryAfter = retryAfterSeconds('view-key', request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'application/json; charset=utf-8',
+        })
+        response.end(JSON.stringify({ error: 'Too many wrong keys' }))
+        return
+      }
       let body: string
       try {
         body = await readBody(request)
@@ -1443,6 +1674,7 @@ export function createShareServer(
         given.length === expected.length &&
         timingSafeEqual(given, expected)
       ) {
+        clearFailures('view-key', request)
         response.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -1456,9 +1688,11 @@ export function createShareServer(
         ? resolveViewKey(store, key)
         : { ok: false, status: 404, message: 'Invalid key' }
       if (!lookup.ok) {
+        recordFailure('view-key', request)
         sendJson(response, lookup.status, { error: lookup.message })
         return
       }
+      clearFailures('view-key', request)
       response.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -1519,17 +1753,19 @@ export function createShareServer(
       let suppliedView = decodeHeader(request.headers['x-view-key']).trim()
       let suppliedEdit = decodeHeader(request.headers['x-edit-key']).trim()
       let suppliedSlug = decodeHeader(request.headers['x-slug']).trim()
-      if (suppliedView && !validKey(suppliedView)) {
-        sendJson(response, 400, {
-          error: 'View key must be 20-128 URL-safe characters',
-        })
-        return
+      if (suppliedView) {
+        let problem = keyProblem(suppliedView)
+        if (problem) {
+          sendJson(response, 400, { error: `View key ${problem}` })
+          return
+        }
       }
-      if (suppliedEdit && !validKey(suppliedEdit)) {
-        sendJson(response, 400, {
-          error: 'Edit key must be 20-128 URL-safe characters',
-        })
-        return
+      if (suppliedEdit) {
+        let problem = keyProblem(suppliedEdit)
+        if (problem) {
+          sendJson(response, 400, { error: `Edit key ${problem}` })
+          return
+        }
       }
       if (suppliedSlug && !validSlug(suppliedSlug)) {
         sendJson(response, 400, {
@@ -1814,18 +2050,24 @@ export function createShareServer(
 
       if (method === 'POST' && action === 'rotate-edit') {
         let supplied = decodeHeader(request.headers['x-edit-key']).trim()
-        if (supplied && !validKey(supplied)) {
-          sendJson(response, 400, {
-            error: 'Edit key must be 20-128 URL-safe characters',
-          })
-          return
+        if (supplied) {
+          let problem = keyProblem(supplied)
+          if (problem) {
+            sendJson(response, 400, { error: `Edit key ${problem}` })
+            return
+          }
         }
         let edit_key = supplied || randomKey(EDIT_KEY_PREFIX)
-        let ok = store.rotateEditKey(
-          id,
-          edit_key,
-          new Date().toISOString(),
-        )
+        let ok: boolean
+        try {
+          ok = store.rotateEditKey(id, edit_key, new Date().toISOString())
+        } catch (error) {
+          if (/UNIQUE constraint failed/i.test((error as Error).message)) {
+            sendJson(response, 409, { error: 'Edit key already in use' })
+            return
+          }
+          throw error
+        }
         if (!ok) {
           sendJson(response, 404, { error: 'File not found' })
           return
@@ -1836,11 +2078,12 @@ export function createShareServer(
 
       if (method === 'POST' && action === 'rotate-view') {
         let supplied = decodeHeader(request.headers['x-view-key']).trim()
-        if (supplied && !validKey(supplied)) {
-          sendJson(response, 400, {
-            error: 'View key must be 20-128 URL-safe characters',
-          })
-          return
+        if (supplied) {
+          let problem = keyProblem(supplied)
+          if (problem) {
+            sendJson(response, 400, { error: `View key ${problem}` })
+            return
+          }
         }
         let view_key = supplied || randomKey(VIEW_KEY_PREFIX)
         let ok: boolean
@@ -1869,6 +2112,15 @@ export function createShareServer(
     }
 
     if (pathname === '/admin/login' && method === 'POST') {
+      let retryAfter = retryAfterSeconds('login', request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'text/plain; charset=utf-8',
+        })
+        response.end('Too many wrong keys. Try again later.')
+        return
+      }
       let body: string
       try {
         body = await readBody(request)
@@ -1886,9 +2138,11 @@ export function createShareServer(
       let allowed =
         given.length === expected.length && timingSafeEqual(given, expected)
       if (!allowed) {
+        recordFailure('login', request)
         sendHtml(response, 401, adminLoginHtml(options.brand, 'Wrong admin key'))
         return
       }
+      clearFailures('login', request)
       response.writeHead(302, {
         Location: '/admin',
         'Set-Cookie': adminCookie(secrets, isSecure(request)),
@@ -1957,6 +2211,15 @@ export function createShareServer(
     }
 
     if (pathname.startsWith('/api/files/') && method === 'GET') {
+      let retryAfter = bearerRetryAfter(store, request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'application/json; charset=utf-8',
+        })
+        response.end(JSON.stringify({ error: 'Too many wrong keys' }))
+        return
+      }
       let slug = decodeId(pathname.slice('/api/files/'.length))
       let file = slug ? store.getFileBySlug(slug) : null
       if (!file || file.deleted_at) {
@@ -2014,7 +2277,19 @@ export function createShareServer(
       return
     }
 
-    if (pathname.startsWith('/raw/') && method === 'GET') {
+    if (
+      pathname.startsWith('/raw/') &&
+      (method === 'GET' || method === 'HEAD')
+    ) {
+      let retryAfter = bearerRetryAfter(store, request)
+      if (retryAfter) {
+        response.writeHead(429, {
+          'Retry-After': String(retryAfter),
+          'Content-Type': 'text/plain; charset=utf-8',
+        })
+        response.end('Too many wrong keys')
+        return
+      }
       let slug = decodeId(pathname.slice('/raw/'.length))
       let file = slug ? store.getFileBySlug(slug) : null
       if (!file || file.deleted_at) {
@@ -2041,23 +2316,72 @@ export function createShareServer(
       // are never served as their own type from this origin.
       let active = isActiveContent(version.mime_type, version.filename)
       let inline = viewer !== 'download' && !active
-      let stream = fs.createReadStream(
-        blobPath(uploadsDir, version.id, version.filename),
+      // A version's bytes never change: the version id names the blob on disk,
+      // so the ETag can be strong and a new upload of the same slug gets a new
+      // one. `private` matches the key-gated response.
+      let etag = `"v${version.id}"`
+      if (matchesETag(request.headers['if-none-match'], etag)) {
+        response.writeHead(304, {
+          'ETag': etag,
+          'Cache-Control': 'private, no-cache',
+        })
+        response.end()
+        return
+      }
+      let plan = planByteRange(
+        // `If-Range` is resolved before the range is planned, so a stale
+        // validator turns even an unsatisfiable range into a full `200`, never
+        // a `416` of the new bytes.
+        ifRangeMatches(request.headers['if-range'], etag)
+          ? request.headers.range
+          : undefined,
+        version.size,
       )
-      stream.on('error', () => {
-        if (response.headersSent) response.destroy()
-        else {
-          response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-          response.end('Not found')
-        }
-      })
-      response.writeHead(200, {
-        'Content-Type': active ? 'text/plain; charset=utf-8' : version.mime_type,
-        'Content-Length': version.size,
+      if (plan.status === 416) {
+        response.writeHead(416, {
+          'Accept-Ranges': 'bytes',
+          'Content-Range': plan.contentRange,
+        })
+        response.end()
+        return
+      }
+      let blob = blobPath(uploadsDir, version.id, version.filename)
+      // The blob is opened before the headers are written: the row can be
+      // inserted before the atomic rename lands, or the file can be purged in
+      // between, and only an unsent status can still answer 404. A failure
+      // after this point can only drop the socket.
+      let stream = fs.createReadStream(
+        blob,
+        plan.status === 206 ? { start: plan.start, end: plan.end } : {},
+      )
+      try {
+        await once(stream, 'open')
+      } catch (error) {
+        stream.destroy()
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        response.end('Not found')
+        return
+      }
+      stream.on('error', () => response.destroy())
+      let headers: http.OutgoingHttpHeaders = {
+        'Content-Type': active
+          ? 'text/plain; charset=utf-8'
+          : contentTypeFor(version),
+        'Content-Length': plan.status === 206 ? plan.length : version.size,
         'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(version.filename)}`,
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'private, no-cache',
-      })
+        'Accept-Ranges': 'bytes',
+        'ETag': etag,
+      }
+      if (plan.status === 206) headers['Content-Range'] = plan.contentRange
+      response.writeHead(plan.status, headers)
+      if (method === 'HEAD') {
+        stream.destroy()
+        response.end()
+        return
+      }
       stream.pipe(response)
       return
     }
@@ -2065,11 +2389,23 @@ export function createShareServer(
     if ((pathname === '/f' || pathname.startsWith('/f/')) && method === 'GET') {
       let key = url.searchParams.get('key')
       if (key) {
+        let retryAfter = retryAfterSeconds('redeem', request)
+        if (retryAfter) {
+          sendHtml(
+            response,
+            429,
+            '<p>Too many wrong keys. Try again later.</p>',
+            { 'Retry-After': String(retryAfter) },
+          )
+          return
+        }
         let lookup = resolveViewKey(store, key)
         if (!lookup.ok) {
+          recordFailure('redeem', request)
           sendHtml(response, lookup.status, `<p>${lookup.message}</p>`)
           return
         }
+        clearFailures('redeem', request)
         sendShare(request, response, lookup.file, pathname, key)
         return
       }
@@ -2099,7 +2435,52 @@ export function createShareServer(
 
     response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
     response.end('Not found')
+  }
+
+  return http.createServer((request, response) => {
+    handle(request, response).catch(error =>
+      answerRequestError(request, response, error),
+    )
   })
+}
+
+export type BannerOptions = {
+  /** The address the server bound; null means every interface. */
+  host: string | null
+  port: number
+  dataDir: string
+  /** Printed after the program name; empty when the version is unknown. */
+  version: string
+}
+
+/** null, `0.0.0.0` and `::` all mean "bind every interface". */
+function isWildcardHost(
+  host: string | null,
+): host is null | '0.0.0.0' | '::' {
+  return host === null || host === '0.0.0.0' || host === '::'
+}
+
+function hostUrl(host: string, port: number): string {
+  let displayHost = host.includes(':') ? `[${host}]` : host
+  return `http://${displayHost}:${port}/`
+}
+
+/** The URL on the `url:` line: the bound host, or loopback for a wildcard. */
+function bannerUrl(host: string | null, port: number): string {
+  if (isWildcardHost(host)) return `http://localhost:${port}/`
+  return hostUrl(host, port)
+}
+
+/** Startup banner as plain lines. */
+export function formatBanner(options: BannerOptions): string[] {
+  let url = bannerUrl(options.host, options.port)
+  let lines = [
+    `md-share${options.version ? ` v${options.version}` : ''}`,
+    `  url:     ${url}`,
+    `  data:    ${options.dataDir}`,
+    'server ready.',
+  ]
+  return lines
 }
 
 export async function start(argv = process.argv.slice(2)): Promise<void> {
@@ -2205,26 +2586,17 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   let address = server.address()
   let port =
     typeof address === 'object' && address ? address.port : options.port
-  let displayHost = options.host && options.host !== '0.0.0.0' ? options.host : 'localhost'
-  let url = `http://${displayHost}:${port}/`
-
   console.log(
-    [
-      `md-share${PACKAGE_VERSION ? ` v${PACKAGE_VERSION}` : ''}`,
-      `  url:     ${url}`,
-      `  admin:   ${url}admin`,
-      `  data:    ${options.dataDir}`,
-      `  db:      ${path.join(options.dataDir, 'db.sqlite3')}`,
-      `  uploads: ${uploadsDir}`,
-      '  stage:   admin shell (store comes next)',
-      'server ready.',
-    ].join('\n'),
+    formatBanner({
+      host: options.host,
+      port,
+      dataDir: options.dataDir,
+      version: PACKAGE_VERSION,
+    }).join('\n'),
   )
   if (adminKey.created) {
     console.log(`admin key: ${adminKey.value}`)
     console.log(`  (generated ${adminKeyFile}, mode 0600)`)
-  } else {
-    console.log(`admin key: ${adminKeyFile} (0600)`)
   }
 
   let shutdown = () => {

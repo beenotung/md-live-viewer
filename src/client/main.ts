@@ -21,6 +21,8 @@ import 'prismjs/components/prism-rust'
 import 'prismjs/components/prism-css'
 import 'prismjs/components/prism-diff'
 
+import { compareNames } from '../shared/compare-names.ts'
+
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
 let content = document.querySelector<HTMLElement>('#content')!
@@ -887,7 +889,7 @@ function renderIndex(scope: string) {
     else groups.set(group, [rest])
   }
   let names = [...groups.keys()].sort((a, b) =>
-    a === b ? 0 : a === '' ? -1 : b === '' ? 1 : a < b ? -1 : 1,
+    a === b ? 0 : a === '' ? -1 : b === '' ? 1 : compareNames(a, b),
   )
 
   // The flag column only makes sense when the root is a git work tree.
@@ -923,7 +925,7 @@ function renderIndex(scope: string) {
     table.appendChild(thead)
 
     let tbody = document.createElement('tbody')
-    for (let item of items.sort()) {
+    for (let item of items.sort(compareNames)) {
       let full = scope ? `${scope}/${item}` : item
       let entry = fileEntries.get(full)
       let row = document.createElement('tr')
@@ -1789,7 +1791,7 @@ function renderTree() {
       let bDir = b.children.size > 0
       // Folders first, then names.
       if (aDir !== bDir) return aDir ? -1 : 1
-      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+      return compareNames(a.name, b.name)
     })
     for (let child of entries) {
       let isDir = child.children.size > 0
@@ -2739,6 +2741,20 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     return prefix + text
   }
 
+  /** Trade the new key for a cookie, so saving it doesn't lock this browser out. */
+  async function reauthorize(key: string): Promise<boolean> {
+    try {
+      let response = await fetch('/api/view-key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'key=' + encodeURIComponent(key),
+      })
+      return response.ok
+    } catch {
+      return false
+    }
+  }
+
   async function saveKey(kind: 'view' | 'edit') {
     let input = kind === 'view' ? viewInput! : editInput!
     let name = kind === 'view' ? 'view' : 'edit'
@@ -2756,8 +2772,21 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
         method: 'POST',
         headers,
       })
-      if (response.status === 409) return showToast(`${name} key already in use`)
-      if (!response.ok) return showToast(`Save failed (${response.status})`)
+      if (response.status === 409) {
+        return showToast(`${name} key already in use`)
+      }
+      if (!response.ok) {
+        // Surface the server's reason (length / charset) instead of a bare code.
+        let detail = ''
+        try {
+          detail = ((await response.json()) as { error?: string }).error ?? ''
+        } catch {
+          // body was not JSON
+        }
+        showToast(detail || `Save failed (${response.status})`)
+        input.focus()
+        return
+      }
       let data = (await response.json()) as {
         view_key?: string
         edit_key?: string
@@ -2765,6 +2794,18 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
       input.value = data.view_key ?? data.edit_key ?? value
       stored[kind] = input.value
       syncRow(kind)
+      // Rotating the key this browser is using would revoke our own cookie.
+      // Someone else's rotation should still lock us out, so only re-redeem
+      // when the key just saved is the one this page was opened with.
+      let mine =
+        !file.admin &&
+        ((kind === 'edit' && file.key_kind === 'edit') ||
+          (kind === 'view' && file.key_kind === 'view'))
+      if (mine && (await reauthorize(input.value))) {
+        showToast(`${name === 'view' ? 'View' : 'Edit'} key saved — reloading`)
+        setTimeout(() => location.reload(), 500)
+        return
+      }
       showToast(`${name === 'view' ? 'View' : 'Edit'} key saved`)
     } catch {
       showToast('Could not reach the server')

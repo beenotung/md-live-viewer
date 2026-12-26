@@ -2,6 +2,7 @@ import http from 'node:http'
 import { homedir } from 'node:os'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import fs, { existsSync, statSync } from 'node:fs'
+import { once } from 'node:events'
 import path from 'node:path'
 import { execSync, spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
@@ -10,7 +11,13 @@ import {
   constants as zlibConstants,
   gzipSync,
 } from 'node:zlib'
+import { planByteRange } from '../shared/byte-range.ts'
+import { ifRangeMatches, matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
+import {
+  answerRequestError,
+  parseRequestUrl,
+} from '../shared/request.ts'
 import {
   isMarkdownFile,
   listFiles,
@@ -483,19 +490,48 @@ function fileVersion(stats: fs.Stats): string {
   return `${stats.size.toString(16)}-${Math.floor(stats.mtimeMs).toString(16)}`
 }
 
-function matchesETag(
-  header: string | string[] | undefined,
-  etag: string,
-): boolean {
-  if (!header) return false
-  let value = Array.isArray(header) ? header.join(',') : header
-  return value
-    .split(',')
-    .some(item => item.trim().replace(/^W\//i, '') === etag)
+/**
+ * Open a file, or one slice of it, and wait for the descriptor. A file that
+ * vanished after `stat` then still gets an error status instead of a truncated
+ * `200`; on failure the descriptor is closed rather than leaked.
+ */
+async function openFile(
+  filePath: string,
+  slice?: { start: number; end: number },
+): Promise<fs.ReadStream> {
+  let stream = slice
+    ? fs.createReadStream(filePath, { start: slice.start, end: slice.end })
+    : fs.createReadStream(filePath)
+  try {
+    await once(stream, 'open')
+  } catch (error) {
+    stream.destroy()
+    throw error
+  }
+  return stream
+}
+
+/**
+ * Pipe an already-open file to the response. The status and headers are out by
+ * now, so a read error has nowhere to put a code: drop the connection rather
+ * than throw from an event handler.
+ */
+function pipeFile(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  stream: fs.ReadStream,
+) {
+  stream.on('error', () => response.destroy())
+  if (request.method === 'HEAD') {
+    stream.destroy()
+    response.end()
+    return
+  }
+  stream.pipe(response)
 }
 
 /** Serve a file from disk, compressed when the client can take it. */
-function sendFile(
+async function sendFile(
   request: http.IncomingMessage,
   response: http.ServerResponse,
   filePath: string,
@@ -505,7 +541,21 @@ function sendFile(
     CONTENT_TYPES[path.extname(filePath).toLowerCase()] ??
     'application/octet-stream'
   let version = fileVersion(stats)
+  // A range always selects the unencoded bytes, so the validator a resuming
+  // client echoes is the identity ETag. `If-Range` is resolved before the
+  // range is planned: a stale validator must produce a full `200`, not a
+  // `416` of the changed file.
+  let identityEtag = `"${version}"`
+  let plan = planByteRange(
+    ifRangeMatches(request.headers['if-range'], identityEtag)
+      ? request.headers.range
+      : undefined,
+    stats.size,
+  )
+  // A range counts bytes of the unencoded file, so compression is skipped for
+  // it. That also keeps the identity ETag valid for the slice.
   let compressible =
+    plan.status === 200 &&
     stats.size >= MIN_COMPRESS_BYTES &&
     stats.size <= MAX_COMPRESS_BYTES &&
     isCompressible(contentType)
@@ -531,6 +581,27 @@ function sendFile(
     return
   }
 
+  if (plan.status === 416) {
+    response.writeHead(416, {
+      'Cache-Control': 'no-cache',
+      'Accept-Ranges': 'bytes',
+      'Content-Range': plan.contentRange,
+    })
+    response.end()
+    return
+  }
+
+  headers['Accept-Ranges'] = 'bytes'
+
+  if (plan.status === 206) {
+    let stream = await openFile(filePath, { start: plan.start, end: plan.end })
+    headers['Content-Range'] = plan.contentRange
+    headers['Content-Length'] = plan.length
+    response.writeHead(206, headers)
+    pipeFile(request, response, stream)
+    return
+  }
+
   if (body && encoding) {
     headers['Content-Encoding'] = encoding
     headers['Content-Length'] = body.length
@@ -540,11 +611,12 @@ function sendFile(
   }
 
   headers['Content-Length'] = stats.size
+  let stream = await openFile(filePath)
   response.writeHead(200, headers)
-  fs.createReadStream(filePath).pipe(response)
+  pipeFile(request, response, stream)
 }
 
-function serveStatic(
+async function serveStatic(
   request: http.IncomingMessage,
   response: http.ServerResponse,
   relativePath: string,
@@ -563,7 +635,7 @@ function serveStatic(
     response.end('Not found')
     return
   }
-  sendFile(request, response, filePath, stats)
+  await sendFile(request, response, filePath, stats)
 }
 
 /** Deep link into a viewer: `http://localhost:<port>/#file=<path relative to root>`. */
@@ -769,8 +841,11 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     })
   }
 
-  let server = http.createServer((request, response) => {
-    let url = new URL(request.url ?? '/', `http://${request.headers.host}`)
+  async function handle(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+  ) {
+    let url = parseRequestUrl(request)
 
     // `--stop` calls this with the per-process token from the registry.
     if (url.pathname === '/api/shutdown') {
@@ -879,14 +954,20 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
 
     if (url.pathname.startsWith('/raw/')) {
       let relative = decodeURIComponent(url.pathname.slice('/raw/'.length))
+      let absolute: string
+      let stats: fs.Stats
       try {
-        let absolute = resolveWithinRoot(root, relative)
-        let stats = fs.statSync(absolute)
-        sendFile(request, response, absolute, stats)
+        absolute = resolveWithinRoot(root, relative)
+        stats = fs.statSync(absolute)
       } catch {
         response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
         response.end('Not found')
+        return
       }
+      // Past this point an unreadable file is our failure, not a missing one:
+      // the throw reaches the request catch, which answers 500 while the
+      // headers are still unsent.
+      await sendFile(request, response, absolute, stats)
       return
     }
 
@@ -912,7 +993,13 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
     }
 
     let relative = url.pathname === '/' ? '/index.html' : url.pathname
-    serveStatic(request, response, decodeURIComponent(relative))
+    await serveStatic(request, response, decodeURIComponent(relative))
+  }
+
+  let server = http.createServer((request, response) => {
+    handle(request, response).catch(error =>
+      answerRequestError(request, response, error),
+    )
   })
 
   watcher.start()

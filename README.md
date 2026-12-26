@@ -10,7 +10,18 @@ npx md-live-viewer
 
 It serves the **current directory**, opens a browser tab, and re-renders the open file whenever it is written by anything — another editor, a script, or an **AI coding agent** editing files in the background.
 
+The package ships two binaries: this page documents **`md-view`**, the viewer;
+**`md-share`** is a key-gated file host for documents you hand out as links:
+
+```bash
+npx --package md-live-viewer md-share
+```
+
+See [docs/share.md](./docs/share.md) for the operator guide and the HTTP API.
+
 ## Installation
+
+Runs on Node.js 18+ for `md-view` and 22.13+ for `md-share`.
 
 Run it directly with `npx` (no install):
 
@@ -24,13 +35,16 @@ Or install it globally:
 npm install -g md-live-viewer
 ```
 
-This puts these equivalent commands on your `PATH` (the examples below use `md-view`):
+This puts these commands on your `PATH` (the examples below use `md-view`):
 
 ```
 md-view
 md-viewer
 md-live-viewer
+md-share
 ```
+
+The first three are the same binary; `md-share` is a different one.
 
 You can also install `md-live-viewer` with [pnpm](https://pnpm.io/), [yarn](https://yarnpkg.com/), or [slnpm](https://github.com/beenotung/slnpm).
 
@@ -48,7 +62,7 @@ Cursor's markdown preview does not always pick up changes written by an external
 **Markdown rendering**
 
 - **GitHub Flavored Markdown** — tables, task lists and strikethrough, via `micromark`.
-- **Math, Mermaid and syntax highlighting** — `$inline$` / `$$block$$` via KaTeX (currency-safe, so `HK$528K` is not math), ` ```mermaid ` blocks to SVG, and fenced code via [Prism](https://prismjs.com/) (JS/TS/JSX/TSX, JSON, YAML, bash, Python, Markdown, SQL, Go, Rust, CSS) with light/dark themes.
+- **Math, Mermaid and syntax highlighting** — `$inline$` / `$$block$$` via KaTeX (currency-safe, so `HK$528K` is not math), ` ```mermaid ` blocks to SVG, and fenced code via [Prism](https://prismjs.com/) (JS/TS/JSX/TSX, JSON, YAML, bash, Python, Markdown, SQL, Go, Rust, CSS, diff) with light/dark themes.
 - **Relative images and links** — resolved against the file's folder and served through the viewer.
 
 **Other file types** (list them with `--all`)
@@ -138,7 +152,7 @@ The served folder is fixed when you launch the server. To view a different folde
 
 ## How it works
 
-- The Node server (`src/server/`) lists files, serves them, and watches the root with `fs.watch({ recursive: true })` **plus** a periodic mtime scan as a safety net (which also catches atomic saves — temp file + rename — that `fs.watch` alone can miss). Change events are debounced and broadcast over SSE at `/api/events`.
+- The Node server (`src/viewer/`) lists files, serves them, and watches the root with `fs.watch({ recursive: true })` **plus** a periodic mtime scan as a safety net (which also catches atomic saves — temp file + rename — that `fs.watch` alone can miss). Change events are debounced and broadcast over SSE at `/api/events`.
 - The browser client (`src/client/`) fetches the file, renders it, and re-fetches only the currently open file when its path changes.
 - Edits are **view-only by design** — the viewer never writes to your files, so it is safe to leave open next to an agent that is editing the same folder. Safe concurrent *editing* was considered and deliberately left out: a WYSIWYG preview re-serializes the whole file on save (the converter normalizes tables/spacing), so a 1-word edit becomes a whole-file diff and cannot be auto-merged with the agent's whole-file writes without conflicts. Editing in Cursor and keeping this as a live viewer avoids that entirely.
 
@@ -155,6 +169,8 @@ The served folder is fixed when you launch the server. To view a different folde
 | `GET /api/events` | Server-Sent Events stream of file changes. |
 
 All file endpoints reject paths that escape the served root, including through symlinks. There is no endpoint that changes the served folder or writes files.
+
+These are the viewer's endpoints; `md-share` has its own — see [Appendix: the HTTP surface](./docs/share.md#appendix-the-http-surface).
 
 ## License
 
