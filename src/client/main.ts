@@ -2556,8 +2556,52 @@ function showKeyPrompt() {
   input.focus()
 }
 
+/**
+ * Header breadcrumb for directory members; loose files keep the plain title.
+ * Only the directory name navigates, so `#currentPath` clicks still reach the
+ * file picker in viewer mode and inline rename when editable.
+ */
+function renderFileHeader(options: {
+  file: SharedFile
+  showingOld: boolean
+  share_key: string | null
+  title?: string
+}) {
+  let { file, showingOld, share_key } = options
+  let fileTitle = options.title ?? file.title
+  let label = showingOld ? `${fileTitle} · v${file.version}` : fileTitle
+  if (!file.directory_slug) {
+    currentPath.textContent = label
+    return
+  }
+  let link = document.createElement('a')
+  link.className = 'path-link'
+  link.textContent = file.directory_title || file.directory_slug
+  // Keep a keyed page keyed across the hop back to the listing.
+  let href =
+    file.directory_url ?? `/d/${encodeURIComponent(file.directory_slug)}`
+  if (share_key) {
+    href += `${href.includes('?') ? '&' : '?'}key=${encodeURIComponent(share_key)}`
+  }
+  link.href = href
+  link.title = 'Back to directory'
+  link.addEventListener('click', event => event.stopPropagation())
+  let sep = document.createElement('span')
+  sep.className = 'path-sep'
+  sep.textContent = ' / '
+  let title = document.createElement('span')
+  title.className = 'path-title'
+  title.textContent = label
+  currentPath.replaceChildren(link, sep, title)
+}
+
 /** Editing for whoever opened the page with the edit key (or as admin). */
-function setupEditing(file: SharedFile) {
+function setupEditing(options: {
+  file: SharedFile
+  share_key: string | null
+  showingOld: boolean
+}) {
+  let { file } = options
   let versionFile = document.querySelector<HTMLInputElement>('#editVersionFile')
   let newVersionBtn = document.querySelector<HTMLButtonElement>('#newVersionBtn')
   if (!versionFile || !newVersionBtn) return
@@ -2565,7 +2609,7 @@ function setupEditing(file: SharedFile) {
   // Click the title in the header to rename in place.
   currentPath.classList.add('editable')
   currentPath.title = 'Click to rename'
-  currentPath.addEventListener('click', () => startInlineRename(file))
+  currentPath.addEventListener('click', () => startInlineRename(options))
 
   newVersionBtn.hidden = false
   newVersionBtn.addEventListener('click', () => versionFile.click())
@@ -2596,7 +2640,12 @@ function setupEditing(file: SharedFile) {
 }
 
 /** Swap the header title for an input; Enter saves, Escape cancels. */
-function startInlineRename(file: SharedFile) {
+function startInlineRename(options: {
+  file: SharedFile
+  share_key: string | null
+  showingOld: boolean
+}) {
+  let { file } = options
   if (currentPath.querySelector('input')) return
   let input = document.createElement('input')
   input.className = 'path-input'
@@ -2605,12 +2654,15 @@ function startInlineRename(file: SharedFile) {
   input.focus()
   input.select()
 
+  let showTitle = (title: string) =>
+    renderFileHeader({ ...options, title })
+
   let settled = false
   let finish = async (save: boolean) => {
     if (settled) return
     settled = true
     let title = input.value.trim()
-    currentPath.textContent = save && title ? title : file.title
+    showTitle(save && title ? title : file.title)
     if (!save || !title || title === file.title) return
     try {
       let response = await fetch(`/api/admin/files/${file.id}`, {
@@ -2619,14 +2671,14 @@ function startInlineRename(file: SharedFile) {
         body: JSON.stringify({ title }),
       })
       if (!response.ok) {
-        currentPath.textContent = file.title
+        showTitle(file.title)
         return showToast(`Rename failed (${response.status})`)
       }
       file.title = title
       document.title = `${title} - ${brandNode.textContent ?? 'md-share'}`
       showToast('Renamed')
     } catch {
-      currentPath.textContent = file.title
+      showTitle(file.title)
       showToast('Could not reach the server')
     }
   }
@@ -3995,9 +4047,7 @@ async function bootFiles(config: ServerConfig) {
   currentIndex = null
   let brand = brandNode.textContent ?? 'md-share'
   let showingOld = file.is_current === false
-  currentPath.textContent = showingOld
-    ? `${file.title} · v${file.version}`
-    : file.title
+  renderFileHeader({ file, showingOld, share_key })
   currentPath.removeAttribute('title')
   document.title = showingOld
     ? `${file.title} (v${file.version}) - ${brand}`
@@ -4007,7 +4057,7 @@ async function bootFiles(config: ServerConfig) {
   setupForgetKey(file)
   // Anyone who can read the file can browse its versions read-only.
   setupVersionsAndDelete(file, share_key)
-  if (file.editable) setupEditing(file)
+  if (file.editable) setupEditing({ file, share_key, showingOld })
 
   if (file.viewer === 'markdown') {
     currentRaw = file.content ?? ''
