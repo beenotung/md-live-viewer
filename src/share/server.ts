@@ -24,12 +24,10 @@ import {
   parseRequestUrl,
 } from '../shared/request.ts'
 import { openStore } from './store.ts'
-import { openZip } from './unzip.ts'
-import type { ZipArchive } from './unzip.ts'
+import type { ZipArchive, ZipEntry } from './unzip.ts'
+import { openZip, ZipError } from './unzip.ts'
 import { sanitizeZipEntryName, zipStream } from './zip.ts'
 import type { ZipSource } from './zip.ts'
-import { openZip, ZipError } from './unzip.ts'
-import type { ZipEntry } from './unzip.ts'
 import { memberSlugFromPath } from '../shared/directory-paths.ts'
 import type {
   DirectoryRow,
