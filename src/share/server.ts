@@ -21,6 +21,7 @@ import {
   parseRequestUrl,
 } from '../shared/request.ts'
 import { openStore } from './store.ts'
+import { memberSlugFromPath } from '../shared/directory-paths.ts'
 import type {
   DirectoryRow,
   FileRow,
@@ -309,17 +310,21 @@ function decodeId(raw: string): string | null {
   return id === '' ? null : id
 }
 
-/** One path segment inside a directory: no slashes, no dot segments. */
+/** A path inside a directory: no absolute path, dot segment or backslash. */
 function decodeDirectoryPath(raw: string): string | null {
-  let value = decodeId(raw)
-  if (!value) return null
+  if (!raw) return null
+  // A malformed escape is the client's mistake, so it surfaces as a 400.
+  let value = decodeURIComponent(raw)
   if (
-    value === '.' ||
-    value === '..' ||
-    value.includes('/') ||
+    value === '' ||
+    value.startsWith('/') ||
     value.includes('\\') ||
     value.includes('\0')
   ) {
+    return null
+  }
+  let segments = value.split('/')
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
     return null
   }
   return value
@@ -702,7 +707,7 @@ function slugify(value: string): string {
 
 /** Slug-safe form of a filename: lower-case, dashes, no extension. */
 function inferSlug(filename: string): string {
-  return slugify(filename.replace(/\.[^.]+$/, '')) || 'file'
+  return memberSlugFromPath(filename)
 }
 
 /** Slug-safe form of a directory title, extension left alone. */
