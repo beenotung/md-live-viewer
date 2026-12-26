@@ -1528,6 +1528,48 @@
         color: var(--bg);
         cursor: pointer;
       }
+      .directory-page {
+        max-width: 48rem;
+        margin: 0 auto;
+        padding: 1.5rem 1rem 3rem;
+      }
+      .directory-page h1 {
+        margin: 0 0 0.25rem;
+        font-size: 1.5rem;
+      }
+      .directory-list {
+        list-style: none;
+        margin: 1rem 0 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+      }
+      .directory-file {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 1rem;
+        padding: 0.7rem 0.9rem;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background: var(--panel);
+        color: inherit;
+        text-decoration: none;
+      }
+      .directory-file:hover {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+      }
+      .directory-file .name {
+        font-weight: 600;
+        overflow-wrap: anywhere;
+      }
+      .directory-file .meta {
+        color: var(--muted);
+        font-size: 0.8rem;
+        white-space: nowrap;
+      }
       .key-prompt .error {
         color: #dc2626;
         font-size: 0.85rem;

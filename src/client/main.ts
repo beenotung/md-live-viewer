@@ -2379,6 +2379,31 @@ type ShareLocation =
   | { kind: 'directory'; directory: string }
   | { kind: 'member'; directory: string; slug: string }
 
+type SharedDirectoryFile = {
+  id: number
+  slug: string
+  viewer: SharedFile['viewer']
+  title: string
+  filename: string
+  mime_type: string
+  size: number
+  version: number
+  updated_at: string
+  url: string
+  raw_url: string
+}
+
+type SharedDirectory = {
+  id: number
+  slug: string
+  title: string
+  url: string
+  editable?: boolean
+  key_kind?: 'admin' | 'edit' | 'view' | null
+  admin?: boolean
+  files: SharedDirectoryFile[]
+}
+
 /** Parse the share routes: `/f/<slug>`, `/d/<dir>`, `/d/<dir>/<slug>`. */
 function shareLocationFromPath(): ShareLocation | null {
   let fileMatch = /^\/f\/([^/]+)\/?$/.exec(location.pathname)
@@ -3273,7 +3298,10 @@ function setupVersionsAndDelete(file: SharedFile, share_key: string | null) {
 
   /** A version's URL; carries the key so it works without a cookie. */
   function versionUrl(version: number, key: string | null): string {
-    let url = `${location.origin}/f/${encodeURIComponent(file.slug)}?version=${version}`
+    let path = file.directory_slug
+      ? `/d/${encodeURIComponent(file.directory_slug)}/${encodeURIComponent(file.slug)}`
+      : `/f/${encodeURIComponent(file.slug)}`
+    let url = `${location.origin}${path}?version=${version}`
     if (key) url += `&key=${encodeURIComponent(key)}`
     return url
   }
@@ -3447,6 +3475,17 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
   let saveEditBtn = document.querySelector<HTMLButtonElement>('#saveEditBtn')
   let randomViewBtn = document.querySelector<HTMLButtonElement>('#randomViewBtn')
   let randomEditBtn = document.querySelector<HTMLButtonElement>('#randomEditBtn')
+  let directorySlug = file.directory_slug ?? null
+  function sharePath(): string {
+    return directorySlug
+      ? `/d/${encodeURIComponent(directorySlug)}/${encodeURIComponent(file.slug)}`
+      : `/f/${encodeURIComponent(file.slug)}`
+  }
+  function rotateUrl(kind: 'view' | 'edit'): string {
+    return file.directory_id
+      ? `/api/admin/directories/${file.directory_id}/rotate-${kind}`
+      : `/api/admin/files/${file.id}/rotate-${kind}`
+  }
   copyLinkBtn.disabled = false
   copyLinkBtn.textContent = COPY_URL_ICON
   if (
@@ -3463,7 +3502,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
     copyLinkBtn.title = 'Copy link'
     copyLinkBtn.onclick = () => {
       let url = share_key
-        ? `${location.origin}/f/${encodeURIComponent(file.slug)}?key=${encodeURIComponent(share_key)}`
+        ? `${location.origin}${sharePath()}?key=${encodeURIComponent(share_key)}`
         : new URL(location.pathname, location.origin).href
       void copyText(url).then(ok => {
         if (ok) showToast('Copied link')
@@ -3497,7 +3536,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
   close.addEventListener('click', () => (panel!.hidden = true))
 
   function linkFor(key: string): string {
-    return `${location.origin}/f/${encodeURIComponent(file.slug)}?key=${encodeURIComponent(key)}`
+    return `${location.origin}${sharePath()}?key=${encodeURIComponent(key)}`
   }
 
   /** The stored view key, for a one-click copy without opening the dialog. */
@@ -3569,7 +3608,7 @@ function setupCopyLink(file: SharedFile, share_key: string | null) {
         headers[kind === 'view' ? 'X-View-Key' : 'X-Edit-Key'] =
           encodeURIComponent(value)
       }
-      let response = await fetch(`/api/admin/files/${file.id}/rotate-${kind}`, {
+      let response = await fetch(rotateUrl(kind), {
         method: 'POST',
         headers,
       })
@@ -3717,13 +3756,127 @@ function setupForgetKey(file: SharedFile) {
       await fetch('/api/forget-key', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slug: file.slug }),
+        body: JSON.stringify(
+          file.directory_slug
+            ? { directory: file.directory_slug }
+            : { slug: file.slug },
+        ),
       })
     } catch {
       // reload anyway: the server state is what decides
     }
     location.reload()
   })
+}
+
+function renderDirectoryPage(
+  directory: SharedDirectory,
+  share_key: string | null,
+) {
+  currentFilePath = null
+  currentIndex = null
+  let brand = brandNode.textContent ?? 'md-share'
+  currentPath.textContent = directory.title
+  currentPath.removeAttribute('title')
+  document.title = `${directory.title} - ${brand}`
+  copyRawBtn.disabled = true
+  printBtn.disabled = true
+  copyLinkBtn.disabled = false
+  copyLinkBtn.textContent = COPY_URL_ICON
+  copyLinkBtn.title = 'Copy directory link (view key — read-only)'
+  copyLinkBtn.onclick = async () => {
+    let key: string | null = null
+    if (directory.editable) {
+      try {
+        let response = await fetch(
+          `/api/admin/directories/${directory.id}/keys`,
+        )
+        if (response.ok) {
+          let data = (await response.json()) as { view_key?: string | null }
+          key = data.view_key ?? null
+        }
+      } catch {
+        // fall through to the page key
+      }
+    }
+    if (!key) key = share_key
+    let url = key
+      ? `${location.origin}/d/${encodeURIComponent(directory.slug)}?key=${encodeURIComponent(key)}`
+      : new URL(location.pathname, location.origin).href
+    if (await copyText(url)) {
+      copyLinkBtn.textContent = '✓'
+      showToast(key ? 'Copied directory link' : 'Copied page URL')
+      setTimeout(() => (copyLinkBtn.textContent = COPY_URL_ICON), 1500)
+    } else {
+      offerText(url, 'Clipboard blocked — copy the link below')
+    }
+  }
+
+  let forgetBtn = document.querySelector<HTMLButtonElement>('#forgetKeyBtn')
+  if (forgetBtn) {
+    forgetBtn.hidden = true
+    if (
+      !directory.admin &&
+      (directory.key_kind === 'view' || directory.key_kind === 'edit')
+    ) {
+      forgetBtn.hidden = false
+      forgetBtn.addEventListener('click', async () => {
+        try {
+          await fetch('/api/forget-key', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ directory: directory.slug }),
+          })
+        } catch {
+          // reload anyway: the server state is what decides
+        }
+        location.reload()
+      })
+    }
+  }
+
+  let page = document.createElement('div')
+  page.className = 'directory-page'
+  let heading = document.createElement('h1')
+  heading.textContent = directory.title
+  let count = document.createElement('p')
+  count.className = 'muted'
+  count.textContent = `${directory.files.length} file${directory.files.length === 1 ? '' : 's'}`
+  page.append(heading, count)
+  if (directory.files.length === 0) {
+    let empty = document.createElement('p')
+    empty.className = 'muted'
+    empty.textContent = 'No files in this directory yet.'
+    page.append(empty)
+  } else {
+    let list = document.createElement('ul')
+    list.className = 'directory-list'
+    for (let entry of directory.files) {
+      let item = document.createElement('li')
+      let link = document.createElement('a')
+      link.className = 'directory-file'
+      link.href = entry.url
+      let name = document.createElement('span')
+      name.className = 'name'
+      name.textContent = entry.title || entry.filename || entry.slug
+      let meta = document.createElement('span')
+      meta.className = 'meta'
+      meta.textContent = [
+        entry.filename,
+        formatBytes(entry.size),
+        `v${entry.version}`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      link.append(name, meta)
+      item.append(link)
+      list.append(item)
+    }
+    page.append(list)
+  }
+  content.replaceChildren(page)
+  content.scrollTop = 0
+  currentRaw = ''
 }
 
 /** Files shell: one file addressed by slug, no folder picker or index. */
@@ -3776,7 +3929,33 @@ async function bootFiles(config: ServerConfig) {
   }
 
   if (route.kind === 'directory') {
-    showFileError('Directory view is not available yet')
+    currentDirectorySlug = route.directory
+    let directoryApiUrl = `/api/directories/${encodeURIComponent(route.directory)}`
+    let directoryResponse: Response
+    try {
+      directoryResponse = await fetch(directoryApiUrl, {
+        headers: share_key ? { 'X-Page-Key': share_key } : {},
+      })
+    } catch (error) {
+      showFileError(
+        `Could not reach the server: ${(error as Error).message}`,
+      )
+      return
+    }
+    if (directoryResponse.status === 401) {
+      showKeyPrompt()
+      return
+    }
+    if (!directoryResponse.ok) {
+      showFileError(
+        directoryResponse.status === 404
+          ? 'Directory not found'
+          : `HTTP ${directoryResponse.status}`,
+      )
+      return
+    }
+    let directory = (await directoryResponse.json()) as SharedDirectory
+    renderDirectoryPage(directory, share_key)
     return
   }
 

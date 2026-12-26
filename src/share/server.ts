@@ -1039,6 +1039,19 @@ function adminPage(brand: string, body: string): string {
   #themeBtn { margin-top: 0; padding: .3rem .5rem; background: transparent; color: var(--fg); border: 1px solid var(--border); }
   .muted { color: var(--muted); font-size: .8rem; margin-top: .15rem; }
   code.copy:hover { background: var(--accent-soft); }
+  select { width: 100%; box-sizing: border-box; padding: .45rem .55rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); font: inherit; }
+  .dir-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
+  .dir-create label { margin-bottom: 0; }
+  .dir-create button { margin-top: 0; }
+  .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
+  .upload-target label { margin-bottom: 0; white-space: nowrap; }
+  .upload-target select { flex: 1 1 14rem; width: auto; }
+  .dir-list { list-style: none; margin: .5rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
+  .dir-list li { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .5rem .6rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); }
+  .dir-list .grow { flex: 1 1 auto; }
+  .dir-list .dir-title { font-weight: 500; }
+  .dir-list .dir-slug { color: var(--muted); font-size: .8rem; }
+  .dir-links { margin: .5rem 0; font-size: .9rem; word-break: break-all; }
 </style>
 </head>
 <body>${body}
@@ -1101,12 +1114,18 @@ function adminAppHtml(brand: string): string {
         <input id="file" type="file" multiple hidden>
         <div id="progress" class="progress"></div>
       </div>
+      <div class="upload-target">
+        <label for="uploadTarget">Upload into</label>
+        <select id="uploadTarget">
+          <option value="">Loose files (one share each)</option>
+        </select>
+      </div>
       <div id="uploadPanel" class="upload-panel" hidden>
         <div class="upload-file"><strong id="uploadName"></strong> <span id="uploadSize" class="muted"></span></div>
         <label>Title <input id="uploadTitle" placeholder="blank = filename"></label>
         <label>Slug <input id="uploadSlug" placeholder="blank = from filename"></label>
-        <label>View key <input id="uploadViewKey" placeholder="blank = generate"></label>
-        <label>Edit key <input id="uploadEditKey" placeholder="blank = generate"></label>
+        <label id="uploadViewKeyRow">View key <input id="uploadViewKey" placeholder="blank = generate"></label>
+        <label id="uploadEditKeyRow">Edit key <input id="uploadEditKey" placeholder="blank = generate"></label>
         <div class="upload-actions">
           <button id="uploadStart" type="button">Upload</button>
           <button id="uploadCancel" type="button" class="button neutral">Cancel</button>
@@ -1122,15 +1141,35 @@ function adminAppHtml(brand: string): string {
         </div>
         <p class="muted">Master key: anyone with it can manage every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
       </details>
-      <h2>Files</h2>
-      <div class="filter-row">
-        <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
-        <span id="filterCount" class="muted"></span>
-      </div>
-      <table>
-        <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
-        <tbody id="files"></tbody>
-      </table>
+      <section id="adminHome">
+        <h2>Create directory</h2>
+        <div class="dir-create">
+          <label>Name <input id="dirTitle" placeholder="e.g. Team handbook"></label>
+          <label>Slug <input id="dirSlug" placeholder="blank = from name"></label>
+          <button id="createDir" type="button">Create directory</button>
+        </div>
+        <p id="dirError" class="error"></p>
+        <h2>Directories</h2>
+        <ul id="directories" class="dir-list"></ul>
+        <h2>Files</h2>
+        <div class="filter-row">
+          <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
+          <span id="filterCount" class="muted"></span>
+        </div>
+        <table>
+          <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+          <tbody id="files"></tbody>
+        </table>
+      </section>
+      <section id="directoryView" hidden>
+        <p><a href="/admin">Back to admin</a></p>
+        <h2 id="directoryHeading"></h2>
+        <div id="directoryLinks" class="dir-links"></div>
+        <table>
+          <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+          <tbody id="directoryFiles"></tbody>
+        </table>
+      </section>
     </main>
     <script>
       (function () {
@@ -1145,6 +1184,23 @@ function adminAppHtml(brand: string): string {
         var keyValue = document.querySelector('#adminKeyValue')
         var revealKey = document.querySelector('#revealKey')
         var copyKey = document.querySelector('#copyKey')
+        var dirTitle = document.querySelector('#dirTitle')
+        var dirSlug = document.querySelector('#dirSlug')
+        var createDirBtn = document.querySelector('#createDir')
+        var dirError = document.querySelector('#dirError')
+        var directoriesList = document.querySelector('#directories')
+        var uploadTarget = document.querySelector('#uploadTarget')
+        var adminHome = document.querySelector('#adminHome')
+        var directoryView = document.querySelector('#directoryView')
+        var directoryHeading = document.querySelector('#directoryHeading')
+        var directoryLinks = document.querySelector('#directoryLinks')
+        var directoryFiles = document.querySelector('#directoryFiles')
+        var uploadViewKeyRow = document.querySelector('#uploadViewKeyRow')
+        var uploadEditKeyRow = document.querySelector('#uploadEditKeyRow')
+        var directories = []
+        var dirSlugTouched = false
+        var directoryPageMatch = /^\\/admin\\/directories\\/(\\d+)$/.exec(location.pathname)
+        var directoryPageId = directoryPageMatch ? Number(directoryPageMatch[1]) : null
         var loadedKey = null
         var revealed = false
         function paintKey() {
@@ -1215,6 +1271,13 @@ function adminAppHtml(brand: string): string {
             .replace(/^-+|-+$/g, '')
             .slice(0, 64)
         }
+        function slugifySlug(name) {
+          return name
+            .toLowerCase()
+            .replace(/[^a-z0-9_-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 64)
+        }
         function render(list) {
           if (!list.length) {
             tbody.innerHTML = '<tr><td colspan="5">No files yet.</td></tr>'
@@ -1270,14 +1333,178 @@ function adminAppHtml(brand: string): string {
             : ''
         }
         filter.addEventListener('input', applyFilter)
-        function load() {
+        function renderDirectories(list) {
+          if (!list.length) {
+            directoriesList.innerHTML = '<li class="muted">No directories yet.</li>'
+            return
+          }
+          directoriesList.innerHTML = list.map(function (item) {
+            var pageUrl = '/admin/directories/' + item.id
+            var viewUrl = '/d/' + encodeURIComponent(item.slug) + '?key=' + encodeURIComponent(item.view_key)
+            var editUrl = '/d/' + encodeURIComponent(item.slug) + '?key=' + encodeURIComponent(item.edit_key)
+            return '<li>' +
+              '<span class="grow"><a href="' + pageUrl + '">' +
+                '<span class="dir-title">' + escapeText(item.title) + '</span></a> ' +
+                '<span class="dir-slug">/' + escapeText(item.slug) + ' \u00b7 ' +
+                item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span></span>' +
+              '<a class="button neutral" href="' + escapeText(viewUrl) + '" target="_blank" rel="noreferrer" title="Open with the view key (read-only)">View</a>' +
+              '<a class="button" href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer" title="Open with the edit key (write access)">Edit</a>' +
+              '<button type="button" class="button" data-copy="' + escapeText(item.share_url) + '">Copy link</button>' +
+              '</li>'
+          }).join('')
+        }
+        function populateUploadTarget(list) {
+          var previous = uploadTarget.value
+          uploadTarget.innerHTML = '<option value="">Loose files (one share each)</option>' +
+            list.map(function (item) {
+              return '<option value="' + escapeText(item.slug) + '">Directory: ' +
+                escapeText(item.title) + ' (' + escapeText(item.slug) + ')</option>'
+            }).join('')
+          if (directoryPageId) {
+            for (var i = 0; i < list.length; i++) {
+              if (list[i].id === directoryPageId) uploadTarget.value = list[i].slug
+            }
+            uploadTarget.disabled = true
+            return
+          }
+          uploadTarget.disabled = false
+          var found = false
+          for (var j = 0; j < list.length; j++) {
+            if (list[j].slug === previous) found = true
+          }
+          if (found) uploadTarget.value = previous
+        }
+        function renderDirectoryView() {
+          var current = null
+          for (var i = 0; i < directories.length; i++) {
+            if (directories[i].id === directoryPageId) current = directories[i]
+          }
+          adminHome.hidden = true
+          directoryView.hidden = false
+          if (!current) {
+            directoryHeading.textContent = 'Directory not found'
+            directoryLinks.innerHTML = ''
+            directoryFiles.innerHTML = '<tr><td colspan="5">Directory not found.</td></tr>'
+            return
+          }
+          directoryHeading.textContent = current.title
+          var editUrl = '/d/' + encodeURIComponent(current.slug) + '?key=' + encodeURIComponent(current.edit_key)
+          directoryLinks.innerHTML =
+            '<p>Directory link: ' + shareLinkHtml({ share_url: current.share_url }) + '</p>' +
+            '<p>Edit link: <a href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer">' +
+              escapeText(editUrl) + '</a> <button type="button" data-copy="' + escapeText(editUrl) + '">Copy</button></p>'
+        }
+        function loadDirectories() {
+          return fetch('/api/admin/directories')
+            .then(function (response) {
+              if (!response.ok) throw new Error('HTTP ' + response.status)
+              return response.json()
+            })
+            .then(function (list) {
+              directories = list
+              renderDirectories(list)
+              populateUploadTarget(list)
+              if (directoryPageId) renderDirectoryView()
+            })
+        }
+        function loadFiles() {
           return fetch('/api/admin/files')
             .then(function (response) {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
-            .then(render)
+            .then(function (list) {
+              render(list.filter(function (item) {
+                return item.directory_id === null
+              }))
+            })
         }
+        function renderDirectoryFiles(list) {
+          if (!list.length) {
+            directoryFiles.innerHTML = '<tr><td colspan="5">No files in this directory yet.</td></tr>'
+            return
+          }
+          var current = null
+          for (var i = 0; i < directories.length; i++) {
+            if (directories[i].id === directoryPageId) current = directories[i]
+          }
+          directoryFiles.innerHTML = list.map(function (item) {
+            var href = '/d/' + encodeURIComponent(item.directory_slug) + '/' + encodeURIComponent(item.slug)
+            var label = item.filename || item.title || item.slug
+            var baseName = item.filename ? item.filename.replace(/\.[^.]+$/, '') : ''
+            var showTitle = item.title && item.title !== baseName
+            var viewUrl = current ? href + '?key=' + encodeURIComponent(current.view_key) : href
+            var editUrl = current ? href + '?key=' + encodeURIComponent(current.edit_key) : href
+            return '<tr>' +
+              '<td><a href="' + escapeText(href) + '" rel="noreferrer">' +
+                escapeText(label) + '</a>' +
+                (showTitle ? '<div class="muted">' + escapeText(item.title) + '</div>' : '') +
+                '</td>' +
+              '<td>' + formatSize(item.size) + '</td>' +
+              '<td>' + item.version + '</td>' +
+              '<td title="' + escapeText(item.updated_at) + '">' +
+                escapeText(formatTime(item.updated_at)) + '</td>' +
+              '<td><a class="button neutral" href="' + escapeText(viewUrl) + '" title="Open with the view key (read-only)">View</a> ' +
+              '<a class="button" href="' + escapeText(editUrl) + '" title="Open with the edit key (write access)">Edit</a> ' +
+              '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
+              '</tr>'
+          }).join('')
+        }
+        function loadDirectoryFiles() {
+          return fetch('/api/admin/files?directory_id=' + directoryPageId)
+            .then(function (response) {
+              if (!response.ok) throw new Error('HTTP ' + response.status)
+              return response.json()
+            })
+            .then(renderDirectoryFiles)
+        }
+        function load() {
+          return loadDirectories().then(function () {
+            return directoryPageId ? loadDirectoryFiles() : loadFiles()
+          })
+        }
+        dirTitle.addEventListener('input', function () {
+          if (!dirSlugTouched) dirSlug.value = slugifySlug(dirTitle.value)
+        })
+        dirSlug.addEventListener('input', function () { dirSlugTouched = true })
+        createDirBtn.addEventListener('click', function () {
+          var title = dirTitle.value.trim()
+          if (!title) {
+            dirError.textContent = 'Name is required'
+            return
+          }
+          dirError.textContent = ''
+          var payload = { title: title }
+          var slug = dirSlug.value.trim()
+          if (slug) payload.slug = slug
+          fetch('/api/admin/directories', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (result) {
+              dirTitle.value = ''
+              dirSlug.value = ''
+              dirSlugTouched = false
+              links.innerHTML =
+                '<p>Directory link: ' + shareLinkHtml(result) + '</p>' +
+                '<p>Admin page: ' + pageLinkHtml({ url: '/admin/directories/' + result.id }) + '</p>'
+              load()
+                .then(function () {
+                  if (!directoryPageId) uploadTarget.value = result.slug
+                })
+                .catch(showLoadError)
+            })
+            .catch(function (error) {
+              dirError.textContent = error.message
+            })
+        })
         var pending = null
         var panel = document.querySelector('#uploadPanel')
         var uploadName = document.querySelector('#uploadName')
@@ -1297,6 +1524,9 @@ function adminAppHtml(brand: string): string {
           uploadViewKey.value = ''
           uploadEditKey.value = ''
           uploadTitle.focus()
+          var directory = uploadTarget.value
+          uploadViewKeyRow.hidden = Boolean(directory)
+          uploadEditKeyRow.hidden = Boolean(directory)
         }
 
         function shareLinkHtml(result) {
@@ -1334,8 +1564,14 @@ function adminAppHtml(brand: string): string {
           // server add -2, -3 on a collision. A typed slug is sent as-is.
           var slug = meta.slug && meta.slug !== inferSlug(file.name) ? meta.slug : ''
           if (slug) xhr.setRequestHeader('X-Slug', encodeURIComponent(slug))
-          if (meta.view_key) xhr.setRequestHeader('X-View-Key', encodeURIComponent(meta.view_key))
-          if (meta.edit_key) xhr.setRequestHeader('X-Edit-Key', encodeURIComponent(meta.edit_key))
+          if (meta.directory) {
+            // A directory member shares the directory's keys; there is no
+            // per-file key to send.
+            xhr.setRequestHeader('X-Directory', encodeURIComponent(meta.directory))
+          } else {
+            if (meta.view_key) xhr.setRequestHeader('X-View-Key', encodeURIComponent(meta.view_key))
+            if (meta.edit_key) xhr.setRequestHeader('X-Edit-Key', encodeURIComponent(meta.edit_key))
+          }
           xhr.upload.onprogress = function (event) {
             if (event.lengthComputable && event.total > 0) {
               handlers.onProgress(Math.round(event.loaded / event.total * 100))
@@ -1367,11 +1603,13 @@ function adminAppHtml(brand: string): string {
 
         function uploadPending() {
           if (!pending) return
+          var directory = uploadTarget.value
           sendUpload(pending, {
+            directory: directory,
             title: uploadTitle.value.trim(),
             slug: uploadSlug.value.trim(),
-            view_key: uploadViewKey.value.trim(),
-            edit_key: uploadEditKey.value.trim(),
+            view_key: directory ? '' : uploadViewKey.value.trim(),
+            edit_key: directory ? '' : uploadEditKey.value.trim(),
           }, {
             onProgress: function (percent) {
               progress.textContent = percent + '%'
@@ -1401,6 +1639,7 @@ function adminAppHtml(brand: string): string {
         function uploadBatch(files) {
           var total = files.length
           var results = []
+          var directory = uploadTarget.value || ''
           batchActive = true
           pending = null
           panel.hidden = true
@@ -1429,7 +1668,7 @@ function adminAppHtml(brand: string): string {
             var file = files[index]
             var label = 'Uploading ' + (index + 1) + ' of ' + total + ': ' + file.name
             progress.textContent = label
-            sendUpload(file, {}, {
+            sendUpload(file, { directory: directory }, {
               onProgress: function (percent) {
                 progress.textContent = label + ' \u2014 ' + percent + '%'
               },
@@ -1476,7 +1715,8 @@ function adminAppHtml(brand: string): string {
         input.addEventListener('change', function () {
           chooseFiles(input.files)
         })
-        links.addEventListener('click', function (event) {
+        var mainNode = document.querySelector('main')
+        mainNode.addEventListener('click', function (event) {
           var target = event.target.closest('[data-copy]')
           if (!target) return
           var text = target.getAttribute('data-copy')
@@ -1486,7 +1726,7 @@ function adminAppHtml(brand: string): string {
             setTimeout(function () { target.textContent = previous }, 900)
           })
         })
-        tbody.addEventListener('click', function (event) {
+        mainNode.addEventListener('click', function (event) {
           var button = event.target.closest('button')
           if (!button) return
           if (button.dataset.delete) {
@@ -1496,10 +1736,14 @@ function adminAppHtml(brand: string): string {
             }).then(load)
           }
         })
-        load().catch(function (error) {
-          tbody.innerHTML = '<tr><td colspan="5">' +
-            escapeText(error.message) + '</td></tr>'
-        })
+        function showLoadError(error) {
+          var message = escapeText(error.message)
+          tbody.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
+          if (directoryPageId) {
+            directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
+          }
+        }
+        load().catch(showLoadError)
       })()
     </script>`,
   )
@@ -3122,7 +3366,11 @@ export function createShareServer(
       return
     }
 
-    if (pathname === '/admin' && method === 'GET') {
+    if (
+      (pathname === '/admin' ||
+        /^\/admin\/directories\/\d+$/.test(pathname)) &&
+      method === 'GET'
+    ) {
       if (!isAdmin(request, secrets)) {
         response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' })
         response.end()

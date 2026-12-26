@@ -34,6 +34,21 @@ test('directories share one key pair, list, serve members and revoke on rotation
     })
     let adminCookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
 
+    let adminPage = await fetch(`${base}/admin`, {
+      headers: { cookie: adminCookie },
+    })
+    assert.equal(adminPage.status, 200)
+    let adminHtml = await adminPage.text()
+    assert.match(adminHtml, /id="dirTitle"/)
+    assert.match(adminHtml, /id="dirSlug"/)
+    assert.match(adminHtml, /id="uploadTarget"/)
+    assert.match(adminHtml, /X-Directory/)
+    assert.match(adminHtml, /function renderDirectoryView/)
+    let adminPageAnon = await fetch(`${base}/admin/directories/1`, {
+      redirect: 'manual',
+    })
+    assert.equal(adminPageAnon.status, 302)
+
     // create a directory; the slug comes from the title when not supplied
     let create = await fetch(`${base}/api/admin/directories`, {
       method: 'POST',
@@ -59,6 +74,12 @@ test('directories share one key pair, list, serve members and revoke on rotation
       directory.share_url,
       `/d/team-handbook?key=${encodeURIComponent(directory.view_key)}`,
     )
+    let adminDirectoryPage = await fetch(
+      `${base}/admin/directories/${directory.id}`,
+      { headers: { cookie: adminCookie } },
+    )
+    assert.equal(adminDirectoryPage.status, 200)
+    assert.match(await adminDirectoryPage.text(), /id="directoryFiles"/)
 
     let dirs = (await (
       await fetch(`${base}/api/admin/directories`, {
