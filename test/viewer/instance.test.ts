@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert'
 import test from 'node:test'
-import { findInstance } from '../src/server/instance.ts'
-import type { Instance } from '../src/server/instance.ts'
+import { findInstance } from '../../src/viewer/instance.ts'
+import type { Instance } from '../../src/viewer/instance.ts'
 
 function instance(port: number, root: string): Instance {
   return { status: 'running', port, root, token: '' }

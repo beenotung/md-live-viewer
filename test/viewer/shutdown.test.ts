@@ -7,7 +7,9 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 // test/ lives one level below the package root that the server serves `public/` from.
-let projectRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+let projectRoot = path.dirname(
+  path.dirname(path.dirname(fileURLToPath(import.meta.url))),
+)
 
 type RegistryEntry = {
   status: 'running' | 'stopped'
@@ -22,7 +24,7 @@ function startViewer(runtimeDir: string, root: string) {
     process.execPath,
     [
       '-e',
-      "import('./src/server/index.ts').then(module => module.start(process.argv.slice(1)))",
+      "import('./src/viewer/server.ts').then(module => module.start(process.argv.slice(1)))",
       root,
       '--port',
       '0',
@@ -144,7 +146,7 @@ test('--stop <port> stops the viewer and reports the remaining state', async t =
       process.execPath,
       [
         '-e',
-        "import('./src/server/index.ts').then(module => module.start(process.argv.slice(1)))",
+        "import('./src/viewer/server.ts').then(module => module.start(process.argv.slice(1)))",
         // A positional first, so Node stops parsing its own options here; the
         // root is unused in --stop mode.
         root,
