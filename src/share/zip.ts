@@ -166,10 +166,9 @@ export async function* zipStream(
   if (sources.length > 0xffff) {
     throw new Error('zip archive has too many entries')
   }
-  let offset = 0
-  let records: CentralRecord[] = []
+  let planned: { source: ZipSource; name: Buffer; label: string }[] = []
   let usedNames = new Set<string>()
-
+  let projectedSize = 22
   for (let source of sources) {
     let safeName = sanitizeZipEntryName(source.name)
     if (!safeName) {
@@ -187,7 +186,24 @@ export async function* zipStream(
       } while (usedNames.has(entryName))
     }
     usedNames.add(entryName)
+    if (!Number.isSafeInteger(source.size) || source.size < 0) {
+      throw new Error(`zip entry has invalid size: ${entryName}`)
+    }
+    if (source.size > 0xffffffff) {
+      throw new Error(`zip entry exceeds 32-bit size limit: ${entryName}`)
+    }
     let name = Buffer.from(entryName, 'utf8')
+    // Local header + data + descriptor + central header, plus the EOCD above.
+    projectedSize += 30 + name.length + source.size + 16 + 46 + name.length
+    if (projectedSize > 0xffffffff) {
+      throw new Error('zip archive exceeds 32-bit size limit')
+    }
+    planned.push({ source, name, label: entryName })
+  }
+
+  let offset = 0
+  let records: CentralRecord[] = []
+  for (let { source, name, label } of planned) {
     let { dosTime, dosDate } = dosDateTime(source.mtime ?? new Date())
     let localOffset = offset
 
@@ -213,7 +229,7 @@ export async function* zipStream(
       if (!stream.destroyed) stream.destroy()
     }
     if (written !== source.size) {
-      throw new Error(`zip entry size mismatch for ${safeName}`)
+      throw new Error(`zip entry size mismatch for ${label}`)
     }
 
     let crc = checksum.digest()

@@ -202,6 +202,63 @@ test('zip stream of zero entries is a valid empty archive', async () => {
   assert.deepEqual(parseZip(archive), [])
 })
 
+test('zip stream rejects more than 65 535 entries before opening any source', async () => {
+  let opened = 0
+  let sources = Array.from(
+    { length: 65536 },
+    (_, index): ZipSource => ({
+      name: `${index}.txt`,
+      size: 0,
+      open: () => {
+        opened++
+        return Readable.from([])
+      },
+    }),
+  )
+  await assert.rejects(async () => {
+    for await (let chunk of zipStream(sources)) {
+      void chunk
+    }
+  }, /too many entries/)
+  assert.equal(opened, 0)
+})
+
+test('zip stream rejects a declared entry size over 4 GB before opening it', async () => {
+  let opened = false
+  let huge: ZipSource = {
+    name: 'huge.bin',
+    size: 0x100000000,
+    open: () => {
+      opened = true
+      return Readable.from([])
+    },
+  }
+  await assert.rejects(async () => {
+    for await (let chunk of zipStream([huge])) {
+      void chunk
+    }
+  }, /32-bit size limit/)
+  assert.equal(opened, false)
+})
+
+test('zip stream rejects a combined declared size over 4 GB before opening any source', async () => {
+  let opened = 0
+  let big = (name: string): ZipSource => ({
+    name,
+    size: 0x80000000,
+    open: () => {
+      opened++
+      return Readable.from([])
+    },
+  })
+  await assert.rejects(async () => {
+    for await (let chunk of zipStream([big('a.bin'), big('b.bin')])) {
+      void chunk
+    }
+  }, /32-bit size limit/)
+  assert.equal(opened, 0)
+})
+
 test('zip stream rejects a source whose bytes do not match its declared size', async () => {
   let mismatched: ZipSource = {
     name: 'short.txt',
