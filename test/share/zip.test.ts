@@ -7,6 +7,8 @@ import type { ZipSource } from '../../src/share/zip.ts'
 type ParsedEntry = {
   name: string
   flags: number
+  versionMadeBy: number
+  externalAttrs: number
   method: number
   crc: number
   data: Buffer
@@ -51,6 +53,7 @@ function parseZip(archive: Buffer): ParsedEntry[] {
   let cursor = centralOffset
   for (let index = 0; index < entryCount; index++) {
     assert.equal(archive.readUInt32LE(cursor), 0x02014b50)
+    let versionMadeBy = archive.readUInt16LE(cursor + 4)
     let flags = archive.readUInt16LE(cursor + 8)
     let method = archive.readUInt16LE(cursor + 10)
     let crc = archive.readUInt32LE(cursor + 16)
@@ -59,6 +62,7 @@ function parseZip(archive: Buffer): ParsedEntry[] {
     let nameLength = archive.readUInt16LE(cursor + 28)
     let extraLength = archive.readUInt16LE(cursor + 30)
     let commentLength = archive.readUInt16LE(cursor + 32)
+    let externalAttrs = archive.readUInt32LE(cursor + 38)
     let localOffset = archive.readUInt32LE(cursor + 42)
     let name = archive
       .subarray(cursor + 46, cursor + 46 + nameLength)
@@ -83,6 +87,8 @@ function parseZip(archive: Buffer): ParsedEntry[] {
     entries.push({
       name,
       flags,
+      versionMadeBy,
+      externalAttrs,
       method,
       crc,
       data,
@@ -152,4 +158,31 @@ test('zip stream rejects a source whose bytes do not match its declared size', a
       chunks.push(chunk)
     }
   }, /size mismatch/)
+})
+
+test('zip stream keeps UTF-8 names and marks entries Unix files so unzip decodes them', async () => {
+  let files: [string, string][] = [
+    ['遊戲.md', '# 遊戲\n'],
+    ['笔记.txt', '笔记内容\n'],
+    ['pic.png', 'png'],
+  ]
+  let archive = await collectZip(
+    files.map(([name, body]) => sourceFrom(name, Buffer.from(body, 'utf8'))),
+  )
+
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    files.map(([name]) => name),
+  )
+  for (let [index, entry] of entries.entries()) {
+    assert.equal(entry.data.toString('utf8'), files[index][1])
+    // bit 11 tells readers the name field is UTF-8
+    assert.equal(entry.flags & 0x0800, 0x0800)
+    // host 3 (Unix): Info-ZIP unzip only honours bit 11 for a Unix host,
+    // otherwise it decodes the name as OEM and mangles non-ASCII names
+    assert.equal(entry.versionMadeBy >> 8, 3)
+    // external attributes: regular file, 0644 in the high 16 bits
+    assert.equal(entry.externalAttrs >>> 16, 0o100644)
+  }
 })

@@ -108,7 +108,10 @@ function dataDescriptor(
 function centralDirectoryHeader(record: CentralRecord): Buffer {
   let header = Buffer.alloc(46)
   header.writeUInt32LE(0x02014b50, 0)
-  header.writeUInt16LE(20, 4)
+  // version made by: host 3 = Unix, so Info-ZIP unzip honours the UTF-8 name
+  // flag (bit 11) instead of decoding the bytes as OEM, and reads the mode
+  // from external attributes below
+  header.writeUInt16LE((3 << 8) | 20, 4)
   header.writeUInt16LE(20, 6)
   header.writeUInt16LE(0x0808, 8)
   header.writeUInt16LE(0, 10)
@@ -122,7 +125,8 @@ function centralDirectoryHeader(record: CentralRecord): Buffer {
   header.writeUInt16LE(0, 32)
   header.writeUInt16LE(0, 34)
   header.writeUInt16LE(0, 36)
-  header.writeUInt32LE(0, 38)
+  // external attributes: regular file 0644 in Unix mode (high 16 bits)
+  header.writeUInt32LE(0o100644 * 0x10000, 38)
   header.writeUInt32LE(record.offset, 42)
   return Buffer.concat([header, record.name])
 }
