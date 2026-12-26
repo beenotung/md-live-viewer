@@ -1433,21 +1433,56 @@ async function archivePreviewError(response: Response): Promise<string> {
     : `Could not preview this entry: ${message}`
 }
 
-async function openArchivePreview(options: {
-  panel: HTMLElement
+function archivePathElement(entryPath: string): HTMLSpanElement {
+  let pathText = document.createElement('span')
+  pathText.className = 'archive-path'
+  pathText.title = entryPath
+  let slash = entryPath.lastIndexOf('/')
+  if (slash === -1) {
+    let name = document.createElement('span')
+    name.className = 'archive-path-name'
+    name.textContent = entryPath
+    pathText.append(name)
+  } else {
+    let dir = document.createElement('span')
+    dir.className = 'archive-path-dir'
+    dir.textContent = entryPath.slice(0, slash + 1)
+    let name = document.createElement('span')
+    name.className = 'archive-path-name'
+    name.textContent = entryPath.slice(slash + 1)
+    pathText.append(dir, name)
+  }
+  return pathText
+}
+
+async function renderArchivePreviewBody(options: {
+  body: HTMLElement
   kind: ArchivePreviewKind
   entry: SharedArchiveEntry
   url: string
   isCurrent: () => boolean
 }): Promise<void> {
-  let { panel, kind, entry, url, isCurrent } = options
+  let { body, kind, entry, url, isCurrent } = options
   let fileName = entry.path.split('/').pop() || entry.path
 
   if (kind === 'image') {
     let img = document.createElement('img')
-    img.src = url
+    img.className = 'archive-preview-image'
     img.alt = fileName
-    panel.replaceChildren(img)
+    img.addEventListener('error', () => {
+      if (!isCurrent()) return
+      showArchivePreviewMessage(
+        body,
+        'Could not preview this image — download it instead',
+      )
+    })
+    img.addEventListener('click', event => {
+      event.stopPropagation()
+      if (!img.complete || img.naturalWidth === 0) return
+      img.classList.toggle('zoomed')
+    })
+    img.src = url
+    body.replaceChildren(img)
     return
   }
   if (kind === 'video') {
@@ -1455,7 +1490,7 @@ async function openArchivePreview(options: {
     video.controls = true
     video.preload = 'metadata'
     video.src = url
-    panel.replaceChildren(video)
+    body.replaceChildren(video)
     return
   }
   if (kind === 'audio') {
@@ -1463,25 +1498,25 @@ async function openArchivePreview(options: {
     audio.controls = true
     audio.preload = 'metadata'
     audio.src = url
-    panel.replaceChildren(audio)
+    body.replaceChildren(audio)
     return
   }
   if (kind === 'pdf') {
     let frame = document.createElement('iframe')
     frame.src = url
     frame.title = fileName
-    panel.replaceChildren(frame)
+    body.replaceChildren(frame)
     return
   }
 
-  showArchivePreviewMessage(panel, 'Loading…')
+  showArchivePreviewMessage(body, 'Loading…')
   let response: Response
   try {
     response = await fetch(url, { credentials: 'same-origin' })
   } catch (error) {
     if (!isCurrent()) return
     showArchivePreviewMessage(
-      panel,
+      body,
       `Could not preview this entry: ${(error as Error).message}`,
     )
     return
@@ -1490,7 +1525,7 @@ async function openArchivePreview(options: {
   if (!response.ok) {
     let message = await archivePreviewError(response)
     if (!isCurrent()) return
-    showArchivePreviewMessage(panel, message)
+    showArchivePreviewMessage(body, message)
     return
   }
   let text: string
@@ -1499,18 +1534,92 @@ async function openArchivePreview(options: {
   } catch (error) {
     if (!isCurrent()) return
     showArchivePreviewMessage(
-      panel,
+      body,
       `Could not preview this entry: ${(error as Error).message}`,
     )
     return
   }
   if (!isCurrent()) return
   if (kind === 'markdown') {
-    await renderMarkdownInto(panel, text)
+    await renderMarkdownInto(body, text)
     if (!isCurrent()) return
   } else {
-    renderPlainTextInto(panel, entry.path, text)
+    renderPlainTextInto(body, entry.path, text)
   }
+}
+
+function openArchivePreviewDialog(options: {
+  opener: HTMLButtonElement
+  kind: ArchivePreviewKind
+  entry: SharedArchiveEntry
+  url: string
+}) {
+  let { opener, kind, entry, url } = options
+  let fileName = entry.path.split('/').pop() || entry.path
+  let dialog = document.createElement('dialog')
+  dialog.className = 'archive-preview-dialog'
+  dialog.setAttribute('aria-label', `Preview ${entry.path}`)
+
+  let header = document.createElement('div')
+  header.className = 'archive-preview-dialog-head'
+  let title = archivePathElement(entry.path)
+  title.classList.add('archive-preview-dialog-path')
+
+  let actions = document.createElement('div')
+  actions.className = 'archive-preview-dialog-actions'
+  let download = document.createElement('a')
+  download.className = 'archive-download'
+  download.href = url
+  download.download = fileName
+  download.rel = 'noreferrer'
+  download.textContent = 'Download'
+  let open = document.createElement('a')
+  open.className = 'archive-preview-open'
+  open.href = url
+  open.target = '_blank'
+  open.rel = 'noreferrer'
+  open.textContent = 'Open in new tab'
+  let closeButton = document.createElement('button')
+  closeButton.type = 'button'
+  closeButton.className = 'archive-preview-close'
+  closeButton.textContent = '✕'
+  closeButton.title = 'Close (Esc)'
+  closeButton.setAttribute('aria-label', 'Close')
+  actions.append(download, open, closeButton)
+  header.append(title, actions)
+
+  let body = document.createElement('div')
+  body.className = 'archive-preview-dialog-body'
+  dialog.append(header, body)
+  content.append(dialog)
+
+  let closed = false
+  let cleanup = () => {
+    if (closed) return
+    closed = true
+    if (dialog.isConnected) dialog.remove()
+    if (opener.isConnected) opener.focus()
+  }
+  let closeDialog = () => {
+    if (closed) return
+    if (dialog.open) dialog.close()
+    cleanup()
+  }
+  dialog.addEventListener('close', cleanup)
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) closeDialog()
+  })
+  closeButton.addEventListener('click', closeDialog)
+
+  dialog.showModal()
+  closeButton.focus()
+  void renderArchivePreviewBody({
+    body,
+    kind,
+    entry,
+    url,
+    isCurrent: () => !closed && dialog.isConnected,
+  })
 }
 
 /** List a shared zip's entries as flat paths, each with preview and download. */
@@ -1529,23 +1638,9 @@ function renderArchiveListing(
     left.path.localeCompare(right.path),
   )
 
-  let activePreview: {
-    button: HTMLButtonElement
-    panel: HTMLElement
-  } | null = null
-  let previewToken = 0
-  let closeActivePreview = () => {
-    if (!activePreview) return
-    activePreview.button.setAttribute('aria-expanded', 'false')
-    activePreview.panel.hidden = true
-    activePreview.panel.replaceChildren()
-    activePreview = null
-    previewToken++
-  }
-
   let list = document.createElement('ul')
   list.className = 'archive-list'
-  for (let [index, entry] of sorted.entries()) {
+  for (let entry of sorted) {
     let item = document.createElement('li')
     item.className = 'archive-entry'
     item.dataset.path = entry.path
@@ -1553,24 +1648,7 @@ function renderArchiveListing(
     let row = document.createElement('div')
     row.className = 'archive-row'
 
-    let pathText = document.createElement('span')
-    pathText.className = 'archive-path'
-    pathText.title = entry.path
-    let slash = entry.path.lastIndexOf('/')
-    if (slash === -1) {
-      let name = document.createElement('span')
-      name.className = 'archive-path-name'
-      name.textContent = entry.path
-      pathText.append(name)
-    } else {
-      let dir = document.createElement('span')
-      dir.className = 'archive-path-dir'
-      dir.textContent = entry.path.slice(0, slash + 1)
-      let name = document.createElement('span')
-      name.className = 'archive-path-name'
-      name.textContent = entry.path.slice(slash + 1)
-      pathText.append(dir, name)
-    }
+    let pathText = archivePathElement(entry.path)
 
     let size = document.createElement('span')
     size.className = 'archive-size'
@@ -1586,42 +1664,20 @@ function renderArchiveListing(
 
     let kind = archivePreviewKind(entry.path)
     let previewButton: HTMLButtonElement | null = null
-    let previewPanel: HTMLElement | null = null
     if (kind && archivePreviewWithinCap(entry, kind)) {
-      let previewId = `archivePreview-${index}`
-      previewPanel = document.createElement('div')
-      previewPanel.id = previewId
-      previewPanel.className = 'archive-preview'
-      previewPanel.hidden = true
       previewButton = document.createElement('button')
       previewButton.type = 'button'
       previewButton.className = 'archive-preview-toggle'
       previewButton.textContent = 'Preview'
-      previewButton.setAttribute('aria-expanded', 'false')
-      previewButton.setAttribute('aria-controls', previewId)
+      previewButton.setAttribute('aria-haspopup', 'dialog')
       let button = previewButton
-      let panel = previewPanel
       let entryUrl = archiveEntryUrl(file, entry.path)
       button.addEventListener('click', () => {
-        if (activePreview?.panel === panel) {
-          previewToken++
-          button.setAttribute('aria-expanded', 'false')
-          panel.hidden = true
-          panel.replaceChildren()
-          activePreview = null
-          return
-        }
-        closeActivePreview()
-        let token = ++previewToken
-        button.setAttribute('aria-expanded', 'true')
-        panel.hidden = false
-        activePreview = { button, panel }
-        void openArchivePreview({
-          panel,
+        openArchivePreviewDialog({
+          opener: button,
           kind,
           entry,
           url: entryUrl,
-          isCurrent: () => token === previewToken && activePreview?.panel === panel,
         })
       })
     }
@@ -1630,7 +1686,6 @@ function renderArchiveListing(
     if (previewButton) row.append(previewButton)
     row.append(link)
     item.append(row)
-    if (previewPanel) item.append(previewPanel)
     list.append(item)
   }
   return list
