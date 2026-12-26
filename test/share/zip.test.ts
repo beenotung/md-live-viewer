@@ -341,17 +341,37 @@ test('zip entry names are reduced to a safe basename', () => {
   assert.equal(sanitizeZipEntryName('a b#c%.md'), 'a b#c%.md')
 })
 
-test('zip entry names strip Windows-invalid characters and control chars', () => {
-  for (let char of ['<', '>', ':', '"', '|', '?', '*']) {
-    assert.equal(sanitizeZipEntryName(`a${char}b.md`), 'ab.md')
+test('zip entry names replace Windows-invalid characters with lookalikes and drop controls', () => {
+  let lookalikes: [string, string][] = [
+    ['<', '⟨'],
+    ['>', '⟩'],
+    [':', '꞉'],
+    ['"', '”'],
+    ['|', '∣'],
+    ['?', '？'],
+    ['*', '＊'],
+  ]
+  for (let [char, lookalike] of lookalikes) {
+    assert.equal(sanitizeZipEntryName(`a${char}b.md`), `a${lookalike}b.md`)
   }
+  assert.equal(sanitizeZipEntryName('a<b>.md'), 'a⟨b⟩.md')
+  assert.equal(sanitizeZipEntryName('notes: v2.md'), 'notes꞉ v2.md')
+  assert.equal(sanitizeZipEntryName('q?"x".md'), 'q？“x”.md')
   assert.equal(
     sanitizeZipEntryName('a<b>c:d"e|f?g*h.md'),
-    'abcdefgh.md',
+    'a⟨b⟩c꞉d”e∣f？g＊h.md',
   )
   assert.equal(sanitizeZipEntryName('nul\0ctrl\x07.md'), 'nulctrl.md')
   assert.equal(sanitizeZipEntryName('a\x00b\x1fc.md'), 'abc.md')
   assert.equal(sanitizeZipEntryName('a\x7fb.md'), 'ab.md')
+})
+
+test('zip entry names pick smart-quote direction from the preceding character', () => {
+  assert.equal(sanitizeZipEntryName('"start".md'), '“start”.md')
+  assert.equal(sanitizeZipEntryName('say "hi".txt'), 'say “hi”.txt')
+  assert.equal(sanitizeZipEntryName('word"x".txt'), 'word”x”.txt')
+  assert.equal(sanitizeZipEntryName('("quoted").txt'), '(“quoted”).txt')
+  assert.equal(sanitizeZipEntryName('5".txt'), '5”.txt')
 })
 
 test('zip entry names trim trailing dots and spaces, and then deduplicate', async () => {

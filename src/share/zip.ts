@@ -60,8 +60,24 @@ export function crc32(data: Uint8Array): number {
 }
 
 const MAX_ENTRY_NAME_BYTES = 255
-const WINDOWS_INVALID_CHARS = /[\u0000-\u001f\u007f-\u009f<>:"|?*]/g
+const WINDOWS_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g
 const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
+
+// Lookalikes follow paper-title's fixWindowsFilename. Separators are already
+// stripped as the basename before this runs, so they never map here.
+function replaceInvalidWindowsChars(name: string): string {
+  return name
+    .replace(/:/g, '\uA789')
+    .replace(/</g, '\u27E8')
+    .replace(/>/g, '\u27E9')
+    .replace(/\|/g, '\u2223')
+    .replace(/\?/g, '\uFF1F')
+    .replace(/\*/g, '\uFF0A')
+    .replace(/"/g, (_match: string, offset: number, value: string) => {
+      let prev = value[offset - 1]
+      return prev && /\w/.test(prev) ? '\u201D' : '\u201C'
+    })
+}
 
 function truncateUtf8(value: string, maxBytes: number): string {
   if (maxBytes <= 0) return ''
@@ -109,14 +125,16 @@ function suffixZipEntryName(name: string, counter: number): string {
 
 /**
  * The last path component, sanitised for Windows and POSIX filesystems: both
- * slash kinds are separators, Windows-invalid and control characters are
- * dropped, trailing dots/spaces are trimmed, reserved device names gain a
- * leading '_', and the UTF-8 result is capped at 255 bytes preserving its
- * extension. Returns '' when nothing usable remains.
+ * slash kinds are separators, Windows-invalid characters become readable
+ * lookalikes and control characters are dropped, trailing dots/spaces are
+ * trimmed, reserved device names gain a leading '_', and the UTF-8 result is
+ * capped at 255 bytes preserving its extension. Returns '' when nothing usable
+ * remains.
  */
 export function sanitizeZipEntryName(name: string): string {
   let base = name.replace(/\\/g, '/').split('/').pop() ?? ''
-  base = base.replace(WINDOWS_INVALID_CHARS, '')
+  base = base.replace(WINDOWS_CONTROL_CHARS, '')
+  base = replaceInvalidWindowsChars(base)
   base = base.replace(/[. ]+$/, '')
   if (base === '' || base === '.' || base === '..') return ''
   let stem = base.split('.')[0].replace(/[. ]+$/, '')
