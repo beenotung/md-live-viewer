@@ -1074,8 +1074,11 @@ function adminPage(brand: string, body: string): string {
     }
   }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; background: var(--bg); color: var(--fg); }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--border); background: var(--panel); }
-  .brand { font-weight: 600; }
+  header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .brand-group { min-width: 0; }
+  .brand { font-weight: 600; color: inherit; text-decoration: none; }
+  .header-directory { font-weight: 400; color: var(--fg); overflow-wrap: anywhere; }
+  .header-directory[hidden] { display: none; }
   .header-actions { display: flex; align-items: center; gap: .5rem; }
   main { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
   .card { max-width: 24rem; margin: 4rem auto; padding: 1.5rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
@@ -1211,7 +1214,7 @@ function adminLoginHtml(brand: string, error?: string): string {
 function adminAppHtml(brand: string): string {
   return adminPage(
     brand,
-    `<header><span class="brand">${escapeHtml(brand)} admin</span>
+    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerDirectory" class="header-directory" hidden></span></div>
       <div class="header-actions">
         <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
         <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
@@ -1317,7 +1320,6 @@ function adminAppHtml(brand: string): string {
         </div>
       </section>
       <section id="directoryView" hidden>
-        <p><a href="/admin">Back to admin</a></p>
         <h2 id="directoryHeading"></h2>
         <div id="directoryLinks" class="dir-links"></div>
         <div class="table-wrap">
@@ -1330,6 +1332,7 @@ function adminAppHtml(brand: string): string {
     </main>
     <script>
       (function () {
+        var headerDirectory = document.querySelector('#headerDirectory')
         var drop = document.querySelector('#drop')
         var dropHint = document.querySelector('#dropHint')
         var dropTarget = document.querySelector('#dropTarget')
@@ -1689,6 +1692,28 @@ function adminAppHtml(brand: string): string {
             ? 'Adds to ' + quoteName(uploadDirectoryTitle)
             : ''
         }
+        function renderHeaderDirectory(current) {
+          headerDirectory.replaceChildren()
+          if (!current) {
+            headerDirectory.hidden = true
+            return
+          }
+          var title = (current.title || '').trim()
+          headerDirectory.hidden = false
+          headerDirectory.append(' / ')
+          if (title) {
+            headerDirectory.append(title)
+            if (current.slug) {
+              var slugSpan = document.createElement('span')
+              slugSpan.className = 'muted'
+              slugSpan.textContent = ' (' + current.slug + ')'
+              headerDirectory.append(slugSpan)
+            }
+          } else {
+            headerDirectory.append(current.slug || '')
+          }
+        }
+
         function renderDirectoryView() {
           var current = null
           for (var i = 0; i < directories.length; i++) {
@@ -1697,11 +1722,13 @@ function adminAppHtml(brand: string): string {
           adminHome.hidden = true
           directoryView.hidden = false
           if (!current) {
+            renderHeaderDirectory(null)
             directoryHeading.textContent = 'Directory not found'
             directoryLinks.innerHTML = ''
             directoryFiles.innerHTML = '<tr><td colspan="5">Directory not found.</td></tr>'
             return
           }
+          renderHeaderDirectory(current)
           var headingTitle = (current.title || '').trim()
           directoryHeading.replaceChildren()
           if (headingTitle) {
