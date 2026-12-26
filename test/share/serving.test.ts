@@ -93,6 +93,12 @@ test('share server serves the admin shell and file page', async () => {
     assert.match(appHtml, /id="uploadPanel"/)
     assert.match(appHtml, /function chooseFile/)
     assert.match(appHtml, /function uploadPending/)
+    // The files table pages and filters through the API, not the DOM.
+    assert.match(appHtml, /id="filePager"/)
+    assert.match(appHtml, /id="prevPage"/)
+    assert.match(appHtml, /id="nextPage"/)
+    assert.match(appHtml, /function renderFileSummary/)
+    assert.match(appHtml, /clearTimeout\(filterTimer\)/)
     // The app script is a template string, so tsc never parses it: a syntax
     // slip in the batch code would leave the page dead with the suite green.
     let appScript = [...appHtml.matchAll(/<script>([\s\S]*?)<\/script>/g)].find(

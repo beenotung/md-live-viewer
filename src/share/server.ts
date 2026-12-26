@@ -1021,6 +1021,9 @@ function adminPage(brand: string, body: string): string {
     font: inherit;
   }
   .filter-row #filterCount { white-space: nowrap; }
+  .pager { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
+  .pager button { margin-top: 0; }
+  .pager button:disabled { opacity: .5; cursor: default; }
   table { width: 100%; border-collapse: collapse; margin-top: .6rem; }
   thead th {
     position: sticky;
@@ -1166,6 +1169,11 @@ function adminAppHtml(brand: string): string {
           <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
           <tbody id="files"></tbody>
         </table>
+        <div id="filePager" class="pager">
+          <button id="prevPage" type="button" class="button neutral">Previous</button>
+          <span id="pageInfo" class="muted"></span>
+          <button id="nextPage" type="button" class="button neutral">Next</button>
+        </div>
       </section>
       <section id="directoryView" hidden>
         <p><a href="/admin">Back to admin</a></p>
@@ -1186,6 +1194,9 @@ function adminAppHtml(brand: string): string {
         var tbody = document.querySelector('#files')
         var filter = document.querySelector('#filter')
         var filterCount = document.querySelector('#filterCount')
+        var prevPageBtn = document.querySelector('#prevPage')
+        var nextPageBtn = document.querySelector('#nextPage')
+        var pageInfo = document.querySelector('#pageInfo')
         var keyBox = document.querySelector('#keyBox')
         var keyValue = document.querySelector('#adminKeyValue')
         var revealKey = document.querySelector('#revealKey')
@@ -1209,6 +1220,13 @@ function adminAppHtml(brand: string): string {
         var directoryPageId = directoryPageMatch ? Number(directoryPageMatch[1]) : null
         var loadedKey = null
         var revealed = false
+        var FILE_PAGE_SIZE = 50
+        var fileQuery = ''
+        var fileOffset = 0
+        var fileLimit = FILE_PAGE_SIZE
+        var fileTotal = 0
+        var fileRequest = 0
+        var filterTimer = null
         function paintKey() {
           if (!loadedKey) {
             keyValue.textContent = '\u2022'.repeat(16)
@@ -1286,7 +1304,9 @@ function adminAppHtml(brand: string): string {
         }
         function render(list) {
           if (!list.length) {
-            tbody.innerHTML = '<tr><td colspan="5">No files yet.</td></tr>'
+            tbody.innerHTML = '<tr><td colspan="5">' +
+              (fileQuery ? 'No files match this filter.' : 'No files yet.') +
+              '</td></tr>'
             return
           }
           tbody.innerHTML = list
@@ -1297,11 +1317,7 @@ function adminAppHtml(brand: string): string {
                 ? item.filename.replace(/\.[^.]+$/, '')
                 : ''
               var showTitle = item.title && item.title !== baseName
-              var search = [item.slug, item.filename, item.title]
-                .filter(Boolean)
-                .join(' ')
-                .toLowerCase()
-              return '<tr data-search="' + escapeText(search) + '">' +
+              return '<tr>' +
                 '<td><a href="' + href + '" rel="noreferrer">' +
                   escapeText(label) + '</a>' +
                   (showTitle
@@ -1322,23 +1338,74 @@ function adminAppHtml(brand: string): string {
                 '</tr>'
             })
             .join('')
-          applyFilter()
         }
-        function applyFilter() {
-          var query = filter.value.trim().toLowerCase()
-          var rows = tbody.querySelectorAll('tr')
-          var shown = 0
-          for (var i = 0; i < rows.length; i++) {
-            var row = rows[i]
-            var hit = !query || (row.dataset.search || '').indexOf(query) >= 0
-            row.hidden = !hit
-            if (hit) shown++
+        function renderFileSummary(data) {
+          fileLimit = data.limit
+          fileTotal = data.total
+          var shown = data.files.length
+          if (data.total === 0) {
+            filterCount.textContent = '0 files'
+          } else if (shown === 0) {
+            filterCount.textContent = 'showing 0 of ' + data.total.toLocaleString()
+          } else {
+            var start = data.offset + 1
+            var end = data.offset + shown
+            filterCount.textContent = 'showing ' +
+              start.toLocaleString() + '\\u2013' +
+              end.toLocaleString() + ' of ' + data.total.toLocaleString()
           }
-          filterCount.textContent = query
-            ? shown + ' of ' + rows.length + ' files'
-            : ''
+          prevPageBtn.disabled = data.offset <= 0
+          nextPageBtn.disabled = data.offset + data.limit >= data.total
+          if (data.total === 0) {
+            pageInfo.textContent = ''
+          } else {
+            var page = Math.floor(data.offset / data.limit) + 1
+            var pages = Math.ceil(data.total / data.limit)
+            pageInfo.textContent = 'Page ' + page.toLocaleString() +
+              ' of ' + pages.toLocaleString()
+          }
         }
-        filter.addEventListener('input', applyFilter)
+        function loadFiles(offset) {
+          var targetOffset = typeof offset === 'number' ? offset : fileOffset
+          var requestId = ++fileRequest
+          var params = new URLSearchParams()
+          params.set('loose', '1')
+          params.set('limit', String(FILE_PAGE_SIZE))
+          params.set('offset', String(targetOffset))
+          if (fileQuery) params.set('q', fileQuery)
+          return fetch('/api/admin/files?' + params.toString())
+            .then(function (response) {
+              if (!response.ok) throw new Error('HTTP ' + response.status)
+              return response.json()
+            })
+            .then(function (data) {
+              if (requestId !== fileRequest) return
+              if (data.files.length === 0 && data.total > 0 && targetOffset > 0) {
+                var lastOffset = Math.floor((data.total - 1) / data.limit) * data.limit
+                if (lastOffset !== targetOffset) return loadFiles(lastOffset)
+              }
+              fileOffset = targetOffset
+              render(data.files)
+              renderFileSummary(data)
+            })
+        }
+        filter.addEventListener('input', function () {
+          if (filterTimer) clearTimeout(filterTimer)
+          filterTimer = setTimeout(function () {
+            filterTimer = null
+            fileQuery = filter.value.trim()
+            fileOffset = 0
+            loadFiles(0).catch(showLoadError)
+          }, 250)
+        })
+        prevPageBtn.addEventListener('click', function () {
+          if (fileOffset <= 0) return
+          loadFiles(Math.max(0, fileOffset - fileLimit)).catch(showLoadError)
+        })
+        nextPageBtn.addEventListener('click', function () {
+          if (fileOffset + fileLimit >= fileTotal) return
+          loadFiles(fileOffset + fileLimit).catch(showLoadError)
+        })
         function renderDirectories(list) {
           if (!list.length) {
             directoriesList.innerHTML = '<li class="muted">No directories yet.</li>'
@@ -1416,18 +1483,6 @@ function adminAppHtml(brand: string): string {
               if (directoryPageId) renderDirectoryView()
             })
         }
-        function loadFiles() {
-          return fetch('/api/admin/files')
-            .then(function (response) {
-              if (!response.ok) throw new Error('HTTP ' + response.status)
-              return response.json()
-            })
-            .then(function (data) {
-              render(data.files.filter(function (item) {
-                return item.directory_id === null
-              }))
-            })
-        }
         function renderDirectoryFiles(list) {
           if (!list.length) {
             directoryFiles.innerHTML = '<tr><td colspan="5">No files in this directory yet.</td></tr>'
@@ -1471,7 +1526,7 @@ function adminAppHtml(brand: string): string {
         }
         function load() {
           return loadDirectories().then(function () {
-            return directoryPageId ? loadDirectoryFiles() : loadFiles()
+            return directoryPageId ? loadDirectoryFiles() : loadFiles(fileOffset)
           })
         }
         dirTitle.addEventListener('input', function () {
