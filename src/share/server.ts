@@ -1091,6 +1091,7 @@ function adminPage(brand: string, body: string): string {
   .drop.over { border-color: var(--accent); background: var(--accent-soft); }
   .drop label u { cursor: pointer; color: var(--accent); }
   .upload-panel { margin-top: 1rem; padding: 1rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
+  .zip-chooser[hidden] { display: none; }
   .upload-file { margin-bottom: .6rem; }
   .upload-actions { display: flex; gap: .5rem; margin-top: .4rem; }
   .upload-actions button { margin-top: 0; }
@@ -1233,6 +1234,14 @@ function adminAppHtml(brand: string): string {
           <button id="uploadCancel" type="button" class="button neutral">Cancel</button>
         </div>
       </div>
+      <div id="zipChooser" class="upload-panel zip-chooser" hidden>
+        <div id="zipChooserInfo" class="upload-file"></div>
+        <div class="upload-actions">
+          <button id="zipChooserShare" type="button">Share as a zip</button>
+          <button id="zipChooserUnpack" type="button">Unpack into a folder</button>
+          <button id="zipChooserCancel" type="button" class="button neutral">Cancel</button>
+        </div>
+      </div>
       <div id="links" class="links"></div>
       <details id="keyBox" class="key-box">
         <summary>Admin key</summary>
@@ -1315,6 +1324,11 @@ function adminAppHtml(brand: string): string {
       (function () {
         var drop = document.querySelector('#drop')
         var input = document.querySelector('#file')
+        var zipChooser = document.querySelector('#zipChooser')
+        var zipChooserInfo = document.querySelector('#zipChooserInfo')
+        var zipChooserShare = document.querySelector('#zipChooserShare')
+        var zipChooserUnpack = document.querySelector('#zipChooserUnpack')
+        var zipChooserCancel = document.querySelector('#zipChooserCancel')
         var progress = document.querySelector('#progress')
         var links = document.querySelector('#links')
         var tbody = document.querySelector('#files')
@@ -1917,6 +1931,37 @@ function adminAppHtml(brand: string): string {
           }
         }
 
+        function clearLinks() {
+          links.replaceChildren()
+        }
+
+        function addMessage(text, isError) {
+          var paragraph = document.createElement('p')
+          if (isError) paragraph.className = 'error'
+          paragraph.textContent = text
+          links.append(paragraph)
+          return paragraph
+        }
+
+        function addLinkLine(prefix, href, label) {
+          var paragraph = document.createElement('p')
+          paragraph.append(prefix)
+          var anchor = document.createElement('a')
+          anchor.href = href
+          anchor.target = '_blank'
+          anchor.rel = 'noreferrer'
+          anchor.textContent = label || href
+          paragraph.append(anchor)
+          var copy = document.createElement('button')
+          copy.type = 'button'
+          copy.className = 'button neutral'
+          copy.dataset.copy = href
+          copy.textContent = 'Copy'
+          paragraph.append(' ', copy)
+          links.append(paragraph)
+          return paragraph
+        }
+
         function uploadPending() {
           if (!pending) return
           var directory = uploadDirectory
@@ -1948,66 +1993,315 @@ function adminAppHtml(brand: string): string {
           })
         }
 
+        function isZipFile(file) {
+          if (!file) return false
+          if (/\\.zip$/i.test(String(file.name || ''))) return true
+          var type = String(file.type || '').toLowerCase()
+          return type === 'application/zip' ||
+            type === 'application/x-zip-compressed' ||
+            type === 'application/x-zip'
+        }
+
+        function readZipSlice(file, start, end) {
+          return file.slice(start, end).arrayBuffer().then(function (buffer) {
+            return new Uint8Array(buffer)
+          })
+        }
+
+        function readZipU16(bytes, offset) {
+          return bytes[offset] | (bytes[offset + 1] << 8)
+        }
+
+        function readZipU32(bytes, offset) {
+          return (bytes[offset] |
+            (bytes[offset + 1] << 8) |
+            (bytes[offset + 2] << 16) |
+            (bytes[offset + 3] << 24)) >>> 0
+        }
+
+        async function countZipFiles(file) {
+          try {
+            if (file.size < 22) return null
+            var tailLength = Math.min(file.size, 65557)
+            var tailStart = file.size - tailLength
+            var tail = await readZipSlice(file, tailStart, file.size)
+            var eocd = -1
+            for (var index = tail.length - 22; index >= 0; index--) {
+              if (tail[index] === 0x50 && tail[index + 1] === 0x4b &&
+                  tail[index + 2] === 0x05 && tail[index + 3] === 0x06) {
+                var commentLength = readZipU16(tail, index + 20)
+                if (index + 22 + commentLength === tail.length) {
+                  eocd = index
+                  break
+                }
+              }
+            }
+            if (eocd === -1) return null
+            var total = readZipU16(tail, eocd + 10)
+            var centralSize = readZipU32(tail, eocd + 12)
+            var centralOffset = readZipU32(tail, eocd + 16)
+            if (total === 0xffff || centralSize === 0xffffffff ||
+                centralOffset === 0xffffffff) return null
+            if (centralSize === 0) return 0
+            if (centralOffset + centralSize > file.size) return null
+            var central = await readZipSlice(
+              file,
+              centralOffset,
+              centralOffset + centralSize,
+            )
+            var decoder = new TextDecoder()
+            var cursor = 0
+            var count = 0
+            for (var entryIndex = 0; entryIndex < total; entryIndex++) {
+              if (cursor + 46 > central.length) return null
+              if (central[cursor] !== 0x50 || central[cursor + 1] !== 0x4b ||
+                  central[cursor + 2] !== 0x01 || central[cursor + 3] !== 0x02) {
+                return null
+              }
+              var nameLength = readZipU16(central, cursor + 28)
+              var extraLength = readZipU16(central, cursor + 30)
+              var recordCommentLength = readZipU16(central, cursor + 32)
+              var nameStart = cursor + 46
+              if (nameStart + nameLength > central.length) return null
+              var name = decoder.decode(
+                central.subarray(nameStart, nameStart + nameLength),
+              )
+              if (!name.endsWith('/')) count++
+              cursor = nameStart + nameLength + extraLength +
+                recordCommentLength
+            }
+            return count
+          } catch (error) {
+            return null
+          }
+        }
+
+        function chooseZip(file) {
+          return countZipFiles(file).then(function (count) {
+            return new Promise(function (resolve) {
+              var detail = count === null
+                ? formatSize(file.size)
+                : count + ' file' + (count === 1 ? '' : 's') + ', ' +
+                  formatSize(file.size)
+              zipChooserInfo.textContent = file.name + ' · ' + detail
+              zipChooser.hidden = false
+              function finish(choice) {
+                zipChooser.hidden = true
+                zipChooserInfo.textContent = ''
+                zipChooserShare.onclick = null
+                zipChooserUnpack.onclick = null
+                zipChooserCancel.onclick = null
+                input.value = ''
+                resolve(choice)
+              }
+              zipChooserShare.onclick = function () { finish('share') }
+              zipChooserUnpack.onclick = function () { finish('unpack') }
+              zipChooserCancel.onclick = function () { finish('cancel') }
+            })
+          })
+        }
+
+        function zipFolderName(name) {
+          var value = String(name || '')
+          var stem = value.replace(/\\.zip$/i, '').trim()
+          return stem || value || 'import'
+        }
+
+        function sendImport(file, target, handlers) {
+          var xhr = new XMLHttpRequest()
+          xhr.open('POST', '/api/admin/directories/import')
+          xhr.setRequestHeader('Content-Type', 'application/zip')
+          if (target.directory) {
+            xhr.setRequestHeader('X-Directory', encodeURIComponent(target.directory))
+          } else {
+            xhr.setRequestHeader('X-Name', encodeURIComponent(target.name))
+          }
+          xhr.upload.onprogress = function (event) {
+            if (event.lengthComputable && event.total > 0) {
+              handlers.onProgress(Math.round(event.loaded / event.total * 100))
+            }
+          }
+          xhr.onload = function () {
+            if (xhr.status !== 201) {
+              handlers.onResult({ error: failureText(xhr) })
+              return
+            }
+            var result
+            try {
+              result = JSON.parse(xhr.responseText)
+            } catch (error) {
+              handlers.onResult({ error: xhr.status + ' unreadable response' })
+              return
+            }
+            handlers.onResult({ result: result })
+          }
+          xhr.onerror = function () {
+            handlers.onResult({ error: 'network error' })
+          }
+          try {
+            xhr.send(file)
+          } catch (error) {
+            handlers.onResult({ error: 'could not start the import' })
+          }
+        }
+
+        function unpackZip(file, keepLinks) {
+          return new Promise(function (resolve) {
+            var target = uploadDirectory
+              ? { directory: uploadDirectory }
+              : { name: zipFolderName(file.name) }
+            var label = 'Unpacking ' + file.name + ' into ' +
+              (uploadDirectory ? uploadDirectory : zipFolderName(file.name))
+            progress.textContent = label
+            sendImport(file, target, {
+              onProgress: function (percent) {
+                progress.textContent = label + ' — ' + percent + '%'
+              },
+              onResult: function (outcome) {
+                progress.textContent = ''
+                if (outcome.error) {
+                  addMessage(file.name + ' failed (' + outcome.error + ')', true)
+                  resolve()
+                  return
+                }
+                var result = outcome.result
+                if (!keepLinks) clearLinks()
+                addLinkLine(
+                  'Directory link: ',
+                  result.directory.share_url,
+                  result.directory.share_url,
+                )
+                addLinkLine(
+                  'Admin page: ',
+                  '/admin/directories/' + result.directory.id,
+                  '/admin/directories/' + result.directory.id,
+                )
+                addMessage(
+                  'Unpacked ' + file.name + ' into /' + result.directory.slug +
+                  ' (' + result.files.length + ' file' +
+                  (result.files.length === 1 ? '' : 's') + ')',
+                )
+                var list = document.createElement('ul')
+                for (var index = 0; index < result.files.length; index++) {
+                  var entry = result.files[index]
+                  var item = document.createElement('li')
+                  item.textContent = entry.filename + ' -> ' + entry.slug +
+                    ' (' + formatSize(entry.size) + ', ' + entry.viewer + ')'
+                  list.append(item)
+                }
+                links.append(list)
+                for (var j = 0; j < result.skipped.length; j++) {
+                  addMessage('Skipped ' + result.skipped[j])
+                }
+                load().catch(showLoadError)
+                resolve()
+              },
+            })
+          })
+        }
+
         // Several files: no panel (a shared title makes no sense, and the slug
         // must stay inferred so the server can add -2, -3), and one at a time
         // because each upload is a streamed write of up to --max-upload.
         var batchActive = false
-        function uploadBatch(files) {
+        var chooseBusy = false
+        function uploadBatch(files, keepLinks) {
           var total = files.length
           var results = []
           var directory = uploadDirectory
           batchActive = true
           pending = null
           panel.hidden = true
-          links.innerHTML = ''
-          function finish() {
-            links.innerHTML = results
-              .map(function (item) {
-                if (item.error) {
-                  return '<p class="error">' + escapeText(item.name) +
-                    ' failed (' + escapeText(item.error) + ')</p>'
+          if (!keepLinks) links.innerHTML = ''
+          return new Promise(function (resolve) {
+            function finish() {
+              if (keepLinks) {
+                for (var index = 0; index < results.length; index++) {
+                  var item = results[index]
+                  if (item.error) {
+                    addMessage(item.name + ' failed (' + item.error + ')', true)
+                  } else {
+                    addLinkLine(
+                      item.name + ': ',
+                      item.result.share_url,
+                      item.result.share_url,
+                    )
+                  }
                 }
-                return '<p>' + escapeText(item.name) + ': ' +
-                  shareLinkHtml(item.result) + '</p>'
-              })
-              .join('')
-            progress.textContent = ''
-            input.value = ''
-            batchActive = false
-            load()
-          }
-          function next(index) {
-            if (index >= total) {
-              finish()
-              return
+              } else {
+                links.innerHTML = results
+                  .map(function (item) {
+                    if (item.error) {
+                      return '<p class="error">' + escapeText(item.name) +
+                        ' failed (' + escapeText(item.error) + ')</p>'
+                    }
+                    return '<p>' + escapeText(item.name) + ': ' +
+                      shareLinkHtml(item.result) + '</p>'
+                  })
+                  .join('')
+              }
+              progress.textContent = ''
+              input.value = ''
+              batchActive = false
+              load().catch(showLoadError)
+              resolve()
             }
-            var file = files[index]
-            var label = 'Uploading ' + (index + 1) + ' of ' + total + ': ' + file.name
-            progress.textContent = label
-            sendUpload(file, { directory: directory }, {
-              onProgress: function (percent) {
-                progress.textContent = label + ' \u2014 ' + percent + '%'
-              },
-              onResult: function (outcome) {
-                results.push({
-                  name: file.name,
-                  result: outcome.result,
-                  error: outcome.error,
-                })
-                next(index + 1)
-              },
-            })
-          }
-          next(0)
+            function next(index) {
+              if (index >= total) {
+                finish()
+                return
+              }
+              var file = files[index]
+              var label = 'Uploading ' + (index + 1) + ' of ' + total + ': ' + file.name
+              progress.textContent = label
+              sendUpload(file, { directory: directory }, {
+                onProgress: function (percent) {
+                  progress.textContent = label + ' — ' + percent + '%'
+                },
+                onResult: function (outcome) {
+                  results.push({
+                    name: file.name,
+                    result: outcome.result,
+                    error: outcome.error,
+                  })
+                  next(index + 1)
+                },
+              })
+            }
+            next(0)
+          })
         }
 
-        function chooseFiles(files) {
-          if (!files || !files.length || batchActive) return
-          if (files.length === 1) {
-            chooseFile(files[0])
-            return
+        async function chooseFiles(files, options) {
+          if (!files || !files.length || batchActive || chooseBusy) return
+          var list = Array.prototype.slice.call(files)
+          var keepLinks = Boolean(options && options.keepLinks)
+          chooseBusy = true
+          try {
+            var shareFiles = []
+            var unpackFiles = []
+            for (var index = 0; index < list.length; index++) {
+              var file = list[index]
+              if (isZipFile(file)) {
+                var choice = await chooseZip(file)
+                if (choice === 'share') shareFiles.push(file)
+                else if (choice === 'unpack') unpackFiles.push(file)
+              } else {
+                shareFiles.push(file)
+              }
+            }
+            for (var i = 0; i < unpackFiles.length; i++) {
+              await unpackZip(unpackFiles[i], keepLinks)
+            }
+            if (!shareFiles.length) return
+            if (shareFiles.length === 1 && list.length === 1) {
+              chooseFile(shareFiles[0])
+              return
+            }
+            await uploadBatch(shareFiles, keepLinks)
+          } finally {
+            chooseBusy = false
           }
-          uploadBatch(files)
         }
 
         document.querySelector('#uploadStart').addEventListener('click', uploadPending)
@@ -2026,10 +2320,20 @@ function adminAppHtml(brand: string): string {
         drop.addEventListener('drop', function (event) {
           event.preventDefault()
           drop.classList.remove('over')
-          chooseFiles(event.dataTransfer.files)
+          chooseFiles(event.dataTransfer.files).catch(function (error) {
+            addMessage(
+              'Drop failed (' + (error && error.message || error) + ')',
+              true,
+            )
+          })
         })
         input.addEventListener('change', function () {
-          chooseFiles(input.files)
+          chooseFiles(input.files).catch(function (error) {
+            addMessage(
+              'Upload failed (' + (error && error.message || error) + ')',
+              true,
+            )
+          })
         })
         var mainNode = document.querySelector('main')
         mainNode.addEventListener('click', function (event) {
