@@ -100,6 +100,21 @@ export type InsertResult =
   | { ok: true; version: FileVersionRow }
   | { ok: false; current_version: number }
 
+export type FileListOptions = {
+  includeDeleted?: boolean
+  /** Number = members of that directory; null = loose files only. */
+  directory_id?: number | null
+  /** Case-insensitive substring matched against slug, filename or title. */
+  query?: string
+  limit?: number
+  offset?: number
+}
+
+export type FilePage = {
+  files: FileWithVersion[]
+  total: number
+}
+
 export type Store = {
   close(): void
   /**
@@ -123,11 +138,8 @@ export type Store = {
   getVersion(file_id: number, version: number): FileVersionRow | null
   /** Every version, newest first, including soft-deleted ones. */
   listVersions(file_id: number): FileVersionRow[]
-  listFiles(options?: {
-    includeDeleted?: boolean
-    /** Number = members of that directory; null = loose files only. */
-    directory_id?: number | null
-  }): FileWithVersion[]
+  listFiles(options?: FileListOptions): FileWithVersion[]
+  listFilesPage(options?: FileListOptions): FilePage
   createDirectory(directory: NewDirectory): DirectoryRow
   getDirectory(id: number): DirectoryRow | null
   getDirectoryBySlug(slug: string): DirectoryRow | null
@@ -577,38 +589,66 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     return blobs
   }
 
-  function listFiles(
-    listOptions: {
-      includeDeleted?: boolean
-      directory_id?: number | null
-    } = {},
-  ): FileWithVersion[] {
+  function listFilesPage(listOptions: FileListOptions = {}): FilePage {
     let clauses: string[] = []
-    let params: (number | null)[] = []
-    if (!listOptions.includeDeleted) clauses.push('deleted_at IS NULL')
+    let params: (number | string | null)[] = []
+    if (!listOptions.includeDeleted) clauses.push('f.deleted_at IS NULL')
     if (listOptions.directory_id !== undefined) {
       if (listOptions.directory_id === null) {
-        clauses.push('directory_id IS NULL')
+        clauses.push('f.directory_id IS NULL')
       } else {
-        clauses.push('directory_id = ?')
+        clauses.push('f.directory_id = ?')
         params.push(listOptions.directory_id)
       }
     }
+    let query = (listOptions.query ?? '').trim()
+    if (query) {
+      clauses.push(
+        /* sql */ `(instr(lower(f.slug), lower(?)) > 0
+          OR instr(lower(COALESCE(v.title, '')), lower(?)) > 0
+          OR instr(lower(COALESCE(v.filename, '')), lower(?)) > 0)`,
+      )
+      params.push(query, query, query)
+    }
     let where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-    let rows = db
-      .prepare(/* sql */ `SELECT * FROM file ${where} ORDER BY updated_at DESC, id`)
-      .all(...params) as Row[]
+    let from = /* sql */ `FROM file f
+      LEFT JOIN file_version v
+        ON v.file_id = f.id
+        AND v.version = f.current_version
+        AND v.deleted_at IS NULL`
 
-    // One row per file from the denormalised pointer, plus the totals. No
-    // per-file lookups, and no scan of every version.
+    let countRow = db
+      .prepare(/* sql */ `SELECT COUNT(*) AS total ${from} ${where}`)
+      .get(...params) as { total: number } | undefined
+    let total = countRow ? Number(countRow.total) : 0
+
+    let pageParams = [...params]
+    let limitClause = ''
+    if (typeof listOptions.limit === 'number') {
+      limitClause = 'LIMIT ? OFFSET ?'
+      pageParams.push(listOptions.limit, listOptions.offset ?? 0)
+    }
+    let rows = db
+      .prepare(
+        /* sql */ `SELECT f.* ${from} ${where}
+         ORDER BY f.updated_at DESC, f.id ${limitClause}`,
+      )
+      .all(...pageParams) as Row[]
+    if (rows.length === 0) return { files: [], total }
+
+    let ids = rows.map(row => Number(row.id))
+    let placeholders = ids.map(() => '?').join(', ')
+
+    // One row per file from the denormalised pointer, plus the totals, limited
+    // to the page just read so a large library never loads every version.
     let current = new Map<number, FileVersionRow>()
     let live = db
       .prepare(
         /* sql */ `SELECT v.* FROM file_version v
          JOIN file f ON f.id = v.file_id AND f.current_version = v.version
-         WHERE v.deleted_at IS NULL`,
+         WHERE v.deleted_at IS NULL AND f.id IN (${placeholders})`,
       )
-      .all() as Row[]
+      .all(...ids) as Row[]
     for (let row of live) {
       let version = versionFromRow(row)
       current.set(version.file_id, version)
@@ -618,9 +658,11 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     let aggregate = db
       .prepare(
         /* sql */ `SELECT file_id, SUM(size) AS total, COUNT(*) AS count
-         FROM file_version WHERE deleted_at IS NULL GROUP BY file_id`,
+         FROM file_version
+         WHERE deleted_at IS NULL AND file_id IN (${placeholders})
+         GROUP BY file_id`,
       )
-      .all() as { file_id: number; total: number; count: number }[]
+      .all(...ids) as { file_id: number; total: number; count: number }[]
     for (let row of aggregate) {
       totals.set(Number(row.file_id), {
         size: Number(row.total),
@@ -628,16 +670,21 @@ export async function openStore(options: StoreOptions): Promise<Store> {
       })
     }
 
-    return rows.map(row => {
+    let files = rows.map(row => {
       let file = fileFromRow(row)
-      let total = totals.get(file.id)
+      let itemTotals = totals.get(file.id)
       return {
         file,
         version: current.get(file.id) ?? null,
-        total_size: total?.size ?? 0,
-        version_count: total?.count ?? 0,
+        total_size: itemTotals?.size ?? 0,
+        version_count: itemTotals?.count ?? 0,
       }
     })
+    return { files, total }
+  }
+
+  function listFiles(listOptions: FileListOptions = {}): FileWithVersion[] {
+    return listFilesPage(listOptions).files
   }
 
   function createDirectory(directory: NewDirectory): DirectoryRow {
@@ -778,6 +825,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     getVersion,
     listVersions,
     listFiles,
+    listFilesPage,
     createDirectory,
     getDirectory,
     getDirectoryBySlug,

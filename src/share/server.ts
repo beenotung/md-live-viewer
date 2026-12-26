@@ -53,6 +53,8 @@ import type {
 const DEFAULT_PORT = 8138
 const DEFAULT_BRAND = 'md-share'
 const DEFAULT_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+const DEFAULT_ADMIN_PAGE_SIZE = 50
+const MAX_ADMIN_PAGE_SIZE = 200
 
 
 export type CliOptions = {
@@ -1420,8 +1422,8 @@ function adminAppHtml(brand: string): string {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
-            .then(function (list) {
-              render(list.filter(function (item) {
+            .then(function (data) {
+              render(data.files.filter(function (item) {
                 return item.directory_id === null
               }))
             })
@@ -1463,7 +1465,9 @@ function adminAppHtml(brand: string): string {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
-            .then(renderDirectoryFiles)
+            .then(function (data) {
+              renderDirectoryFiles(data.files)
+            })
         }
         function load() {
           return loadDirectories().then(function () {
@@ -2558,7 +2562,7 @@ export function createShareServer(
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
-      let directory_id: number | undefined
+      let directory_id: number | null | undefined
       let filter = url.searchParams.get('directory_id')
       if (filter !== null) {
         let parsed = Number(filter)
@@ -2568,12 +2572,49 @@ export function createShareServer(
         }
         directory_id = parsed
       }
+      if (url.searchParams.get('loose') === '1') directory_id = null
+
+      let limit = DEFAULT_ADMIN_PAGE_SIZE
+      let rawLimit = url.searchParams.get('limit')
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Number(rawLimit)
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Math.min(limit, MAX_ADMIN_PAGE_SIZE)
+      }
+
+      let offset = 0
+      let rawOffset = url.searchParams.get('offset')
+      if (rawOffset !== null && rawOffset !== '') {
+        if (!/^\d+$/.test(rawOffset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+        offset = Number(rawOffset)
+        if (!Number.isSafeInteger(offset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+      }
+
       let directorySlugs = new Map(
         store
           .listDirectories({ includeDeleted: true })
           .map(directory => [directory.id, directory.slug]),
       )
-      let files = store.listFiles({ directory_id }).map(item => {
+      let page = store.listFilesPage({
+        directory_id,
+        query: url.searchParams.get('q') ?? '',
+        limit,
+        offset,
+      })
+      let files = page.files.map(item => {
         let { file, version } = item
         return {
           id: file.id,
@@ -2597,7 +2638,7 @@ export function createShareServer(
           edit_key: file.edit_key,
         }
       })
-      sendJson(response, 200, files)
+      sendJson(response, 200, { files, total: page.total, limit, offset })
       return
     }
 

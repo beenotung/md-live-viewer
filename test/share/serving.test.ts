@@ -104,7 +104,12 @@ test('share server serves the admin shell and file page', async () => {
 
     let files = await fetch(`${base}/api/admin/files`, { headers: { cookie } })
     assert.equal(files.status, 200)
-    assert.deepEqual(await files.json(), [])
+    assert.deepEqual(await files.json(), {
+      files: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+    })
 
     // upload a markdown file through the admin API
     let upload = await fetch(`${base}/api/admin/files`, {
@@ -131,13 +136,21 @@ test('share server serves the admin shell and file page', async () => {
 
     let list = (await (
       await fetch(`${base}/api/admin/files`, { headers: { cookie } })
-    ).json()) as { id: number; title: string; filename: string; viewer: string }[]
-    assert.equal(list.length, 1)
-    assert.equal(list[0].id, created.id)
+    ).json()) as {
+      files: { id: number; title: string; filename: string; viewer: string }[]
+      total: number
+      limit: number
+      offset: number
+    }
+    assert.equal(list.total, 1)
+    assert.equal(list.limit, 50)
+    assert.equal(list.offset, 0)
+    assert.equal(list.files.length, 1)
+    assert.equal(list.files[0].id, created.id)
     // the Markdown H1 names the document, so it beats the filename stem
-    assert.equal(list[0].title, 'hello')
-    assert.equal(list[0].filename, 'note.md')
-    assert.equal(list[0].viewer, 'markdown')
+    assert.equal(list.files[0].title, 'hello')
+    assert.equal(list.files[0].filename, 'note.md')
+    assert.equal(list.files[0].viewer, 'markdown')
 
     // admin can read it; anonymous cannot
     let content = (await (
@@ -315,8 +328,8 @@ test('share server serves the admin shell and file page', async () => {
     assert.equal(retitle.status, 200)
     let renamed = (await (
       await fetch(`${base}/api/admin/files`, { headers: { cookie } })
-    ).json()) as { id: number; title: string }[]
-    assert.equal(renamed.find(item => item.id === created.id)?.title, 'Renamed')
+    ).json()) as { files: { id: number; title: string }[] }
+    assert.equal(renamed.files.find(item => item.id === created.id)?.title, 'Renamed')
 
     let viewCannotWrite = await fetch(`${base}/api/admin/files/${created.id}`, {
       method: 'PATCH',
@@ -439,8 +452,8 @@ test('share server serves the admin shell and file page', async () => {
     for (let slug of ['report', 'report-2']) {
       let listNow = (await (
         await fetch(`${base}/api/admin/files`, { headers: { cookie } })
-      ).json()) as { id: number; slug: string }[]
-      let id = listNow.find(item => item.slug === slug)?.id
+      ).json()) as { files: { id: number; slug: string }[] }
+      let id = listNow.files.find(item => item.slug === slug)?.id
       if (id) {
         await fetch(`${base}/api/admin/files/${id}`, {
           method: 'DELETE',
@@ -464,9 +477,9 @@ test('share server serves the admin shell and file page', async () => {
     let dotfile = (await dotfileUpload.json()) as { id: number; slug: string }
     let dotfileList = (await (
       await fetch(`${base}/api/admin/files`, { headers: { cookie } })
-    ).json()) as { slug: string; title: string }[]
+    ).json()) as { files: { slug: string; title: string }[] }
     assert.equal(
-      dotfileList.find(item => item.slug === 'dotfile')?.title,
+      dotfileList.files.find(item => item.slug === 'dotfile')?.title,
       '.env',
     )
 
@@ -480,7 +493,12 @@ test('share server serves the admin shell and file page', async () => {
     let emptyList = await (
       await fetch(`${base}/api/admin/files`, { headers: { cookie } })
     ).json()
-    assert.deepEqual(emptyList, [])
+    assert.deepEqual(emptyList, {
+      files: [],
+      total: 0,
+      limit: 50,
+      offset: 0,
+    })
 
     let rootAuthed = await fetch(`${base}/`, {
       headers: { cookie },
@@ -568,7 +586,7 @@ test('--max-upload caps the body and leaves no temp file behind', async () => {
     let list = await (
       await fetch(`${base}/api/admin/files`, { headers: { cookie } })
     ).json()
-    assert.deepEqual(list, [])
+    assert.deepEqual(list, { files: [], total: 0, limit: 50, offset: 0 })
   } finally {
     store.close()
     await new Promise<void>(resolve => {
