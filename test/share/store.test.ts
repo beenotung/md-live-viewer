@@ -184,6 +184,152 @@ test('create, version, delete/fallback and purge', async () => {
   }
 })
 
+test('directories own keys and group member files', async () => {
+  let store = await openStore({ dbFile: ':memory:' })
+  let now = '2026-12-06T00:00:00.000Z'
+  let version = (filename: string, title: string) => ({
+    filename,
+    size: 3,
+    title,
+    mime_type: 'text/markdown',
+    now,
+  })
+  try {
+    let directory = store.createDirectory({
+      slug: 'handbook',
+      title: 'Handbook',
+      view_key: 'v_dir_view',
+      edit_key: 'e_dir_edit',
+      now,
+    })
+    assert.equal(directory.slug, 'handbook')
+    assert.equal(store.getDirectoryBySlug('handbook')?.id, directory.id)
+    assert.equal(store.findDirectoryByViewKey('v_dir_view')?.id, directory.id)
+    assert.equal(store.findDirectoryByEditKey('e_dir_edit')?.id, directory.id)
+    assert.deepEqual(
+      store.listDirectories().map(item => item.slug),
+      ['handbook'],
+    )
+
+    // A member has no keys of its own and is not reachable as a loose slug.
+    let guide = store.createFileWithVersion(
+      {
+        slug: 'guide',
+        directory_id: directory.id,
+        view_key: null,
+        edit_key: null,
+        now,
+      },
+      version('guide.md', 'Guide'),
+    )
+    assert.equal(guide.file.directory_id, directory.id)
+    assert.equal(guide.file.view_key, null)
+    assert.equal(guide.file.edit_key, null)
+    assert.equal(store.getFileBySlug('guide'), null)
+    assert.equal(
+      store.getMemberFile(directory.id, 'guide')?.id,
+      guide.file.id,
+    )
+    assert.deepEqual(
+      store.listDirectoryFiles(directory.id).map(item => item.file.id),
+      [guide.file.id],
+    )
+    assert.deepEqual(store.listFiles({ directory_id: null }), [])
+
+    // A loose file can still own the same slug as a directory member.
+    let loose = store.createFileWithVersion(
+      {
+        slug: 'guide',
+        view_key: 'v_loose_view',
+        edit_key: 'e_loose_edit',
+        now,
+      },
+      version('guide.md', 'Loose Guide'),
+    )
+    assert.equal(loose.file.directory_id, null)
+    assert.equal(store.getFileBySlug('guide')?.id, loose.file.id)
+    assert.equal(
+      store.getMemberFile(directory.id, 'guide')?.id,
+      guide.file.id,
+    )
+    assert.equal(store.findFileByViewKey('v_loose_view')?.id, loose.file.id)
+
+    // The same slug cannot repeat inside one directory.
+    assert.throws(() =>
+      store.createFileWithVersion(
+        {
+          slug: 'guide',
+          directory_id: directory.id,
+          view_key: null,
+          edit_key: null,
+          now,
+        },
+        version('guide-2.md', 'Duplicate Guide'),
+      ),
+    )
+
+    // Another directory can reuse the slug.
+    let other = store.createDirectory({
+      slug: 'other',
+      title: 'Other',
+      view_key: 'v_other_view',
+      edit_key: 'e_other_edit',
+      now,
+    })
+    let otherGuide = store.createFileWithVersion(
+      {
+        slug: 'guide',
+        directory_id: other.id,
+        view_key: null,
+        edit_key: null,
+        now,
+      },
+      version('guide.md', 'Other Guide'),
+    )
+    assert.equal(
+      store.getMemberFile(other.id, 'guide')?.id,
+      otherGuide.file.id,
+    )
+
+    // Rotation, rename and soft delete only touch the directory.
+    let later = '2026-12-07T00:00:00.000Z'
+    assert.equal(
+      store.updateDirectoryTitle(directory.id, 'Team Handbook', later),
+      true,
+    )
+    assert.equal(store.getDirectory(directory.id)?.title, 'Team Handbook')
+    assert.equal(
+      store.rotateDirectoryViewKey(directory.id, 'v_dir_view_2', later),
+      true,
+    )
+    assert.equal(store.findDirectoryByViewKey('v_dir_view'), null)
+    assert.equal(store.findDirectoryByViewKey('v_dir_view_2')?.id, directory.id)
+    assert.equal(
+      store.rotateDirectoryEditKey(directory.id, 'e_dir_edit_2', later),
+      true,
+    )
+    assert.equal(store.findDirectoryByEditKey('e_dir_edit'), null)
+    assert.equal(store.findDirectoryByEditKey('e_dir_edit_2')?.id, directory.id)
+
+    assert.equal(store.softDeleteDirectory(directory.id, later), true)
+    assert.equal(store.getDirectoryBySlug('handbook')?.deleted_at, later)
+    assert.equal(store.findDirectoryByViewKey('v_dir_view_2'), null)
+    assert.deepEqual(
+      store.listDirectories().map(item => item.slug),
+      ['other'],
+    )
+    assert.deepEqual(
+      store
+        .listDirectories({ includeDeleted: true })
+        .map(item => item.slug)
+        .sort(),
+      ['handbook', 'other'],
+    )
+  } finally {
+    store.close()
+  }
+})
+
 test('view and edit keys are unique', async () => {
   let store = await openStore({ dbFile: ':memory:' })
   let now = '2026-12-06T00:00:00.000Z'
@@ -213,6 +359,53 @@ test('view and edit keys are unique', async () => {
     )
     assert.equal(store.getFileBySlug('s2'), null)
     assert.equal(store.getFileBySlug('s3'), null)
+  } finally {
+    store.close()
+  }
+})
+
+test('directory slugs and keys are unique', async () => {
+  let store = await openStore({ dbFile: ':memory:' })
+  let now = '2026-12-06T00:00:00.000Z'
+  try {
+    store.createDirectory({
+      slug: 'docs',
+      title: 'Docs',
+      view_key: 'v_docs_1',
+      edit_key: 'e_docs_1',
+      now,
+    })
+    assert.throws(() =>
+      store.createDirectory({
+        slug: 'docs',
+        title: 'Docs 2',
+        view_key: 'v_docs_2',
+        edit_key: 'e_docs_2',
+        now,
+      }),
+    )
+    assert.throws(() =>
+      store.createDirectory({
+        slug: 'docs-2',
+        title: 'Docs 2',
+        view_key: 'v_docs_1',
+        edit_key: 'e_docs_2',
+        now,
+      }),
+    )
+    assert.throws(() =>
+      store.createDirectory({
+        slug: 'docs-3',
+        title: 'Docs 3',
+        view_key: 'v_docs_3',
+        edit_key: 'e_docs_1',
+        now,
+      }),
+    )
+    assert.deepEqual(
+      store.listDirectories().map(item => item.slug),
+      ['docs'],
+    )
   } finally {
     store.close()
   }

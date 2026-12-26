@@ -2050,7 +2050,7 @@ export function createShareServer(
         sendJson(response, 200, {
           view_key: file.view_key,
           edit_key: file.edit_key,
-          share_url: `/f/${file.slug}?key=${encodeURIComponent(file.view_key)}`,
+          share_url: `/f/${file.slug}?key=${encodeURIComponent(file.view_key ?? '')}`,
         })
         return
       }

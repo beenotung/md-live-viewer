@@ -12,6 +12,9 @@ import type { DatabaseSync } from 'node:sqlite'
  * - the schema after each step is fingerprinted, so an edited migration is
  *   caught on the next open instead of drifting quietly;
  * - the whole run is one `BEGIN IMMEDIATE`, so a crash rolls back;
+ * - foreign-key enforcement is off for the run (SQLite ignores the pragma
+ *   inside a transaction) and `PRAGMA foreign_key_check` must pass before
+ *   COMMIT, so a table rebuild cannot cascade-delete child rows on DROP;
  * - a database newer than this build refuses to start (an old binary must not
  *   write a schema it does not understand).
  */
@@ -97,6 +100,71 @@ export const MIGRATIONS: Migration[] = [
       db.exec(/* sql */ `
         ALTER TABLE file_version ADD COLUMN lines_added INTEGER;
         ALTER TABLE file_version ADD COLUMN lines_removed INTEGER;
+      `)
+    },
+  },
+  {
+    version: 4,
+    id: 'create-directory',
+    /**
+     * A directory groups related files under one key pair. `file` has to be
+     * rebuilt rather than altered: SQLite cannot drop the NOT NULL/UNIQUE on
+     * view_key and edit_key, nor add a nullable FK column with a partial
+     * uniqueness rule. The rebuild runs with foreign_keys OFF (set by
+     * migrate() before BEGIN, since the pragma is a no-op inside a
+     * transaction), and DROP TABLE would otherwise cascade-delete file_version
+     * through its ON DELETE CASCADE. `file_version` still references `file`
+     * after the swap; migrate() checks with PRAGMA foreign_key_check before
+     * COMMIT.
+     */
+    up(db) {
+      db.exec(/* sql */ `
+        CREATE TABLE directory (
+          id         INTEGER PRIMARY KEY,
+          slug       TEXT NOT NULL UNIQUE,
+          title      TEXT NOT NULL,
+          view_key   TEXT NOT NULL UNIQUE,
+          edit_key   TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT
+        );
+
+        CREATE TABLE file_new (
+          id              INTEGER PRIMARY KEY,
+          slug            TEXT NOT NULL,
+          directory_id    INTEGER REFERENCES directory(id),
+          view_expires_at TEXT,
+          view_key        TEXT,
+          edit_key        TEXT,
+          current_version INTEGER,
+          created_at      TEXT NOT NULL,
+          updated_at      TEXT NOT NULL,
+          deleted_at      TEXT
+        );
+
+        INSERT INTO file_new (
+          id, slug, directory_id, view_expires_at, view_key, edit_key,
+          current_version, created_at, updated_at, deleted_at
+        )
+        SELECT
+          id, slug, NULL, view_expires_at, view_key, edit_key,
+          current_version, created_at, updated_at, deleted_at
+        FROM file;
+
+        DROP TABLE file;
+        ALTER TABLE file_new RENAME TO file;
+
+        CREATE UNIQUE INDEX file_view_key
+          ON file(view_key) WHERE view_key IS NOT NULL;
+        CREATE UNIQUE INDEX file_edit_key
+          ON file(edit_key) WHERE edit_key IS NOT NULL;
+        CREATE UNIQUE INDEX file_directory_slug
+          ON file(directory_id, slug) WHERE directory_id IS NOT NULL;
+        CREATE UNIQUE INDEX file_loose_slug
+          ON file(slug) WHERE directory_id IS NULL;
+        CREATE INDEX file_active ON file(deleted_at);
+        CREATE INDEX file_directory ON file(directory_id);
       `)
     },
   },
@@ -320,12 +388,36 @@ function verifyLedger(db: DatabaseSync, rows: LedgerRow[]): void {
   )
 }
 
+function assertForeignKeysValid(db: DatabaseSync): void {
+  let violations = db
+    .prepare('PRAGMA foreign_key_check')
+    .all() as unknown as { table: string; rowid: number | null; parent: string }[]
+  if (violations.length > 0) {
+    let first = violations[0]
+    throw new Error(
+      `foreign key check failed after migration: ${first.table} row ${first.rowid} -> ${first.parent} (${violations.length} violation(s))`,
+    )
+  }
+}
+
 export function migrate(db: DatabaseSync): void {
   // Per-connection settings: `foreign_keys` is not persisted in the file.
-  db.exec('PRAGMA foreign_keys = ON')
   db.exec('PRAGMA journal_mode = WAL')
   db.exec('PRAGMA busy_timeout = 5000')
+  // SQLite ignores `PRAGMA foreign_keys` inside a transaction, so disable
+  // enforcement before BEGIN and verify the whole schema with
+  // `foreign_key_check` before COMMIT. This lets a rebuild drop a parent table
+  // without its ON DELETE CASCADE deleting child rows, and leaves the
+  // connection enforcing foreign keys again afterwards for normal writes.
+  db.exec('PRAGMA foreign_keys = OFF')
+  try {
+    migrateTransaction(db)
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON')
+  }
+}
 
+function migrateTransaction(db: DatabaseSync): void {
   db.exec('BEGIN IMMEDIATE')
   try {
     let current = userVersion(db)
@@ -362,6 +454,7 @@ export function migrate(db: DatabaseSync): void {
     }
     db.exec(`PRAGMA user_version = ${appliedSeq}`)
 
+    assertForeignKeysValid(db)
     db.exec('COMMIT')
   } catch (error) {
     db.exec('ROLLBACK')
