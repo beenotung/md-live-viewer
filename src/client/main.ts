@@ -2735,7 +2735,9 @@ async function fetchSharedFileVersion(
   version: number | null,
   options: { allowDeleted?: boolean } = {},
 ): Promise<SharedFile> {
-  let url = `/api/files/${encodeURIComponent(file.slug)}`
+  let url = file.directory_slug
+    ? `/api/directories/${encodeURIComponent(file.directory_slug)}/files/${encodeURIComponent(file.slug)}`
+    : `/api/files/${encodeURIComponent(file.slug)}`
   if (version !== null) {
     url += `?version=${version}`
     if (options.allowDeleted) url += '&allow_deleted=1'

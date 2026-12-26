@@ -3481,10 +3481,11 @@ export function createShareServer(
           return
         }
         let requested_version = url.searchParams.get('version')
+        let allow_deleted = url.searchParams.get('allow_deleted') === '1'
         let version = requested_version
           ? store.getVersion(file.id, Number(requested_version))
           : store.getCurrentVersion(file.id)
-        if (!version || version.deleted_at) {
+        if (!version || (version.deleted_at && !allow_deleted)) {
           sendJson(response, 404, { error: 'Version not found' })
           return
         }
