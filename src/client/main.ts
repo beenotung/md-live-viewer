@@ -3935,6 +3935,7 @@ function renderDirectoryPreview(
 function directoryFileLines(entry: SharedDirectoryFile): {
   name: string
   meta: string
+  hoverTitle: string
 } {
   let baseName = entry.filename.replace(/\.[^.]+$/, '')
   let title = entry.title?.trim() ?? ''
@@ -3947,7 +3948,9 @@ function directoryFileLines(entry: SharedDirectoryFile): {
   )
     .filter(Boolean)
     .join(' · ')
-  return { name, meta }
+  let hoverTitle =
+    showTitle && entry.filename ? `${title} (${entry.filename})` : name
+  return { name, meta, hoverTitle }
 }
 
 function renderDirectoryList(directory: SharedDirectory): HTMLElement {
@@ -3984,6 +3987,7 @@ function renderDirectoryGrid(directory: SharedDirectory): HTMLElement {
     let info = document.createElement('div')
     info.className = 'directory-card-info'
     let lines = directoryFileLines(entry)
+    link.title = lines.hoverTitle
     let name = document.createElement('span')
     name.className = 'name'
     name.textContent = lines.name

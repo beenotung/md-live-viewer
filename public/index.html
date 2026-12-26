@@ -1719,13 +1719,19 @@
         padding: 0.65rem 0.75rem 0.75rem;
       }
       .directory-card-info .name {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        overflow: hidden;
         font-weight: 600;
         overflow-wrap: anywhere;
       }
       .directory-card-info .meta {
         color: var(--muted);
         font-size: 0.8rem;
-        overflow-wrap: anywhere;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .key-prompt .error {
         color: #dc2626;
