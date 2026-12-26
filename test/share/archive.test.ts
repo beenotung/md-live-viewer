@@ -152,6 +152,15 @@ test('directory archive zips the live members and gates on directory credentials
       return (response.headers.get('set-cookie') ?? '').split(';')[0]
     }
     let directoryCookie = await redeem(directory.slug, directory.view_key)
+    let directoryShell = await fetch(
+      `${base}/d/archive-test?key=${encodeURIComponent(directory.view_key)}`,
+    )
+    assert.match(await directoryShell.text(), /id="archiveLink"/)
+    let adminDirectoryPage = await fetch(
+      `${base}/admin/directories/${directory.id}`,
+      { headers: { cookie: adminCookie } },
+    )
+    assert.match(await adminDirectoryPage.text(), /\/archive/)
 
     let archive = await fetch(`${base}/d/archive-test/archive`, {
       headers: { cookie: directoryCookie },

@@ -1396,7 +1396,10 @@ function adminAppHtml(brand: string): string {
           directoryLinks.innerHTML =
             '<p>Directory link: ' + shareLinkHtml({ share_url: current.share_url }) + '</p>' +
             '<p>Edit link: <a href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer">' +
-              escapeText(editUrl) + '</a> <button type="button" data-copy="' + escapeText(editUrl) + '">Copy</button></p>'
+              escapeText(editUrl) + '</a> <button type="button" data-copy="' + escapeText(editUrl) + '">Copy</button></p>' +
+            (current.file_count > 0
+              ? '<p>Archive: <a href="/d/' + encodeURIComponent(current.slug) + '/archive" download="' + escapeText(current.slug) + '.zip">Download .zip</a></p>'
+              : '')
         }
         function loadDirectories() {
           return fetch('/api/admin/directories')
