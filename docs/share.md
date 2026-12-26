@@ -36,7 +36,7 @@ admin key: a_x1Y2...
 
 On `/admin`, drop a file on the page (or choose one), set a title or slug if you want, and upload it. The file page then offers a view link and an edit link.
 
-With `Loose files (one share each)` selected as the upload target, drop or choose several files at once and each becomes its own file — the title/slug panel is skipped, every slug is inferred (so a collision gets `-2`, `-3`), and every file gets fresh keys. They upload one after another, and the results list each link; a file that fails (`413` too large, a network drop) is reported under its own name and the rest still upload. Pick a directory as the target instead to upload them all as members of that directory (see "Directories").
+On `/admin`, uploads are loose files (one share each). Drop or choose several files at once and each becomes its own file — the title/slug panel is skipped, every slug is inferred (so a collision gets `-2`, `-3`), and every file gets fresh keys. They upload one after another, and the results list each link; a file that fails (`413` too large, a network drop) is reported under its own name and the rest still upload. To upload files as members of a directory instead, open that directory's admin page (see "Directories").
 
 For a loose file, the **view key** is the read-only link: whoever has it can read that file and its versions, nothing else. The **edit key** can also upload a new version, retitle, delete the file, delete and restore versions, and rotate either key. A directory's view key reads the directory and all its member files; its edit key manages the members and rotates the directory keys.
 
@@ -71,7 +71,7 @@ Inside `/d/<dir>/<slug>`, relative references resolve **within the directory**: 
 
 ### Creating a directory and uploading into it
 
-From `/admin`, the **Create directory** form turns a name into a slug (override the slug if you want) and creates the directory. The **Upload into** select above the drop area chooses the target for both single-file and multi-file uploads: leave it on `Loose files (one share each)` for today's behaviour, or pick a directory so every selected file is uploaded as a member of that same directory instead of producing N loose shares. On a directory's admin page the target is pinned to that directory. That page lists the directory's files and shows its directory link and edit link.
+From `/admin`, the **Create directory** form turns a name into a slug (override the slug if you want) and creates the directory. The drop area on `/admin` always uploads loose files (one share each); there is no directory picker on that page. To upload files as members of a directory, open that directory's admin page (`/admin/directories/<id>`), where the upload target is pinned to that directory and a note names it. That page lists the directory's files and shows its directory link and edit link.
 
 The admin API keeps the same raw-body upload conventions and adds one header:
 
@@ -91,7 +91,7 @@ curl -s -b jar -H 'Content-Type: application/json' --data '{"title":"Team handbo
 curl -s -b jar -H 'X-Directory: team-handbook' -H 'X-Filename: guide.md' -H 'Content-Type: text/markdown' --data-binary @guide.md http://localhost:8138/api/admin/files
 ```
 
-The response carries `url` (`/d/team-handbook/guide`), `share_url` with the directory's view key, `directory_id`, `directory_slug`, and the directory's `view_key` and `edit_key`. `GET /api/admin/files` includes `directory_id` and `directory_slug` on every row (null for loose files) and accepts `?directory_id=<id>` to list one directory; member rows report `null` for their own `view_key`/`edit_key`. `GET /api/admin/directories` lists directories with links, keys and `file_count`. Directory management is also available under `/api/admin/directories/:id`: `GET .../keys`, `POST .../rotate-view`, `POST .../rotate-edit`, `PATCH` with `{"title":"…"}` and `DELETE` to soft-delete. Like file management, the edit key may read keys, rotate, rename and delete; creating and listing directories require the admin session.
+The response carries `url` (`/d/team-handbook/guide`), `share_url` with the directory's view key, `directory_id`, `directory_slug`, and the directory's `view_key` and `edit_key`. `GET /api/admin/files` returns `{ files, total, limit, offset }`, includes `directory_id` and `directory_slug` on every row (null for loose files), and accepts `?directory_id=<id>` to list one directory, `?loose=1` for loose files only, `?q=` for a case-insensitive match on slug, title or filename, and `?limit=`/`?offset=` for paging; member rows report `null` for their own `view_key`/`edit_key`. `GET /api/admin/directories` lists directories with links, keys and `file_count`. Directory management is also available under `/api/admin/directories/:id`: `GET .../keys`, `POST .../rotate-view`, `POST .../rotate-edit`, `PATCH` with `{"title":"…"}` and `DELETE` to soft-delete. Like file management, the edit key may read keys, rotate, rename and delete; creating and listing directories require the admin session.
 
 The public directory APIs are `GET /api/directories/<dir>` (directory metadata, `files` list and key kind, with the same cookie or bearer authorisation) and `GET /api/directories/<dir>/files/<slug>` (the member's metadata and content, plus `directory_id`/`directory_slug`/`directory_url`). `/d/<dir>/raw/<path>` serves bytes with the same range, ETag, `If-None-Match`, `If-Range`, HEAD and active-content rules as `/raw/<slug>`; `path` resolves the member by slug, by its filename (so `./img.png` works), or by the inferred slug without extension, and rejects dot segments and absolute paths with `404`.
 
@@ -220,17 +220,17 @@ curl -s -b jar -H 'X-Filename: notes.md' -H 'Content-Type: text/markdown' --data
 
 `id` is the handle for every later admin call on this file, and `slug` is the public path segment. `url` and `share_url` are paths on this server, with `share_url` carrying the view key as a percent-encoded `?key=`, so add the base URL before sending one to anyone. `view_key` and `edit_key` are the credentials, `version` is the live version, and `viewer` is the renderer the client picks: `markdown`, `text`, `pdf`, `image`, `audio`, `video` or `download`.
 
-**List files.** One row per live file, newest `updated_at` first:
+**List files.** One page at a time, newest `updated_at` first:
 
 ```bash
-curl -s -b jar http://localhost:8138/api/admin/files
+curl -s -b jar 'http://localhost:8138/api/admin/files?limit=50&offset=0'
 ```
 
 ```
-[{"id":1,"slug":"notes","title":"Probe notes","filename":"notes.md","mime_type":"text/markdown","viewer":"markdown","size":60,"version":1,"total_size":60,"version_count":1,"updated_at":"2026-12-06T17:44:53.761Z","share_expires_at":null,"view_key":"v_eKGtK32ppVP01mbIcnXe","edit_key":"e_F74SFiT0gqmiSZrT8M_R"}]
+{"files":[{"id":1,"slug":"notes","title":"Probe notes","filename":"notes.md","mime_type":"text/markdown","viewer":"markdown","size":60,"version":1,"total_size":60,"version_count":1,"updated_at":"2026-12-06T17:44:53.761Z","share_expires_at":null,"view_key":"v_eKGtK32ppVP01mbIcnXe","edit_key":"e_F74SFiT0gqmiSZrT8M_R"}],"total":1,"limit":50,"offset":0}
 ```
 
-`title`, `filename`, `mime_type`, `size`, `version` and `viewer` describe the live version; `total_size` and `version_count` add up the live versions only, deleted ones excluded; `share_expires_at` is `null` because this server sets no expiry; `view_key` and `edit_key` are the current keys, which makes this list the way to recover a key you lost from the URL.
+`files` holds one row per live file on this page, and `total` is the number matching the filters before `limit`/`offset`; `limit` defaults to 50 and is capped at 200, and `offset` defaults to 0. `q` matches slug, title or filename case-insensitively, while `directory_id=<id>` and `loose=1` restrict the scope; invalid `limit`/`offset` values (negative, non-numeric, zero limit) answer `400`. `title`, `filename`, `mime_type`, `size`, `version` and `viewer` describe the live version; `total_size` and `version_count` add up the live versions only, deleted ones excluded; `share_expires_at` is `null` because this server sets no expiry; `view_key` and `edit_key` are the current keys, which makes this list the way to recover a key you lost from the URL.
 
 **Upload a new version.** `X-Expected-Version` has to equal the live version — omit it and the call is a `400`, send a stale one and it is a `409`. Edit `notes.md` first, then:
 
@@ -319,7 +319,7 @@ Handled `/api/...` errors are JSON — `{"error":"..."}`, `Content-Type: applica
 | `/api/directories/<dir>/files/<slug>[?version=N]` | JSON for a member file: metadata plus `content` for markdown/text, and directory fields. Requires the directory cookie or `Authorization: Bearer`. |
 | `/api/config` | `{"mode":"files","brand":"<brand>"}` — no key; the page reads it first. |
 | `/api/view-key` | `POST key=<key>` from the key prompt. A file key sets the per-file cookie and returns `{ ok, slug }`; a directory key sets the directory cookie and returns `{ ok, directory, directory_id, url }`; the admin key sets an admin session. |
-| `/admin` | Admin page: create directories, choose the upload target, upload, file/directory lists, and link handling. Redirects to `/` without a session. |
+| `/admin` | Admin page: create directories, upload loose files, paged/searchable file list, directory list, and link handling. Redirects to `/` without a session. |
 | `/admin/directories/<id>` | The admin directory page: upload into that directory, list its files, and show its directory/edit links. Redirects to `/` without a session. |
 | `/admin/logout` | Clears the admin cookie. |
 
@@ -339,7 +339,7 @@ Everything below accepts the admin session cookie, and `GET /api/admin/files/:id
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/admin/files` | List files with their slug, title, filename, size, and version, plus `directory_id`/`directory_slug` (null for loose files). Accepts `?directory_id=<id>`. |
+| `GET /api/admin/files` | List a page of files with their slug, title, filename, size, and version, plus `directory_id`/`directory_slug` (null for loose files), as `{ files, total, limit, offset }`. Accepts `?q=` (case-insensitive slug/title/filename match), `?limit=` (default 50, max 200), `?offset=`, `?directory_id=<id>` and `?loose=1`; invalid paging values answer `400`. |
 | `POST /api/admin/files` | Upload a new file. The body is the raw bytes; `Content-Type` sets the MIME type and `X-Filename` names the stored file (default `upload`), and `X-Title`, `X-Slug`, `X-View-Key`, `X-Edit-Key` override the derived values. Add `X-Directory: <dir-slug>` to upload a member of that directory instead (per-file key headers are rejected). |
 | `GET /api/admin/directories` | List live directories with their slug, title, links, keys and `file_count`. |
 | `POST /api/admin/directories` | Create a directory from JSON `{"title":"…","slug":"…","view_key":"…","edit_key":"…"}`; only `title` is required and the slug is derived if omitted. |
