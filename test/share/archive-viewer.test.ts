@@ -152,7 +152,7 @@ async function withViewerServer(
   }
 }
 
-test('a loose zip reports viewer archive with sanitised entries', async () => {
+test('a loose zip reports viewer archive and serves entries on demand', async () => {
   await withViewerServer(async harness => {
     let notes = Buffer.from('# Notes\n')
     let picture = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -171,17 +171,40 @@ test('a loose zip reports viewer archive with sanitised entries', async () => {
     assert.equal(response.status, 200)
     let file = (await response.json()) as {
       viewer: string
-      entries?: { path: string; size: number; compressedSize: number }[]
+      entries?: unknown
+      archive_error?: unknown
     }
     assert.equal(file.viewer, 'archive')
-    assert.deepEqual(file.entries, [
+    assert.equal('entries' in file, false)
+    assert.equal('archive_error' in file, false)
+
+    let entriesUrl = `${harness.base}/api/files/${created.slug}/entries`
+    let entriesResponse = await fetch(entriesUrl, {
+      headers: { cookie: harness.adminCookie },
+    })
+    assert.equal(entriesResponse.status, 200)
+    let payload = (await entriesResponse.json()) as {
+      entries: { path: string; size: number; compressedSize: number }[]
+    }
+    assert.deepEqual(payload.entries, [
       { path: 'notes/index.md', size: notes.length, compressedSize: notes.length },
       { path: 'notes/assets/pic.png', size: picture.length, compressedSize: picture.length },
     ])
+
+    assert.ok(created.view_key)
+    let bearer = await fetch(entriesUrl, {
+      headers: { authorization: `Bearer ${created.view_key}` },
+    })
+    assert.equal(bearer.status, 200)
+    await bearer.arrayBuffer()
+
+    let anonymous = await fetch(entriesUrl)
+    assert.equal(anonymous.status, 401)
+    await anonymous.arrayBuffer()
   })
 })
 
-test('a zip detected by mime type is archive and a directory member reports entries', async () => {
+test('a zip detected by mime type is archive and a directory member serves entries', async () => {
   await withViewerServer(async harness => {
     let zip = makeStoredZip([
       { path: 'readme.txt', data: Buffer.from('hello\n') },
@@ -200,13 +223,30 @@ test('a zip detected by mime type is archive and a directory member reports entr
     assert.equal(memberResponse.status, 200)
     let memberJson = (await memberResponse.json()) as {
       viewer: string
-      entries?: { path: string; size: number }[]
+      entries?: unknown
+      archive_error?: unknown
     }
     assert.equal(memberJson.viewer, 'archive')
+    assert.equal('entries' in memberJson, false)
+    assert.equal('archive_error' in memberJson, false)
+
+    let memberEntriesUrl = `${harness.base}/api/directories/${directory.slug}/files/${member.slug}/entries`
+    let memberEntries = await fetch(memberEntriesUrl, {
+      headers: { authorization: `Bearer ${directory.view_key}` },
+    })
+    assert.equal(memberEntries.status, 200)
+    let memberPayload = (await memberEntries.json()) as {
+      entries: { path: string; size: number }[]
+    }
     assert.deepEqual(
-      memberJson.entries?.map(entry => [entry.path, entry.size]),
+      memberPayload.entries.map(entry => [entry.path, entry.size]),
       [['readme.txt', 6]],
     )
+
+    let anonymous = await fetch(memberEntriesUrl)
+    assert.equal(anonymous.status, 401)
+    await anonymous.arrayBuffer()
+
     let xZip = await harness.upload({
       filename: 'x-zip-compressed.dat',
       mime: 'application/x-zip-compressed',
@@ -216,12 +256,19 @@ test('a zip detected by mime type is archive and a directory member reports entr
       await fetch(`${harness.base}/api/files/${xZip.slug}`, {
         headers: { cookie: harness.adminCookie },
       })
-    ).json()) as { viewer: string }
+    ).json()) as { viewer: string; entries?: unknown }
     assert.equal(xZipFile.viewer, 'archive')
+    assert.equal(xZipFile.entries, undefined)
+    let xZipEntries = await fetch(
+      `${harness.base}/api/files/${xZip.slug}/entries`,
+      { headers: { cookie: harness.adminCookie } },
+    )
+    assert.equal(xZipEntries.status, 200)
+    await xZipEntries.arrayBuffer()
   })
 })
 
-test('non-zip and corrupt zip keep viewer download', async () => {
+test('non-zip is download with no entries route and corrupt zip keeps viewer archive', async () => {
   await withViewerServer(async harness => {
     let binary = await harness.upload({
       filename: 'data.bin',
@@ -235,6 +282,15 @@ test('non-zip and corrupt zip keep viewer download', async () => {
     ).json()) as { viewer: string; entries?: unknown }
     assert.equal(binaryFile.viewer, 'download')
     assert.equal(binaryFile.entries, undefined)
+    let binaryEntries = await fetch(
+      `${harness.base}/api/files/${binary.slug}/entries`,
+      { headers: { cookie: harness.adminCookie } },
+    )
+    assert.equal(binaryEntries.status, 404)
+    assert.match(
+      ((await binaryEntries.json()) as { error: string }).error,
+      /not a zip archive/i,
+    )
 
     let corrupt = await harness.upload({
       filename: 'broken.zip',
@@ -248,11 +304,19 @@ test('non-zip and corrupt zip keep viewer download', async () => {
     ).json()) as {
       viewer: string
       entries?: unknown
-      archive_error?: string
+      archive_error?: unknown
     }
-    assert.equal(corruptFile.viewer, 'download')
+    assert.equal(corruptFile.viewer, 'archive')
     assert.equal(corruptFile.entries, undefined)
-    assert.equal(typeof corruptFile.archive_error, 'string')
+    assert.equal('archive_error' in corruptFile, false)
+    let corruptEntries = await fetch(
+      `${harness.base}/api/files/${corrupt.slug}/entries`,
+      { headers: { cookie: harness.adminCookie } },
+    )
+    assert.equal(corruptEntries.status, 422)
+    let corruptError = (await corruptEntries.json()) as { error: string }
+    assert.match(corruptError.error, /Could not read this zip:/)
+    assert.match(corruptError.error, /not a zip archive/i)
   })
 })
 

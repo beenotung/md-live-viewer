@@ -1312,7 +1312,6 @@ function renderUnsupported(
   relativePath: string,
   size?: number,
   displayName?: string,
-  reason?: string,
 ) {
   let name = displayName || relativePath.slice(relativePath.lastIndexOf('/') + 1)
   let ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1).toLowerCase() : ''
@@ -1335,7 +1334,7 @@ function renderUnsupported(
   meta.textContent = [
     FILE_KIND[ext],
     typeof size === 'number' ? formatBytes(size) : null,
-    reason ? `cannot open archive: ${reason}` : 'preview not supported',
+    'preview not supported',
   ]
     .filter(Boolean)
     .join(' · ')
@@ -1357,32 +1356,23 @@ function archiveEntryUrl(file: SharedFile, entryPath: string): string {
   return `${file.raw_url}${separator}entry=${encodeURIComponent(entryPath)}`
 }
 
+function archiveEntriesUrl(file: SharedFile): string {
+  let base = file.directory_slug
+    ? `/api/directories/${encodeURIComponent(file.directory_slug)}/files/${encodeURIComponent(file.slug)}/entries`
+    : `/api/files/${encodeURIComponent(file.slug)}/entries`
+  return `${base}?version=${encodeURIComponent(String(file.version))}`
+}
+
 /** List a shared zip's entries grouped by folder, each downloadable. */
-function renderArchive(file: SharedFile) {
-  let entries = file.entries ?? []
-  let view = document.createElement('div')
-  view.className = 'archive-view'
-
-  let head = document.createElement('div')
-  head.className = 'archive-head'
-  let title = document.createElement('div')
-  title.className = 'archive-title'
-  title.textContent = file.filename || file.title
-  let meta = document.createElement('div')
-  meta.className = 'archive-meta'
-  meta.textContent = `${entries.length} ${entries.length === 1 ? 'entry' : 'entries'}`
-  if (typeof file.size === 'number') meta.textContent += ` · ${formatBytes(file.size)}`
-  head.append(title, meta)
-  view.append(head)
-
+function renderArchiveListing(
+  file: SharedFile,
+  entries: SharedArchiveEntry[],
+): HTMLElement {
   if (entries.length === 0) {
     let empty = document.createElement('p')
     empty.className = 'archive-empty'
     empty.textContent = 'This archive has no files.'
-    view.append(empty)
-    content.replaceChildren(view)
-    content.scrollTop = 0
-    return
+    return empty
   }
 
   let groups = new Map<string, SharedArchiveEntry[]>()
@@ -1447,9 +1437,125 @@ function renderArchive(file: SharedFile) {
     groupItem.append(items)
     list.append(groupItem)
   }
-  view.append(list)
+  return list
+}
+
+/** Card for a shared zip; its entry list is fetched only when asked for. */
+function renderArchive(file: SharedFile, share_key: string | null) {
+  let view = document.createElement('div')
+  view.className = 'archive-view'
+  let card = document.createElement('div')
+  card.className = 'file-card archive-card'
+
+  let icon = document.createElement('div')
+  icon.className = 'file-icon'
+  icon.textContent = 'ZIP'
+
+  let title = document.createElement('div')
+  title.className = 'file-name'
+  title.textContent = file.filename || file.title || file.slug
+
+  let meta = document.createElement('div')
+  meta.className = 'file-meta'
+  meta.textContent = [
+    'Zip archive',
+    typeof file.size === 'number' ? formatBytes(file.size) : null,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+
+  let link = document.createElement('a')
+  link.className = 'file-open'
+  link.href = file.raw_url
+  link.target = '_blank'
+  link.rel = 'noreferrer'
+  link.textContent = 'Open ↗'
+
+  let panel = document.createElement('div')
+  panel.id = 'archiveEntryList'
+  panel.className = 'archive-listing'
+  panel.hidden = true
+
+  let toggle = document.createElement('button')
+  toggle.type = 'button'
+  toggle.className = 'archive-toggle'
+  toggle.textContent = 'Show files'
+  toggle.setAttribute('aria-expanded', 'false')
+  toggle.setAttribute('aria-controls', panel.id)
+
+  card.append(icon, title, meta, link, toggle, panel)
+  view.append(card)
   content.replaceChildren(view)
   content.scrollTop = 0
+
+  let entries: SharedArchiveEntry[] | null = null
+  let loading = false
+  let expanded = false
+
+  let showMessage = (message: string) => {
+    let status = document.createElement('p')
+    status.className = 'archive-empty'
+    status.textContent = message
+    panel.replaceChildren(status)
+  }
+
+  let renderPanel = () => {
+    if (entries !== null) {
+      panel.replaceChildren(renderArchiveListing(file, entries))
+    }
+  }
+
+  let loadEntries = async () => {
+    if (loading) return
+    loading = true
+    showMessage('Loading…')
+    try {
+      let response = await fetch(archiveEntriesUrl(file), {
+        headers: share_key ? { 'X-Page-Key': share_key } : {},
+      })
+      if (!response.ok) {
+        let message = `HTTP ${response.status}`
+        try {
+          let data = (await response.json()) as { error?: unknown }
+          if (typeof data.error === 'string' && data.error) {
+            message = data.error
+          }
+        } catch {
+          // non-JSON error body
+        }
+        throw new Error(message)
+      }
+      let data = (await response.json()) as { entries?: SharedArchiveEntry[] }
+      entries = Array.isArray(data.entries) ? data.entries : []
+      loading = false
+      if (expanded) renderPanel()
+    } catch (error) {
+      loading = false
+      entries = null
+      let reason = (error as Error).message
+      let message = reason.startsWith('Could not read this zip:')
+        ? reason
+        : `Could not read this zip: ${reason}`
+      if (expanded) showMessage(message)
+    }
+  }
+
+  let setExpanded = (next: boolean) => {
+    expanded = next
+    toggle.setAttribute('aria-expanded', String(expanded))
+    toggle.textContent = expanded ? 'Hide files' : 'Show files'
+    panel.hidden = !expanded
+    if (!expanded) return
+    if (entries !== null) {
+      renderPanel()
+    } else if (!loading) {
+      void loadEntries()
+    } else {
+      showMessage('Loading…')
+    }
+  }
+
+  toggle.addEventListener('click', () => setExpanded(!expanded))
 }
 
 /** Point the UI at a file the viewer can't display, then show the card. */
@@ -2481,8 +2587,6 @@ type SharedFile = {
   mime_type: string
   size: number
   content?: string
-  entries?: SharedArchiveEntry[]
-  archive_error?: string
   raw_url: string
   version: number
   updated_at: string
@@ -4453,19 +4557,14 @@ async function bootFiles(config: ServerConfig) {
     return
   }
 
-  if (file.viewer === 'archive' && file.entries) {
+  if (file.viewer === 'archive') {
     printBtn.disabled = true
-    renderArchive(file)
+    renderArchive(file, share_key)
     return
   }
 
   printBtn.disabled = true
-  renderUnsupported(
-    file.slug,
-    file.size,
-    file.filename || file.title,
-    file.archive_error,
-  )
+  renderUnsupported(file.slug, file.size, file.filename || file.title)
 }
 
 // ---------------------------------------------------------------------------
