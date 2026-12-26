@@ -1,0 +1,252 @@
+import { strict as assert } from 'node:assert'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { createShareServer, parseShareArgs } from '../../src/share/server.ts'
+import { openStore } from '../../src/share/store.ts'
+import type { Store } from '../../src/share/store.ts'
+import { crc32 } from '../../src/share/zip.ts'
+
+type ZipFixtureEntry = { path: string; data: Buffer }
+
+function makeStoredZip(entries: ZipFixtureEntry[]): Buffer {
+  let parts: Buffer[] = []
+  let central: Buffer[] = []
+  let offset = 0
+  for (let entry of entries) {
+    let name = Buffer.from(entry.path, 'utf8')
+    let crc = crc32(entry.data)
+    let local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50, 0)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(0x0800, 6)
+    local.writeUInt16LE(0, 8)
+    local.writeUInt16LE(0, 10)
+    local.writeUInt16LE(0, 12)
+    local.writeUInt32LE(crc, 14)
+    local.writeUInt32LE(entry.data.length, 18)
+    local.writeUInt32LE(entry.data.length, 22)
+    local.writeUInt16LE(name.length, 26)
+    local.writeUInt16LE(0, 28)
+    parts.push(local, name, entry.data)
+    let header = Buffer.alloc(46)
+    header.writeUInt32LE(0x02014b50, 0)
+    header.writeUInt16LE((3 << 8) | 20, 4)
+    header.writeUInt16LE(20, 6)
+    header.writeUInt16LE(0x0800, 8)
+    header.writeUInt16LE(0, 10)
+    header.writeUInt16LE(0, 12)
+    header.writeUInt16LE(0, 14)
+    header.writeUInt32LE(crc, 16)
+    header.writeUInt32LE(entry.data.length, 20)
+    header.writeUInt32LE(entry.data.length, 24)
+    header.writeUInt16LE(name.length, 28)
+    header.writeUInt16LE(0, 30)
+    header.writeUInt16LE(0, 32)
+    header.writeUInt16LE(0, 34)
+    header.writeUInt16LE(0, 36)
+    header.writeUInt32LE(0o100644 * 0x10000, 38)
+    header.writeUInt32LE(offset, 42)
+    central.push(header, name)
+    offset += local.length + name.length + entry.data.length
+  }
+  let centralBuffer = Buffer.concat(central)
+  let eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralBuffer.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  return Buffer.concat([...parts, centralBuffer, eocd])
+}
+
+type ViewerHarness = {
+  base: string
+  adminCookie: string
+  store: Store
+  upload: (input: {
+    filename: string
+    mime: string
+    body: string | Buffer
+    directory?: string
+  }) => Promise<{ id: number; slug: string; version: number }>
+  createDirectory: (title: string) => Promise<{
+    id: number
+    slug: string
+    view_key: string
+    edit_key: string
+  }>
+}
+
+async function withViewerServer(
+  run: (harness: ViewerHarness) => Promise<void>,
+): Promise<void> {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-zip-viewer-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Zip'])
+  let secrets = {
+    adminKey: 'a_zip_viewer_test_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let adminCookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+    let upload: ViewerHarness['upload'] = async input => {
+      let headers: Record<string, string> = {
+        cookie: adminCookie,
+        'Content-Type': input.mime,
+        'X-Filename': encodeURIComponent(input.filename),
+      }
+      if (input.directory) headers['X-Directory'] = input.directory
+      let response = await fetch(`${base}/api/admin/files`, {
+        method: 'POST',
+        headers,
+        body: input.body as BodyInit,
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as { id: number; slug: string; version: number }
+    }
+    let createDirectory: ViewerHarness['createDirectory'] = async title => {
+      let response = await fetch(`${base}/api/admin/directories`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({ title }),
+      })
+      assert.equal(response.status, 201)
+      return (await response.json()) as {
+        id: number
+        slug: string
+        view_key: string
+        edit_key: string
+      }
+    }
+    await run({ base, adminCookie, store, upload, createDirectory })
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+}
+
+test('a loose zip reports viewer archive with sanitised entries', async () => {
+  await withViewerServer(async harness => {
+    let notes = Buffer.from('# Notes\n')
+    let picture = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let zip = makeStoredZip([
+      { path: 'notes/index.md', data: notes },
+      { path: 'notes/assets/pic.png', data: picture },
+    ])
+    let created = await harness.upload({
+      filename: 'bundle.zip',
+      mime: 'application/octet-stream',
+      body: zip,
+    })
+    let response = await fetch(`${harness.base}/api/files/${created.slug}`, {
+      headers: { cookie: harness.adminCookie },
+    })
+    assert.equal(response.status, 200)
+    let file = (await response.json()) as {
+      viewer: string
+      entries?: { path: string; size: number; compressedSize: number }[]
+    }
+    assert.equal(file.viewer, 'archive')
+    assert.deepEqual(file.entries, [
+      { path: 'notes/index.md', size: notes.length, compressedSize: notes.length },
+      { path: 'notes/assets/pic.png', size: picture.length, compressedSize: picture.length },
+    ])
+  })
+})
+
+test('a zip detected by mime type is archive and a directory member reports entries', async () => {
+  await withViewerServer(async harness => {
+    let zip = makeStoredZip([
+      { path: 'readme.txt', data: Buffer.from('hello\n') },
+    ])
+    let directory = await harness.createDirectory('Zip Dir')
+    let member = await harness.upload({
+      filename: 'bundle.bin',
+      mime: 'application/zip',
+      body: zip,
+      directory: directory.slug,
+    })
+    let memberResponse = await fetch(
+      `${harness.base}/api/directories/${directory.slug}/files/${member.slug}`,
+      { headers: { cookie: harness.adminCookie } },
+    )
+    assert.equal(memberResponse.status, 200)
+    let memberJson = (await memberResponse.json()) as {
+      viewer: string
+      entries?: { path: string; size: number }[]
+    }
+    assert.equal(memberJson.viewer, 'archive')
+    assert.deepEqual(
+      memberJson.entries?.map(entry => [entry.path, entry.size]),
+      [['readme.txt', 6]],
+    )
+    let xZip = await harness.upload({
+      filename: 'x-zip-compressed.dat',
+      mime: 'application/x-zip-compressed',
+      body: zip,
+    })
+    let xZipFile = (await (
+      await fetch(`${harness.base}/api/files/${xZip.slug}`, {
+        headers: { cookie: harness.adminCookie },
+      })
+    ).json()) as { viewer: string }
+    assert.equal(xZipFile.viewer, 'archive')
+  })
+})
+
+test('non-zip and corrupt zip keep viewer download', async () => {
+  await withViewerServer(async harness => {
+    let binary = await harness.upload({
+      filename: 'data.bin',
+      mime: 'application/octet-stream',
+      body: Buffer.from([0x00, 0x01, 0x02, 0x03]),
+    })
+    let binaryFile = (await (
+      await fetch(`${harness.base}/api/files/${binary.slug}`, {
+        headers: { cookie: harness.adminCookie },
+      })
+    ).json()) as { viewer: string; entries?: unknown }
+    assert.equal(binaryFile.viewer, 'download')
+    assert.equal(binaryFile.entries, undefined)
+
+    let corrupt = await harness.upload({
+      filename: 'broken.zip',
+      mime: 'application/zip',
+      body: Buffer.from('not a zip'),
+    })
+    let corruptFile = (await (
+      await fetch(`${harness.base}/api/files/${corrupt.slug}`, {
+        headers: { cookie: harness.adminCookie },
+      })
+    ).json()) as {
+      viewer: string
+      entries?: unknown
+      archive_error?: string
+    }
+    assert.equal(corruptFile.viewer, 'download')
+    assert.equal(corruptFile.entries, undefined)
+    assert.equal(typeof corruptFile.archive_error, 'string')
+  })
+})

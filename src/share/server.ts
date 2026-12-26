@@ -15,6 +15,7 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import { blobPath } from './blob.ts'
 import { planByteRange } from '../shared/byte-range.ts'
+import { contentTypeForPath } from '../shared/content-types.ts'
 import { ifRangeMatches, matchesETag } from '../shared/etag.ts'
 import { MAX_TEXT_FILE_BYTES, isBinary } from '../shared/file-kind.ts'
 import { countLineDiff } from '../shared/line-diff.ts'
@@ -23,6 +24,8 @@ import {
   parseRequestUrl,
 } from '../shared/request.ts'
 import { openStore } from './store.ts'
+import { openZip } from './unzip.ts'
+import type { ZipArchive } from './unzip.ts'
 import { sanitizeZipEntryName, zipStream } from './zip.ts'
 import type { ZipSource } from './zip.ts'
 import { memberSlugFromPath } from '../shared/directory-paths.ts'
@@ -606,8 +609,65 @@ function fileExtensionOf(filename: string): string {
   return dot === -1 ? '' : filename.slice(dot + 1).toLowerCase()
 }
 
+export type ArchiveEntryInfo = {
+  path: string
+  size: number
+  compressedSize: number
+}
+
+function isZipUpload(version: FileVersionRow): boolean {
+  let mime = version.mime_type.toLowerCase()
+  return (
+    mime === 'application/zip' ||
+    mime === 'application/x-zip-compressed' ||
+    fileExtensionOf(version.filename) === 'zip'
+  )
+}
+
+/** Read a zip's entry list, or null when the blob is not a readable zip. */
+async function readArchiveEntries(
+  uploadsDir: string,
+  version: FileVersionRow,
+): Promise<{ entries: ArchiveEntryInfo[] } | { error: string }> {
+  let archive: ZipArchive | null = null
+  try {
+    archive = await openZip(blobPath(uploadsDir, version.id, version.filename))
+    return {
+      entries: archive.entries.map(entry => ({
+        path: entry.path,
+        size: entry.size,
+        compressedSize: entry.compressedSize,
+      })),
+    }
+  } catch (error) {
+    return { error: (error as Error).message }
+  } finally {
+    if (archive) await archive.close()
+  }
+}
+
+/** Viewer plus archive entries for a stored version. */
+async function resolveViewerWithArchive(
+  uploadsDir: string,
+  version: FileVersionRow,
+): Promise<{
+  viewer: string
+  entries?: ArchiveEntryInfo[]
+  archive_error?: string
+}> {
+  if (isZipUpload(version)) {
+    let result = await readArchiveEntries(uploadsDir, version)
+    if ('entries' in result) {
+      return { viewer: 'archive', entries: result.entries }
+    }
+    return { viewer: 'download', archive_error: result.error }
+  }
+  return { viewer: resolveViewer(uploadsDir, version) }
+}
+
 /** Final viewer for a stored version: MIME/extension first, bytes as fallback. */
 function resolveViewer(uploadsDir: string, version: FileVersionRow): string {
+  if (isZipUpload(version)) return 'download'
   let viewer = viewerForMime(version.mime_type, version.filename)
   if (viewer !== 'other') return viewer
   if (version.size > MAX_TEXT_FILE_BYTES) return 'download'
@@ -2827,30 +2887,34 @@ export function createShareServer(
         limit,
         offset,
       })
-      let files = page.files.map(item => {
-        let { file, version } = item
-        return {
-          id: file.id,
-          slug: file.slug,
-          directory_id: file.directory_id,
-          directory_slug:
-            file.directory_id === null
-              ? null
-              : (directorySlugs.get(file.directory_id) ?? null),
-          title: version?.title ?? '',
-          filename: version?.filename ?? '',
-          mime_type: version?.mime_type ?? '',
-          viewer: version ? resolveViewer(uploadsDir, version) : 'download',
-          size: version?.size ?? 0,
-          version: version?.version ?? 0,
-          total_size: item.total_size ?? 0,
-          version_count: item.version_count ?? 0,
-          updated_at: version?.updated_at ?? file.updated_at,
-          share_expires_at: file.view_expires_at,
-          view_key: file.view_key,
-          edit_key: file.edit_key,
-        }
-      })
+      let files = await Promise.all(
+        page.files.map(async item => {
+          let { file, version } = item
+          return {
+            id: file.id,
+            slug: file.slug,
+            directory_id: file.directory_id,
+            directory_slug:
+              file.directory_id === null
+                ? null
+                : (directorySlugs.get(file.directory_id) ?? null),
+            title: version?.title ?? '',
+            filename: version?.filename ?? '',
+            mime_type: version?.mime_type ?? '',
+            viewer: version
+              ? (await resolveViewerWithArchive(uploadsDir, version)).viewer
+              : 'download',
+            size: version?.size ?? 0,
+            version: version?.version ?? 0,
+            total_size: item.total_size ?? 0,
+            version_count: item.version_count ?? 0,
+            updated_at: version?.updated_at ?? file.updated_at,
+            share_expires_at: file.view_expires_at,
+            view_key: file.view_key,
+            edit_key: file.edit_key,
+          }
+        }),
+      )
       sendJson(response, 200, { files, total: page.total, limit, offset })
       return
     }
@@ -2940,7 +3004,7 @@ export function createShareServer(
         )
         let versionNumber = created.version?.version ?? 1
         let viewer = created.version
-          ? resolveViewer(uploadsDir, created.version)
+          ? (await resolveViewerWithArchive(uploadsDir, created.version)).viewer
           : 'download'
         if (directory) {
           let memberPath = `/d/${directory.slug}/${slug}`
@@ -3063,20 +3127,22 @@ export function createShareServer(
       }
       if (method === 'GET' && action === 'versions') {
         let current = store.getCurrentVersion(id)
-        let versions = store.listVersions(id).map(version => ({
-          version: version.version,
-          title: version.title,
-          filename: version.filename,
-          size: version.size,
-          created_at: version.created_at,
-          deleted: version.deleted_at !== null,
-          current: version.version === current?.version,
-          lines_added: version.lines_added,
-          lines_removed: version.lines_removed,
-          // The panel needs this to offer compare only for text/markdown —
-          // a binary version has no source text to diff.
-          viewer: resolveViewer(uploadsDir, version),
-        }))
+        let versions = await Promise.all(
+          store.listVersions(id).map(async version => ({
+            version: version.version,
+            title: version.title,
+            filename: version.filename,
+            size: version.size,
+            created_at: version.created_at,
+            deleted: version.deleted_at !== null,
+            current: version.version === current?.version,
+            lines_added: version.lines_added,
+            lines_removed: version.lines_removed,
+            // The panel needs this to offer compare only for text/markdown —
+            // a binary version has no source text to diff.
+            viewer: (await resolveViewerWithArchive(uploadsDir, version)).viewer,
+          })),
+        )
         sendJson(response, 200, versions)
         return
       }
@@ -3220,7 +3286,8 @@ export function createShareServer(
             title: result.version.title,
             filename: result.version.filename,
             size: result.version.size,
-            viewer: resolveViewer(uploadsDir, result.version),
+            viewer: (await resolveViewerWithArchive(uploadsDir, result.version))
+              .viewer,
             updated_at: result.version.updated_at,
           })
         } catch (error) {
@@ -3792,7 +3859,8 @@ export function createShareServer(
         let currentVersion = store.getCurrentVersion(file.id)
         let fileKind = keyKindFor(request, secrets, store, file)
         let fileEditable = fileKind === 'admin' || fileKind === 'edit'
-        let viewer = resolveViewer(uploadsDir, version)
+        let resolved = await resolveViewerWithArchive(uploadsDir, version)
+        let viewer = resolved.viewer
         let head = {
           id: file.id,
           slug: file.slug,
@@ -3813,6 +3881,10 @@ export function createShareServer(
           admin: fileKind === 'admin',
           is_current: version.version === currentVersion?.version,
           current_version: currentVersion?.version ?? null,
+          ...(resolved.entries ? { entries: resolved.entries } : {}),
+          ...(resolved.archive_error
+            ? { archive_error: resolved.archive_error }
+            : {}),
         }
         if (viewer === 'markdown' || viewer === 'text') {
           sendJson(response, 200, {
@@ -3825,26 +3897,28 @@ export function createShareServer(
         return
       }
 
-      let files = store
-        .listDirectoryFiles(directory.id)
-        .map(item => {
-          let { file, version } = item
-          if (!version) return null
-          return {
-            id: file.id,
-            slug: file.slug,
-            viewer: resolveViewer(uploadsDir, version),
-            title: version.title,
-            filename: version.filename,
-            mime_type: version.mime_type,
-            size: version.size,
-            version: version.version,
-            updated_at: version.updated_at,
-            url: `/d/${directory.slug}/${file.slug}`,
-            raw_url: `/d/${directory.slug}/raw/${encodeURIComponent(file.slug)}?version=${version.version}`,
-          }
-        })
-        .filter(item => item !== null)
+      let files = (
+        await Promise.all(
+          store.listDirectoryFiles(directory.id).map(async item => {
+            let { file, version } = item
+            if (!version) return null
+            let resolved = await resolveViewerWithArchive(uploadsDir, version)
+            return {
+              id: file.id,
+              slug: file.slug,
+              viewer: resolved.viewer,
+              title: version.title,
+              filename: version.filename,
+              mime_type: version.mime_type,
+              size: version.size,
+              version: version.version,
+              updated_at: version.updated_at,
+              url: `/d/${directory.slug}/${file.slug}`,
+              raw_url: `/d/${directory.slug}/raw/${encodeURIComponent(file.slug)}?version=${version.version}`,
+            }
+          }),
+        )
+      ).filter(item => item !== null)
       sendJson(response, 200, {
         id: directory.id,
         slug: directory.slug,
@@ -3902,7 +3976,8 @@ export function createShareServer(
         if (page_key === file.edit_key) labelKind = 'edit'
         else if (page_key === file.view_key) labelKind = 'view'
       }
-      let viewer = resolveViewer(uploadsDir, version)
+      let resolved = await resolveViewerWithArchive(uploadsDir, version)
+      let viewer = resolved.viewer
       let head = {
         id: file.id,
         slug: file.slug,
@@ -3919,6 +3994,10 @@ export function createShareServer(
         admin: kind === 'admin',
         is_current: version.version === currentVersion?.version,
         current_version: currentVersion?.version ?? null,
+        ...(resolved.entries ? { entries: resolved.entries } : {}),
+        ...(resolved.archive_error
+          ? { archive_error: resolved.archive_error }
+          : {}),
       }
       if (viewer === 'markdown' || viewer === 'text') {
         sendJson(response, 200, { ...head, content: readBlob(uploadsDir, version) })
