@@ -1010,7 +1010,7 @@ function adminPage(brand: string, body: string): string {
   .key-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-top: .6rem; }
   .key-row code { flex: 1 1 18rem; word-break: break-all; font-size: .85rem; }
   .key-row button { margin-top: 0; padding: .25rem .55rem; font-size: .8rem; }
-  .filter-row { display: flex; align-items: center; gap: .6rem; margin-top: 1rem; }
+  .filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: 1rem; }
   .filter-row input {
     flex: 1 1 16rem;
     padding: .45rem .6rem;
@@ -1021,6 +1021,8 @@ function adminPage(brand: string, body: string): string {
     font: inherit;
   }
   .filter-row #filterCount { white-space: nowrap; }
+  .filter-row .page-size { display: inline-flex; align-items: center; gap: .35rem; margin: 0 0 0 auto; font-size: .8rem; color: var(--muted); }
+  .filter-row .page-size select { padding: .2rem .3rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); font: inherit; }
   .pager { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
   .pager button { margin-top: 0; }
   .pager button:disabled { opacity: .5; cursor: default; }
@@ -1160,6 +1162,14 @@ function adminAppHtml(brand: string): string {
         <div class="filter-row">
           <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
           <span id="filterCount" class="muted"></span>
+          <label class="page-size">Per page
+            <select id="pageSize">
+              <option value="25" selected>25</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </label>
         </div>
         <table>
           <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
@@ -1192,6 +1202,7 @@ function adminAppHtml(brand: string): string {
         var filterCount = document.querySelector('#filterCount')
         var prevPageBtn = document.querySelector('#prevPage')
         var nextPageBtn = document.querySelector('#nextPage')
+        var pageSizeSelect = document.querySelector('#pageSize')
         var pageInfo = document.querySelector('#pageInfo')
         var keyBox = document.querySelector('#keyBox')
         var keyValue = document.querySelector('#adminKeyValue')
@@ -1218,10 +1229,20 @@ function adminAppHtml(brand: string): string {
         var directoryPageId = directoryPageMatch ? Number(directoryPageMatch[1]) : null
         var loadedKey = null
         var revealed = false
-        var FILE_PAGE_SIZE = 50
+        var FILE_PAGE_SIZE_KEY = 'md-live-viewer:admin-page-size'
+        var FILE_PAGE_SIZES = [25, 50, 100, 200]
+        var FILE_PAGE_SIZE = 25
+        function readFilePageSize() {
+          try {
+            var stored = Number(localStorage.getItem(FILE_PAGE_SIZE_KEY))
+            if (FILE_PAGE_SIZES.indexOf(stored) !== -1) return stored
+          } catch (error) {}
+          return FILE_PAGE_SIZE
+        }
         var fileQuery = ''
         var fileOffset = 0
-        var fileLimit = FILE_PAGE_SIZE
+        var fileLimit = readFilePageSize()
+        pageSizeSelect.value = String(fileLimit)
         var fileTotal = 0
         var fileRequest = 0
         var filterTimer = null
@@ -1368,7 +1389,7 @@ function adminAppHtml(brand: string): string {
           var requestId = ++fileRequest
           var params = new URLSearchParams()
           params.set('loose', '1')
-          params.set('limit', String(FILE_PAGE_SIZE))
+          params.set('limit', String(fileLimit))
           params.set('offset', String(targetOffset))
           if (fileQuery) params.set('q', fileQuery)
           return fetch('/api/admin/files?' + params.toString())
@@ -1403,6 +1424,14 @@ function adminAppHtml(brand: string): string {
         nextPageBtn.addEventListener('click', function () {
           if (fileOffset + fileLimit >= fileTotal) return
           loadFiles(fileOffset + fileLimit).catch(showLoadError)
+        })
+        pageSizeSelect.addEventListener('change', function () {
+          var next = Number(pageSizeSelect.value)
+          if (FILE_PAGE_SIZES.indexOf(next) === -1) return
+          fileLimit = next
+          try { localStorage.setItem(FILE_PAGE_SIZE_KEY, String(next)) } catch (error) {}
+          fileOffset = 0
+          loadFiles(0).catch(showLoadError)
         })
         function renderDirectories(list) {
           if (!list.length) {
