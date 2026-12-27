@@ -49,6 +49,7 @@
     "node": "^22.13.0 || >=23.4.0"
   },
   "devDependencies": {
+    "@beenotung/tslib": "^24.28.0",
     "@types/node": "^24.13.2",
     "dompurify": "^3.5.1",
     "esbuild": "^0.28.1",
