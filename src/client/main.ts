@@ -1563,14 +1563,15 @@ function archiveEntriesUrl(file: SharedFile): string {
 
 const ARCHIVE_PREVIEW_TEXT_MAX_BYTES = 1024 * 1024
 const ARCHIVE_PREVIEW_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+const ARCHIVE_CSV_EXTENSIONS = new Set(['csv', 'tsv'])
 const ARCHIVE_TEXT_EXTENSIONS = new Set([
-  'txt', 'log', 'csv', 'tsv',
+  'txt', 'log',
   'json', 'jsonc', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'env',
   'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx',
   'sh', 'bash', 'zsh', 'py', 'go', 'rs', 'sql', 'css',
   'c', 'h', 'cc', 'cpp', 'hpp', 'java', 'rb', 'php', 'lua', 'swift', 'kt', 'kts',
 ])
-type ArchivePreviewKind = 'image' | 'pdf' | 'video' | 'audio' | 'markdown' | 'text'
+type ArchivePreviewKind = 'image' | 'pdf' | 'video' | 'audio' | 'markdown' | 'csv' | 'text'
 
 function archivePreviewKind(entryPath: string): ArchivePreviewKind | null {
   let ext = fileExtension(entryPath)
@@ -1579,6 +1580,7 @@ function archivePreviewKind(entryPath: string): ArchivePreviewKind | null {
   if (AUDIO_EXTENSIONS.has(ext)) return 'audio'
   if (ext === 'pdf') return 'pdf'
   if (isMarkdownPath(entryPath)) return 'markdown'
+  if (ARCHIVE_CSV_EXTENSIONS.has(ext)) return 'csv'
   if (ARCHIVE_TEXT_EXTENSIONS.has(ext)) return 'text'
   return null
 }
@@ -1587,7 +1589,7 @@ function archivePreviewWithinCap(
   entry: SharedArchiveEntry,
   kind: ArchivePreviewKind,
 ): boolean {
-  if (kind === 'text' || kind === 'markdown') {
+  if (kind === 'text' || kind === 'markdown' || kind === 'csv') {
     return entry.size <= ARCHIVE_PREVIEW_TEXT_MAX_BYTES
   }
   if (kind === 'image') {
@@ -1732,6 +1734,8 @@ async function renderArchivePreviewBody(options: {
   if (kind === 'markdown') {
     await renderMarkdownInto(body, text)
     if (!isCurrent()) return
+  } else if (kind === 'csv') {
+    renderCsvViewInto(body, entry.path, text)
   } else {
     renderPlainTextInto(body, entry.path, text)
   }

@@ -598,6 +598,7 @@ const TEXT_TYPES: Record<string, string> = {
   text: 'text/plain',
   log: 'text/plain',
   csv: 'text/csv',
+  tsv: 'text/tab-separated-values',
   json: 'application/json',
   yaml: 'text/yaml',
   yml: 'text/yaml',
