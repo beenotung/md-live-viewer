@@ -233,3 +233,159 @@ test('GET /api/admin/files pages, searches and clamps', async () => {
     fs.rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('GET /api/admin/files scopes directory_id with limit, offset and q', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-admin-dir-files-'))
+  let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'DirPaging'])
+  let secrets = {
+    adminKey: 'a_dir_files_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: ':memory:' })
+  let now = '2026-12-27T00:00:00.000Z'
+  let docs = store.createDirectory({
+    slug: 'docs',
+    title: 'Docs',
+    view_key: 'v_docs',
+    edit_key: 'e_docs',
+    now,
+  })
+  let otherDir = store.createDirectory({
+    slug: 'other',
+    title: 'Other',
+    view_key: 'v_other',
+    edit_key: 'e_other',
+    now,
+  })
+  let seed = (
+    slug: string,
+    directory_id: number | null,
+    filename: string,
+    title: string,
+  ) => {
+    store.createFileWithVersion(
+      {
+        slug,
+        directory_id,
+        view_key: directory_id === null ? `v_${slug}` : null,
+        edit_key: directory_id === null ? `e_${slug}` : null,
+        now,
+      },
+      {
+        filename,
+        size: 1,
+        title,
+        mime_type: 'text/markdown',
+        now,
+      },
+    )
+  }
+  for (let index = 0; index < 13; index++) {
+    let key = String(index).padStart(2, '0')
+    let matching = index < 3
+    seed(
+      `doc-${key}`,
+      docs.id,
+      `doc-${key}.md`,
+      matching ? `Target Doc ${key}` : `Other Doc ${key}`,
+    )
+  }
+  seed('dir-outside', otherDir.id, 'target-outside.md', 'Target Outside')
+  seed('loose-target', null, 'loose-target.md', 'Target Loose')
+
+  let server = createShareServer(options, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  try {
+    let login = await fetch(`${base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(secrets.adminKey)}`,
+      redirect: 'manual',
+    })
+    let cookie = (login.headers.get('set-cookie') ?? '').split(';')[0]
+    let getPage = async (query: string): Promise<AdminFilesPage> => {
+      let response = await fetch(`${base}/api/admin/files${query}`, {
+        headers: { cookie },
+      })
+      assert.equal(response.status, 200, query)
+      return (await response.json()) as AdminFilesPage
+    }
+
+    // total is scoped to the directory both with and without a filter
+    let all = await getPage(`?directory_id=${docs.id}`)
+    assert.equal(all.total, 13)
+    assert.equal(all.files.length, 13)
+    assert.ok(all.files.every(item => item.directory_id === docs.id))
+    let allFiltered = await getPage(`?directory_id=${docs.id}&q=target`)
+    assert.equal(allFiltered.total, 3)
+    assert.equal(allFiltered.files.length, 3)
+    assert.ok(allFiltered.files.every(item => item.directory_id === docs.id))
+    assert.deepEqual(
+      allFiltered.files.map(item => item.slug).sort(),
+      ['doc-00', 'doc-01', 'doc-02'],
+    )
+
+    // limit, offset and q combine with directory_id
+    let firstPage = await getPage(
+      `?directory_id=${docs.id}&q=DOC&limit=5&offset=0`,
+    )
+    assert.equal(firstPage.limit, 5)
+    assert.equal(firstPage.offset, 0)
+    assert.equal(firstPage.total, 13)
+    assert.equal(firstPage.files.length, 5)
+    let secondPage = await getPage(
+      `?directory_id=${docs.id}&q=DOC&limit=5&offset=5`,
+    )
+    assert.equal(secondPage.total, 13)
+    assert.equal(secondPage.files.length, 5)
+    assert.equal(secondPage.offset, 5)
+    let thirdPage = await getPage(
+      `?directory_id=${docs.id}&q=DOC&limit=5&offset=10`,
+    )
+    assert.equal(thirdPage.total, 13)
+    assert.equal(thirdPage.files.length, 3)
+    let seen = new Set(
+      [...firstPage.files, ...secondPage.files, ...thirdPage.files].map(
+        item => item.slug,
+      ),
+    )
+    assert.equal(seen.size, 13)
+
+    // paging a filtered directory keeps the filtered total
+    let filteredSecond = await getPage(
+      `?directory_id=${docs.id}&q=target&limit=2&offset=2`,
+    )
+    assert.equal(filteredSecond.total, 3)
+    assert.equal(filteredSecond.files.length, 1)
+    assert.equal(filteredSecond.files[0].slug, 'doc-02')
+    let noMatch = await getPage(
+      `?directory_id=${docs.id}&q=target&limit=2&offset=3`,
+    )
+    assert.equal(noMatch.total, 3)
+    assert.deepEqual(noMatch.files, [])
+    assert.equal(
+      (await getPage(`?directory_id=${docs.id}&q=nomatch`)).total,
+      0,
+    )
+
+    // the same filter without directory_id includes loose and other dirs
+    let global = await getPage('?q=target&limit=50&offset=0')
+    assert.equal(global.total, 5)
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})

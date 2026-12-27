@@ -1129,7 +1129,9 @@ function adminPage(brand: string, body: string): string {
     color: var(--fg);
     font: inherit;
   }
-  .filter-row #filterCount { white-space: nowrap; }
+  .filter-row #filterCount,
+  .filter-row #dirFilterCount,
+  .filter-row #dirFileFilterCount { white-space: nowrap; }
   .filter-row .page-size { display: inline-flex; align-items: center; gap: .35rem; margin: 0 0 0 auto; font-size: .8rem; color: var(--muted); }
   .filter-row .page-size select { padding: .2rem .3rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); font: inherit; }
   .pager { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
@@ -1332,11 +1334,29 @@ function adminAppHtml(brand: string): string {
       <section id="directoryView" hidden>
         <h2 id="directoryHeading"></h2>
         <div id="directoryLinks" class="dir-links"></div>
+        <div class="filter-row">
+          <input id="dirFileFilter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
+          <span id="dirFileFilterCount" class="muted"></span>
+          <label class="page-size">Per page
+            <select id="dirFilePageSize">
+              <option value="10" selected>10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </label>
+        </div>
         <div class="table-wrap">
           <table>
             <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
             <tbody id="directoryFiles"></tbody>
           </table>
+        </div>
+        <div id="dirFilePager" class="pager">
+          <button id="dirFilePrevPage" type="button" class="button neutral">Previous</button>
+          <span id="dirFilePageInfo" class="muted"></span>
+          <button id="dirFileNextPage" type="button" class="button neutral">Next</button>
         </div>
       </section>
     </main>
@@ -1391,6 +1411,12 @@ function adminAppHtml(brand: string): string {
         var directoryHeading = document.querySelector('#directoryHeading')
         var directoryLinks = document.querySelector('#directoryLinks')
         var directoryFiles = document.querySelector('#directoryFiles')
+        var dirFileFilter = document.querySelector('#dirFileFilter')
+        var dirFileFilterCount = document.querySelector('#dirFileFilterCount')
+        var dirFilePageSizeSelect = document.querySelector('#dirFilePageSize')
+        var dirFilePrevPageBtn = document.querySelector('#dirFilePrevPage')
+        var dirFileNextPageBtn = document.querySelector('#dirFileNextPage')
+        var dirFilePageInfo = document.querySelector('#dirFilePageInfo')
         var uploadViewKeyRow = document.querySelector('#uploadViewKeyRow')
         var uploadEditKeyRow = document.querySelector('#uploadEditKeyRow')
         var directories = []
@@ -1414,6 +1440,7 @@ function adminAppHtml(brand: string): string {
         var fileLimit = readFilePageSize()
         pageSizeSelect.value = String(fileLimit)
         dirPageSizeSelect.value = String(fileLimit)
+        dirFilePageSizeSelect.value = String(fileLimit)
         var fileTotal = 0
         var fileRequest = 0
         var filterTimer = null
@@ -1423,6 +1450,12 @@ function adminAppHtml(brand: string): string {
         var dirTotal = 0
         var dirRequest = 0
         var dirFilterTimer = null
+        var dirFileQuery = ''
+        var dirFileOffset = 0
+        var dirFileLimit = fileLimit
+        var dirFileTotal = 0
+        var dirFileRequest = 0
+        var dirFileFilterTimer = null
         function paintKey() {
           if (!loadedKey) {
             keyValue.textContent = '\u2022'.repeat(16)
@@ -1606,19 +1639,29 @@ function adminAppHtml(brand: string): string {
           if (FILE_PAGE_SIZES.indexOf(next) === -1) return
           fileLimit = next
           dirLimit = next
+          dirFileLimit = next
           pageSizeSelect.value = String(next)
           dirPageSizeSelect.value = String(next)
+          dirFilePageSizeSelect.value = String(next)
           try { localStorage.setItem(FILE_PAGE_SIZE_KEY, String(next)) } catch (error) {}
           fileOffset = 0
           dirOffset = 0
-          loadFiles(0).catch(showLoadError)
-          if (!directoryPageId) loadDirectories(0).catch(showLoadError)
+          dirFileOffset = 0
+          if (directoryPageId) {
+            loadDirectoryFiles(0).catch(showLoadError)
+          } else {
+            loadFiles(0).catch(showLoadError)
+            loadDirectories(0).catch(showLoadError)
+          }
         }
         pageSizeSelect.addEventListener('change', function () {
           setPageSize(Number(pageSizeSelect.value))
         })
         dirPageSizeSelect.addEventListener('change', function () {
           setPageSize(Number(dirPageSizeSelect.value))
+        })
+        dirFilePageSizeSelect.addEventListener('change', function () {
+          setPageSize(Number(dirFilePageSizeSelect.value))
         })
         function renderDirectories(list) {
           if (!list.length) {
@@ -1826,7 +1869,9 @@ function adminAppHtml(brand: string): string {
         })
         function renderDirectoryFiles(list) {
           if (!list.length) {
-            directoryFiles.innerHTML = '<tr><td colspan="5">No files in this directory yet.</td></tr>'
+            directoryFiles.innerHTML = '<tr><td colspan="5">' +
+              (dirFileQuery ? 'No files match this filter.' : 'No files yet.') +
+              '</td></tr>'
             return
           }
           var current = null
@@ -1855,16 +1900,73 @@ function adminAppHtml(brand: string): string {
               '</tr>'
           }).join('')
         }
-        function loadDirectoryFiles() {
-          return fetch('/api/admin/files?directory_id=' + directoryPageId)
+        function renderDirectoryFileSummary(data) {
+          dirFileLimit = data.limit
+          dirFileTotal = data.total
+          var shown = data.files.length
+          if (data.total === 0) {
+            dirFileFilterCount.textContent = '0 files'
+          } else if (shown === 0) {
+            dirFileFilterCount.textContent = 'showing 0 of ' + data.total.toLocaleString()
+          } else {
+            var start = data.offset + 1
+            var end = data.offset + shown
+            dirFileFilterCount.textContent = 'showing ' +
+              start.toLocaleString() + '\u2013' +
+              end.toLocaleString() + ' of ' + data.total.toLocaleString()
+          }
+          dirFilePrevPageBtn.disabled = data.offset <= 0
+          dirFileNextPageBtn.disabled = data.offset + data.limit >= data.total
+          if (data.total === 0) {
+            dirFilePageInfo.textContent = ''
+          } else {
+            var page = Math.floor(data.offset / data.limit) + 1
+            var pages = Math.ceil(data.total / data.limit)
+            dirFilePageInfo.textContent = 'Page ' + page.toLocaleString() +
+              ' of ' + pages.toLocaleString()
+          }
+        }
+        function loadDirectoryFiles(offset) {
+          var targetOffset = typeof offset === 'number' ? offset : dirFileOffset
+          var requestId = ++dirFileRequest
+          var params = new URLSearchParams()
+          params.set('directory_id', String(directoryPageId))
+          params.set('limit', String(dirFileLimit))
+          params.set('offset', String(targetOffset))
+          if (dirFileQuery) params.set('q', dirFileQuery)
+          return fetch('/api/admin/files?' + params.toString())
             .then(function (response) {
               if (!response.ok) throw new Error('HTTP ' + response.status)
               return response.json()
             })
             .then(function (data) {
+              if (requestId !== dirFileRequest) return
+              if (data.files.length === 0 && data.total > 0 && targetOffset > 0) {
+                var lastOffset = Math.floor((data.total - 1) / data.limit) * data.limit
+                if (lastOffset !== targetOffset) return loadDirectoryFiles(lastOffset)
+              }
+              dirFileOffset = targetOffset
               renderDirectoryFiles(data.files)
+              renderDirectoryFileSummary(data)
             })
         }
+        dirFileFilter.addEventListener('input', function () {
+          if (dirFileFilterTimer) clearTimeout(dirFileFilterTimer)
+          dirFileFilterTimer = setTimeout(function () {
+            dirFileFilterTimer = null
+            dirFileQuery = dirFileFilter.value.trim()
+            dirFileOffset = 0
+            loadDirectoryFiles(0).catch(showLoadError)
+          }, 250)
+        })
+        dirFilePrevPageBtn.addEventListener('click', function () {
+          if (dirFileOffset <= 0) return
+          loadDirectoryFiles(Math.max(0, dirFileOffset - dirFileLimit)).catch(showLoadError)
+        })
+        dirFileNextPageBtn.addEventListener('click', function () {
+          if (dirFileOffset + dirFileLimit >= dirFileTotal) return
+          loadDirectoryFiles(dirFileOffset + dirFileLimit).catch(showLoadError)
+        })
         function load() {
           if (directoryPageId) {
             return loadDirectoryForPage(directoryPageId).then(function (current) {
