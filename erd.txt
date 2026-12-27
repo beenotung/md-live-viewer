@@ -33,6 +33,8 @@ size integer
 title text
 mime_type text
 deleted_at text NULL
+lines_added integer NULL
+lines_removed integer NULL
 unique(file_id,version)
 
 
