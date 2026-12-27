@@ -23,6 +23,14 @@ import 'prismjs/components/prism-css'
 import 'prismjs/components/prism-diff'
 
 import { compareNames } from '../shared/compare-names.ts'
+import {
+  CSV_TABLE_MAX_BYTES,
+  buildCsvTable,
+  csvSeparatorForPath,
+  csvTruncationNote,
+  isCsvPath,
+  parseCsv,
+} from '../shared/csv.ts'
 import { diffLines } from '../shared/line-diff.ts'
 import type { DiffLine, DiffRow, LineDiff } from '../shared/line-diff.ts'
 import {
@@ -1236,8 +1244,172 @@ function renderPlainTextInto(container: HTMLElement, filePath: string, text: str
   addCodeCopyButtons(container)
 }
 
+const CSV_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+
+function csvCell(tag: 'th' | 'td', value: string): HTMLTableCellElement {
+  let cell = document.createElement(tag)
+  cell.textContent = value
+  if (value) cell.title = value
+  if (tag === 'td' && CSV_NUMBER_PATTERN.test(value.trim())) {
+    cell.className = 'csv-number'
+  }
+  return cell
+}
+
+function renderOversizedCsvInto(
+  container: HTMLElement,
+  filePath: string,
+  text: string,
+) {
+  let view = document.createElement('div')
+  view.className = 'csv-view'
+  let note = document.createElement('p')
+  note.className = 'csv-note'
+  note.textContent =
+    'This CSV file is larger than 5 MB, so it is shown as plain text. Download it to open it as a table.'
+  let body = document.createElement('div')
+  renderPlainTextInto(body, filePath, text)
+  view.append(note, body)
+  container.replaceChildren(view)
+}
+
+function renderCsvViewInto(
+  container: HTMLElement,
+  filePath: string,
+  text: string,
+) {
+  if (text.length > CSV_TABLE_MAX_BYTES) {
+    renderOversizedCsvInto(container, filePath, text)
+    return
+  }
+  let separator = csvSeparatorForPath(filePath, text)
+  let rawRows = parseCsv(text, separator)
+
+  let view = document.createElement('div')
+  view.className = 'csv-view'
+
+  let toolbar = document.createElement('div')
+  toolbar.className = 'csv-toolbar'
+
+  let modeToggle = document.createElement('div')
+  modeToggle.className = 'csv-mode-toggle'
+  modeToggle.setAttribute('role', 'group')
+  modeToggle.setAttribute('aria-label', 'CSV view mode')
+
+  let tableBtn = document.createElement('button')
+  tableBtn.type = 'button'
+  tableBtn.className = 'csv-mode-btn'
+  tableBtn.textContent = 'Table'
+  let rawBtn = document.createElement('button')
+  rawBtn.type = 'button'
+  rawBtn.className = 'csv-mode-btn'
+  rawBtn.textContent = 'Raw'
+
+  let headerLabel = document.createElement('label')
+  headerLabel.className = 'csv-header-toggle'
+  let headerCheckbox = document.createElement('input')
+  headerCheckbox.type = 'checkbox'
+  headerCheckbox.checked = true
+  headerLabel.append(headerCheckbox, ' First row is header')
+
+  let note = document.createElement('p')
+  note.className = 'csv-note'
+  note.hidden = true
+
+  let viewport = document.createElement('div')
+  viewport.className = 'csv-view-body'
+
+  modeToggle.append(tableBtn, rawBtn)
+  toolbar.append(modeToggle, headerLabel)
+  view.append(toolbar, note, viewport)
+  container.replaceChildren(view)
+
+  let showTable = true
+  let hasHeader = true
+
+  let syncModeButtons = () => {
+    tableBtn.setAttribute('aria-pressed', String(showTable))
+    rawBtn.setAttribute('aria-pressed', String(!showTable))
+  }
+
+  let renderTableView = () => {
+    let table = buildCsvTable(rawRows, { hasHeader })
+    let noteText = csvTruncationNote(table)
+    note.textContent = noteText
+    note.hidden = !noteText
+
+    if (!table.header && table.rows.length === 0) {
+      let empty = document.createElement('p')
+      empty.className = 'csv-empty'
+      empty.textContent = 'This CSV file is empty.'
+      viewport.replaceChildren(empty)
+      return
+    }
+
+    let tableEl = document.createElement('table')
+    tableEl.className = 'csv-table'
+    if (table.header) {
+      let thead = document.createElement('thead')
+      let tr = document.createElement('tr')
+      for (let value of table.header) tr.append(csvCell('th', value))
+      thead.append(tr)
+      tableEl.append(thead)
+    }
+    let tbody = document.createElement('tbody')
+    for (let row of table.rows) {
+      let tr = document.createElement('tr')
+      for (let value of row) tr.append(csvCell('td', value))
+      tbody.append(tr)
+    }
+    tableEl.append(tbody)
+
+    let wrapper = document.createElement('div')
+    wrapper.className = 'csv-table-wrap'
+    wrapper.append(tableEl)
+    viewport.replaceChildren(wrapper)
+  }
+
+  let renderView = () => {
+    syncModeButtons()
+    headerLabel.hidden = !showTable
+    if (showTable) {
+      renderTableView()
+    } else {
+      note.hidden = true
+      renderPlainTextInto(viewport, filePath, text)
+    }
+  }
+
+  let setTableMode = (next: boolean) => {
+    if (showTable === next) return
+    showTable = next
+    renderView()
+  }
+
+  tableBtn.addEventListener('click', () => setTableMode(true))
+  rawBtn.addEventListener('click', () => setTableMode(false))
+  headerCheckbox.addEventListener('change', () => {
+    hasHeader = headerCheckbox.checked
+    if (showTable) renderTableView()
+  })
+
+  renderView()
+}
+
+function renderFileTextInto(
+  container: HTMLElement,
+  filePath: string,
+  text: string,
+) {
+  if (isCsvPath(filePath)) {
+    renderCsvViewInto(container, filePath, text)
+    return
+  }
+  renderPlainTextInto(container, filePath, text)
+}
+
 function renderPlainText(filePath: string, text: string) {
-  renderPlainTextInto(content, filePath, text)
+  renderFileTextInto(content, filePath, text)
 }
 
 /** Show a non-Markdown file directly (never through the Markdown renderer). */

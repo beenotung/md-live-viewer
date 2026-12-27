@@ -1078,6 +1078,93 @@
       #content th:not([align]) {
         text-align: start;
       }
+      /* CSV/TSV table view; the Raw toggle swaps back to pre.plain-text. */
+      #content .csv-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem 0.75rem;
+        margin-bottom: 0.6rem;
+      }
+      #content .csv-mode-toggle {
+        display: inline-flex;
+      }
+      #content .csv-mode-btn {
+        padding: 0.25rem 0.65rem;
+        border: 1px solid var(--border);
+        border-radius: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-size: 0.8rem;
+        cursor: pointer;
+      }
+      #content .csv-mode-btn:first-child {
+        border-top-left-radius: 0.35rem;
+        border-bottom-left-radius: 0.35rem;
+      }
+      #content .csv-mode-btn:last-child {
+        border-top-right-radius: 0.35rem;
+        border-bottom-right-radius: 0.35rem;
+      }
+      #content .csv-mode-btn + .csv-mode-btn {
+        border-left: 0;
+      }
+      #content .csv-mode-btn[aria-pressed='true'] {
+        background: var(--accent-soft);
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      #content .csv-header-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        color: var(--muted);
+        font-size: 0.82rem;
+        cursor: pointer;
+      }
+      #content .csv-note {
+        margin: 0 0 0.5rem;
+        color: var(--muted);
+        font-size: 0.8rem;
+      }
+      #content .csv-empty {
+        margin: 0;
+        color: var(--muted);
+      }
+      #content .csv-table-wrap {
+        max-width: 100%;
+        max-height: calc(100vh - 14rem);
+        overflow: auto;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+      }
+      #content .csv-table-wrap table {
+        display: table;
+        width: max-content;
+        min-width: 100%;
+        max-width: none;
+        overflow: visible;
+        border-collapse: collapse;
+        margin: 0;
+      }
+      #content .csv-table-wrap th,
+      #content .csv-table-wrap td {
+        max-width: 24rem;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        vertical-align: top;
+      }
+      #content .csv-table-wrap thead th {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        background: var(--panel);
+      }
+      #content .csv-table-wrap td.csv-number {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
       #content pre {
         border: 1px solid var(--border);
         border-radius: 0.4rem;
