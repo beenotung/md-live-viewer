@@ -26,7 +26,11 @@ import {
 import { openStore } from './store.ts'
 import type { ZipArchive, ZipEntry } from './unzip.ts'
 import { openZip, ZipError } from './unzip.ts'
-import { sanitizeZipEntryName, zipStream } from './zip.ts'
+import {
+  sanitizeZipEntryPath,
+  uniqueZipEntryPath,
+  zipStream,
+} from './zip.ts'
 import type { ZipSource } from './zip.ts'
 import { memberSlugFromPath } from '../shared/directory-paths.ts'
 import type {
@@ -5439,15 +5443,18 @@ export function createShareServer(
       }
 
       let sources: ZipSource[] = []
+      let usedNames = new Set<string>()
       for (let item of store.listDirectoryFiles(directory.id)) {
         let version = item.version
         if (!version) continue
-        let name = sanitizeZipEntryName(version.filename)
+        let name = sanitizeZipEntryPath(version.filename)
         if (!name) {
           let ext = path.extname(version.filename)
-          name =
+          let fallback =
             item.file.slug + (/^\.[A-Za-z0-9]{1,10}$/.test(ext) ? ext : '')
+          name = sanitizeZipEntryPath(fallback) || item.file.slug
         }
+        name = uniqueZipEntryPath(name, usedNames)
         let filePath = blobPath(uploadsDir, version.id, version.filename)
         try {
           let stats = await fs.promises.stat(filePath)

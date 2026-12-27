@@ -63,8 +63,8 @@ const MAX_ENTRY_NAME_BYTES = 255
 const WINDOWS_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g
 const WINDOWS_RESERVED_NAME = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i
 
-// Lookalikes follow paper-title's fixWindowsFilename. Separators are already
-// stripped as the basename before this runs, so they never map here.
+// Lookalikes follow paper-title's fixWindowsFilename. Separators are split off
+// before this runs, so they never map here.
 function replaceInvalidWindowsChars(name: string): string {
   return name
     .replace(/:/g, '\uA789')
@@ -286,19 +286,11 @@ export async function* zipStream(
   let usedNames = new Set<string>()
   let projectedSize = 22
   for (let source of sources) {
-    let safeName = sanitizeZipEntryName(source.name)
+    let safeName = sanitizeZipEntryPath(source.name)
     if (!safeName) {
       throw new Error(`zip entry name is empty after sanitisation: ${source.name}`)
     }
-    let entryName = safeName
-    if (usedNames.has(entryName.toLowerCase())) {
-      let counter = 2
-      do {
-        entryName = suffixZipEntryName(safeName, counter)
-        counter++
-      } while (usedNames.has(entryName.toLowerCase()))
-    }
-    usedNames.add(entryName.toLowerCase())
+    let entryName = uniqueZipEntryPath(safeName, usedNames)
     if (!Number.isSafeInteger(source.size) || source.size < 0) {
       throw new Error(`zip entry has invalid size: ${entryName}`)
     }

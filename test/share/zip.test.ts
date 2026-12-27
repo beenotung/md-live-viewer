@@ -463,12 +463,15 @@ test('zip stream sanitises entry names that could escape the extraction folder',
   let entries = parseZip(archive)
   assert.deepEqual(
     entries.map(entry => entry.name),
-    ['evil.md', 'file.md', 'b.md', 'passwd.md', 'nulctrl.md'],
+    ['evil.md', 'sub/dir/file.md', 'a/b.md', 'etc/passwd.md', 'nulctrl.md'],
   )
   for (let entry of entries) {
-    assert.doesNotMatch(entry.name, /[\\/\u0000-\u001f\u007f]/)
-    assert.notEqual(entry.name, '.')
-    assert.notEqual(entry.name, '..')
+    assert.doesNotMatch(entry.name, /[\\\u0000-\u001f\u007f]/)
+    for (let segment of entry.name.split('/')) {
+      assert.notEqual(segment, '')
+      assert.notEqual(segment, '.')
+      assert.notEqual(segment, '..')
+    }
   }
 })
 
@@ -489,11 +492,27 @@ test('duplicate entry names are suffixed and keep their own data', async () => {
   let entries = parseZip(archive)
   assert.deepEqual(
     entries.map(entry => entry.name),
-    ['index.md', 'index (2).md', 'index (3).md', 'index (4).md'],
+    ['index.md', 'index (2).md', 'index (3).md', 'sub/index.md'],
   )
   assert.deepEqual(
     entries.map(entry => entry.data.toString()),
     ['first', 'second', 'third', 'nested'],
+  )
+})
+
+test('duplicate nested entry paths are suffixed inside their folder', async () => {
+  let archive = await collectZip([
+    sourceFrom('notes/index.md', Buffer.from('first')),
+    sourceFrom('notes/index.md', Buffer.from('second')),
+  ])
+  let entries = parseZip(archive)
+  assert.deepEqual(
+    entries.map(entry => entry.name),
+    ['notes/index.md', 'notes/index (2).md'],
+  )
+  assert.deepEqual(
+    entries.map(entry => entry.data.toString()),
+    ['first', 'second'],
   )
 })
 

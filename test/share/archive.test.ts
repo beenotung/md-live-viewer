@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -408,14 +409,86 @@ test('archive entry names cannot escape the extraction folder', async () => {
     let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
     assert.deepEqual(
       entries.map(entry => entry.name).sort(),
-      ['b.md', 'evil.md', 'file.md', 'nulctrl.md', 'passwd.md'],
+      [
+        'a/b.md',
+        'etc/passwd.md',
+        'evil.md',
+        'nulctrl.md',
+        'sub/dir/file.md',
+      ],
     )
     for (let entry of entries) {
-      assert.doesNotMatch(entry.name, /[\\/\u0000-\u001f\u007f]/)
-      assert.notEqual(entry.name, '.')
-      assert.notEqual(entry.name, '..')
+      assert.doesNotMatch(entry.name, /[\\\u0000-\u001f\u007f]/)
+      for (let segment of entry.name.split('/')) {
+        assert.notEqual(segment, '')
+        assert.notEqual(segment, '.')
+        assert.notEqual(segment, '..')
+      }
     }
   })
+})
+
+test('directory archive keeps nested member paths and unzips to the same tree', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive }) => {
+      let directory = await createDirectory('Nested Members')
+      let picture = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x0a, 0x0d])
+      let bodies = new Map<string, Buffer>([
+        ['index.md', Buffer.from('# Root\n')],
+        ['notes/index.md', Buffer.from('See [pic](./assets/pic.png)\n')],
+        ['notes/assets/pic.png', picture],
+        ['docs/index.md', Buffer.from('# Docs\n')],
+      ])
+      for (let [name, body] of bodies) {
+        let mime = name.endsWith('.png') ? 'image/png' : 'text/markdown'
+        await upload(directory.slug, name, mime, new Uint8Array(body))
+      }
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      let bytes = Buffer.from(await response.arrayBuffer())
+      let entries = parseStoredZip(bytes)
+      assert.deepEqual(
+        entries.map(entry => entry.name).sort(),
+        [...bodies.keys()].sort(),
+      )
+      for (let entry of entries) {
+        assert.deepEqual(entry.data, bodies.get(entry.name))
+      }
+      let unzipDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-unzip-'))
+      try {
+        let zipFile = path.join(unzipDir, 'nested.zip')
+        let extractDir = path.join(unzipDir, 'out')
+        fs.writeFileSync(zipFile, bytes)
+        execFileSync('unzip', ['-q', zipFile, '-d', extractDir])
+        for (let [name, body] of bodies) {
+          assert.deepEqual(fs.readFileSync(path.join(extractDir, name)), body)
+        }
+      } finally {
+        fs.rmSync(unzipDir, { recursive: true, force: true })
+      }
+    },
+  )
+})
+
+test('duplicate nested member paths get a unique suffixed entry', async () => {
+  await withArchiveServer(
+    async ({ createDirectory, upload, archive }) => {
+      let directory = await createDirectory('Duplicate Nested')
+      await upload(directory.slug, 'notes/index.md', 'text/markdown', 'first\n')
+      await upload(directory.slug, 'notes/index.md', 'text/markdown', 'second\n')
+      let response = await archive(directory.slug, directory.view_key)
+      assert.equal(response.status, 200)
+      let entries = parseStoredZip(Buffer.from(await response.arrayBuffer()))
+      assert.deepEqual(
+        entries.map(entry => entry.name).sort(),
+        ['notes/index (2).md', 'notes/index.md'],
+      )
+      assert.deepEqual(
+        entries.map(entry => entry.data.toString()).sort(),
+        ['first\n', 'second\n'],
+      )
+    },
+  )
 })
 
 test('archive falls back to the member slug when no safe filename remains', async () => {
