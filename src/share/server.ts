@@ -1142,6 +1142,23 @@ function adminPage(brand: string, body: string): string {
   .pager { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
   .pager button { margin-top: 0; }
   .pager button:disabled { opacity: .5; cursor: default; }
+  .pager .pager-info { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; }
+  .pager .pager-info[hidden] { display: none; }
+  .pager input[type='number'] {
+    width: 4.5ch;
+    min-width: 0;
+    padding: .25rem .2rem;
+    border: 1px solid var(--input-border);
+    border-radius: .4rem;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    text-align: center;
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+  .pager input[type='number']::-webkit-inner-spin-button,
+  .pager input[type='number']::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
   .table-wrap { max-width: 100%; overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; margin-top: .6rem; }
   thead th {
@@ -1307,7 +1324,7 @@ function adminAppHtml(brand: string): string {
         </div>
         <div id="dirPager" class="pager">
           <button id="prevDirPage" type="button" class="button neutral">Previous</button>
-          <span id="dirPageInfo" class="muted"></span>
+          <span id="dirPageInfo" class="muted pager-info" hidden>Page <input id="dirPageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="dirPageTotal">1</span></span>
           <button id="nextDirPage" type="button" class="button neutral">Next</button>
         </div>
         <h2>Files</h2>
@@ -1332,7 +1349,7 @@ function adminAppHtml(brand: string): string {
         </div>
         <div id="filePager" class="pager">
           <button id="prevPage" type="button" class="button neutral">Previous</button>
-          <span id="pageInfo" class="muted"></span>
+          <span id="pageInfo" class="muted pager-info" hidden>Page <input id="pageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="pageTotal">1</span></span>
           <button id="nextPage" type="button" class="button neutral">Next</button>
         </div>
       </section>
@@ -1360,7 +1377,7 @@ function adminAppHtml(brand: string): string {
         </div>
         <div id="dirFilePager" class="pager">
           <button id="dirFilePrevPage" type="button" class="button neutral">Previous</button>
-          <span id="dirFilePageInfo" class="muted"></span>
+          <span id="dirFilePageInfo" class="muted pager-info" hidden>Page <input id="dirFilePageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="dirFilePageTotal">1</span></span>
           <button id="dirFileNextPage" type="button" class="button neutral">Next</button>
         </div>
       </section>
@@ -1390,12 +1407,16 @@ function adminAppHtml(brand: string): string {
         var nextPageBtn = document.querySelector('#nextPage')
         var pageSizeSelect = document.querySelector('#pageSize')
         var pageInfo = document.querySelector('#pageInfo')
+        var pageInput = document.querySelector('#pageInput')
+        var pageTotal = document.querySelector('#pageTotal')
         var dirFilter = document.querySelector('#dirFilter')
         var dirFilterCount = document.querySelector('#dirFilterCount')
         var dirPageSizeSelect = document.querySelector('#dirPageSize')
         var dirPrevPageBtn = document.querySelector('#prevDirPage')
         var dirNextPageBtn = document.querySelector('#nextDirPage')
         var dirPageInfo = document.querySelector('#dirPageInfo')
+        var dirPageInput = document.querySelector('#dirPageInput')
+        var dirPageTotal = document.querySelector('#dirPageTotal')
         var keyBox = document.querySelector('#keyBox')
         var keyValue = document.querySelector('#adminKeyValue')
         var revealKey = document.querySelector('#revealKey')
@@ -1422,6 +1443,8 @@ function adminAppHtml(brand: string): string {
         var dirFilePrevPageBtn = document.querySelector('#dirFilePrevPage')
         var dirFileNextPageBtn = document.querySelector('#dirFileNextPage')
         var dirFilePageInfo = document.querySelector('#dirFilePageInfo')
+        var dirFilePageInput = document.querySelector('#dirFilePageInput')
+        var dirFilePageTotal = document.querySelector('#dirFilePageTotal')
         var uploadViewKeyRow = document.querySelector('#uploadViewKeyRow')
         var uploadEditKeyRow = document.querySelector('#uploadEditKeyRow')
         var directories = []
@@ -1573,6 +1596,62 @@ function adminAppHtml(brand: string): string {
             })
             .join('')
         }
+        function renderPager(options) {
+          if (!options.pages) {
+            options.info.hidden = true
+            options.input.disabled = true
+            options.input.value = '1'
+            options.input.min = '1'
+            options.input.max = '1'
+            options.input.setAttribute('aria-label', 'Page')
+            options.totalLabel.textContent = '1'
+            return
+          }
+          options.info.hidden = false
+          options.input.disabled = false
+          options.input.min = '1'
+          options.input.max = String(options.pages)
+          options.input.value = String(options.page)
+          options.input.setAttribute(
+            'aria-label',
+            'Page number, ' + options.pages + (options.pages === 1 ? ' page' : ' pages') + ' total',
+          )
+          options.totalLabel.textContent = options.pages.toLocaleString()
+        }
+        function bindPageInput(options) {
+          var input = options.input
+          function revert() {
+            input.value = String(options.getCurrentPage())
+          }
+          function commit() {
+            if (input.disabled) return
+            var raw = input.value.trim()
+            var parsed = Number(raw)
+            if (!raw || !Number.isFinite(parsed)) {
+              revert()
+              return
+            }
+            var pages = options.getPages()
+            if (!(pages >= 1)) {
+              revert()
+              return
+            }
+            var page = Math.min(pages, Math.max(1, Math.trunc(parsed)))
+            input.value = String(page)
+            if (page === options.getCurrentPage()) return
+            options.jump(page)
+          }
+          input.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              commit()
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              revert()
+            }
+          })
+          input.addEventListener('blur', commit)
+        }
         function renderFileSummary(data) {
           fileLimit = data.limit
           fileTotal = data.total
@@ -1590,14 +1669,15 @@ function adminAppHtml(brand: string): string {
           }
           prevPageBtn.disabled = data.offset <= 0
           nextPageBtn.disabled = data.offset + data.limit >= data.total
-          if (data.total === 0) {
-            pageInfo.textContent = ''
-          } else {
-            var page = Math.floor(data.offset / data.limit) + 1
-            var pages = Math.ceil(data.total / data.limit)
-            pageInfo.textContent = 'Page ' + page.toLocaleString() +
-              ' of ' + pages.toLocaleString()
-          }
+          var page = data.total === 0 ? 0 : Math.floor(data.offset / data.limit) + 1
+          var pages = data.total === 0 ? 0 : Math.ceil(data.total / data.limit)
+          renderPager({
+            info: pageInfo,
+            input: pageInput,
+            totalLabel: pageTotal,
+            page: page,
+            pages: pages,
+          })
         }
         function loadFiles(offset) {
           var targetOffset = typeof offset === 'number' ? offset : fileOffset
@@ -1639,6 +1719,18 @@ function adminAppHtml(brand: string): string {
         nextPageBtn.addEventListener('click', function () {
           if (fileOffset + fileLimit >= fileTotal) return
           loadFiles(fileOffset + fileLimit).catch(showLoadError)
+        })
+        bindPageInput({
+          input: pageInput,
+          getCurrentPage: function () {
+            return Math.floor(fileOffset / fileLimit) + 1
+          },
+          getPages: function () {
+            return Math.ceil(fileTotal / fileLimit)
+          },
+          jump: function (page) {
+            loadFiles((page - 1) * fileLimit).catch(showLoadError)
+          },
         })
         function setPageSize(next) {
           if (FILE_PAGE_SIZES.indexOf(next) === -1) return
@@ -1709,14 +1801,15 @@ function adminAppHtml(brand: string): string {
           }
           dirPrevPageBtn.disabled = data.offset <= 0
           dirNextPageBtn.disabled = data.offset + data.limit >= data.total
-          if (data.total === 0) {
-            dirPageInfo.textContent = ''
-          } else {
-            var page = Math.floor(data.offset / data.limit) + 1
-            var pages = Math.ceil(data.total / data.limit)
-            dirPageInfo.textContent = 'Page ' + page.toLocaleString() +
-              ' of ' + pages.toLocaleString()
-          }
+          var page = data.total === 0 ? 0 : Math.floor(data.offset / data.limit) + 1
+          var pages = data.total === 0 ? 0 : Math.ceil(data.total / data.limit)
+          renderPager({
+            info: dirPageInfo,
+            input: dirPageInput,
+            totalLabel: dirPageTotal,
+            page: page,
+            pages: pages,
+          })
         }
         function quoteName(value) {
           return '"' + value + '"'
@@ -1872,6 +1965,18 @@ function adminAppHtml(brand: string): string {
           if (dirOffset + dirLimit >= dirTotal) return
           loadDirectories(dirOffset + dirLimit).catch(showLoadError)
         })
+        bindPageInput({
+          input: dirPageInput,
+          getCurrentPage: function () {
+            return Math.floor(dirOffset / dirLimit) + 1
+          },
+          getPages: function () {
+            return Math.ceil(dirTotal / dirLimit)
+          },
+          jump: function (page) {
+            loadDirectories((page - 1) * dirLimit).catch(showLoadError)
+          },
+        })
         function renderDirectoryFiles(list) {
           if (!list.length) {
             directoryFiles.innerHTML = '<tr><td colspan="5">' +
@@ -1922,14 +2027,15 @@ function adminAppHtml(brand: string): string {
           }
           dirFilePrevPageBtn.disabled = data.offset <= 0
           dirFileNextPageBtn.disabled = data.offset + data.limit >= data.total
-          if (data.total === 0) {
-            dirFilePageInfo.textContent = ''
-          } else {
-            var page = Math.floor(data.offset / data.limit) + 1
-            var pages = Math.ceil(data.total / data.limit)
-            dirFilePageInfo.textContent = 'Page ' + page.toLocaleString() +
-              ' of ' + pages.toLocaleString()
-          }
+          var page = data.total === 0 ? 0 : Math.floor(data.offset / data.limit) + 1
+          var pages = data.total === 0 ? 0 : Math.ceil(data.total / data.limit)
+          renderPager({
+            info: dirFilePageInfo,
+            input: dirFilePageInput,
+            totalLabel: dirFilePageTotal,
+            page: page,
+            pages: pages,
+          })
         }
         function loadDirectoryFiles(offset) {
           var targetOffset = typeof offset === 'number' ? offset : dirFileOffset
@@ -1971,6 +2077,18 @@ function adminAppHtml(brand: string): string {
         dirFileNextPageBtn.addEventListener('click', function () {
           if (dirFileOffset + dirFileLimit >= dirFileTotal) return
           loadDirectoryFiles(dirFileOffset + dirFileLimit).catch(showLoadError)
+        })
+        bindPageInput({
+          input: dirFilePageInput,
+          getCurrentPage: function () {
+            return Math.floor(dirFileOffset / dirFileLimit) + 1
+          },
+          getPages: function () {
+            return Math.ceil(dirFileTotal / dirFileLimit)
+          },
+          jump: function (page) {
+            loadDirectoryFiles((page - 1) * dirFileLimit).catch(showLoadError)
+          },
         })
         function load() {
           if (directoryPageId) {
