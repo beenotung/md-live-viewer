@@ -118,10 +118,12 @@ test('zip import creates a directory with nested member paths and resolves raw p
   try {
     let markdown = Buffer.from('# Notes\n\n![pic](./assets/pic.png)\n')
     let image = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let apng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     let zip = buildZip([
       { name: 'notes/' },
       { name: 'notes/index.md', data: markdown },
       { name: 'notes/assets/pic.png', data: image },
+      { name: 'notes/assets/anim.apng', data: apng },
       { name: '__MACOSX/._index.md', data: Buffer.from('junk') },
       { name: 'notes/.DS_Store', data: Buffer.from('junk') },
     ])
@@ -165,6 +167,7 @@ test('zip import creates a directory with nested member paths and resolves raw p
       [
         ['notes/index.md', 'notes-index', 'markdown'],
         ['notes/assets/pic.png', 'notes-assets-pic', 'image'],
+        ['notes/assets/anim.apng', 'notes-assets-anim', 'image'],
       ],
     )
     assert.equal(result.files[0].size, markdown.length)
@@ -185,6 +188,7 @@ test('zip import creates a directory with nested member paths and resolves raw p
         .map(file => [file.filename, file.slug])
         .sort(),
       [
+        ['notes/assets/anim.apng', 'notes-assets-anim'],
         ['notes/assets/pic.png', 'notes-assets-pic'],
         ['notes/index.md', 'notes-index'],
       ],
@@ -206,6 +210,17 @@ test('zip import creates a directory with nested member paths and resolves raw p
         new Uint8Array(image),
       )
     }
+
+    let rawApng = await fetch(
+      `${server.base}/d/notes/raw/notes%2Fassets%2Fanim.apng`,
+      { headers: { cookie: server.cookie } },
+    )
+    assert.equal(rawApng.status, 200)
+    assert.equal(rawApng.headers.get('content-type'), 'image/apng')
+    assert.deepEqual(
+      new Uint8Array(await rawApng.arrayBuffer()),
+      new Uint8Array(apng),
+    )
 
     let member = await fetch(
       `${server.base}/api/directories/notes/files/notes-index`,

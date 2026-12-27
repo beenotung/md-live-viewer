@@ -578,6 +578,7 @@ const MAX_DIFF_BYTES = 2 * 1024 * 1024
 /** Which built-in viewer fits this payload; `other` means "let the bytes decide". */
 const IMAGE_TYPES: Record<string, string> = {
   png: 'image/png',
+  apng: 'image/apng',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   gif: 'image/gif',
@@ -620,6 +621,13 @@ function isJunkImportPath(filename: string): boolean {
   return segments[segments.length - 1].toLowerCase() === '.ds_store'
 }
 
+/** Media type guessed from an extension when the declared type says nothing. */
+function fallbackMediaType(ext: string): string | undefined {
+  let image = IMAGE_TYPES[ext]
+  if (image && image !== 'image/svg+xml') return image
+  return MEDIA_TYPES[ext]
+}
+
 function viewerForMime(mime: string, filename: string): string {
   let type = mime.toLowerCase()
   let ext = fileExtensionOf(filename)
@@ -636,8 +644,10 @@ function viewerForMime(mime: string, filename: string): string {
   // where the byte probe and the text/plain + attachment headers contain them,
   // and a declared type still wins when it is a real one.
   if (isUnhelpfulMime(type)) {
-    let media = MEDIA_TYPES[ext]
-    if (media) return media.startsWith('audio/') ? 'audio' : 'video'
+    let media = fallbackMediaType(ext)
+    if (media?.startsWith('image/')) return 'image'
+    if (media?.startsWith('audio/')) return 'audio'
+    if (media?.startsWith('video/')) return 'video'
   }
   return 'other'
 }
@@ -647,7 +657,7 @@ function contentTypeFor(version: FileVersionRow): string {
   if (!isUnhelpfulMime(version.mime_type.toLowerCase())) {
     return version.mime_type
   }
-  return MEDIA_TYPES[fileExtensionOf(version.filename)] || 'application/octet-stream'
+  return fallbackMediaType(fileExtensionOf(version.filename)) || 'application/octet-stream'
 }
 
 /** Lower-case extension without the dot, or '' when there is none. */

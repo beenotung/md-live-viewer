@@ -1325,7 +1325,7 @@ test('share /raw answers 404 when the row exists but its blob is gone', async ()
   }
 })
 
-test('share recognises audio and video by extension when the upload declares no usable type', async () => {
+test('share recognises media by extension when the upload declares no usable type', async () => {
   let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-test-'))
   let options = parseShareArgs(['--data-dir', dataDir, '--brand', 'Media'])
   let secrets = {
@@ -1399,6 +1399,24 @@ test('share recognises audio and video by extension when the upload declares no 
 
     let webm = await upload('clip.webm', octets, 'mime-webm', Buffer.alloc(32, 0x55))
     assert.equal(webm.viewer, 'video')
+
+    let weba = await upload('voice.weba', octets, 'mime-weba', Buffer.alloc(32, 0x55))
+    assert.equal(weba.viewer, 'audio')
+
+    let mkv = await upload('film.mkv', octets, 'mime-mkv', Buffer.alloc(32, 0x55))
+    assert.equal(mkv.viewer, 'video')
+
+    let apng = await upload(
+      'still.apng',
+      octets,
+      'mime-apng',
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    )
+    assert.equal(apng.viewer, 'image')
+    let rawApng = await fetch(`${base}/raw/mime-apng`, { headers: { cookie } })
+    assert.equal(rawApng.status, 200)
+    assert.equal(rawApng.headers.get('content-type'), 'image/apng')
+    assert.match(rawApng.headers.get('content-disposition') ?? '', /^inline;/)
 
     // raw bytes need a playable type, not octet-stream: the browser checks it
     let rawM4a = await fetch(`${base}/raw/mime-m4a`, { headers: { cookie } })
