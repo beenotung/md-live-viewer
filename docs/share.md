@@ -65,6 +65,8 @@ A **directory** is a shared set of related files — typically a markdown docume
 | `/d/<dir>/raw/<path>` | A member's bytes, for downloads, embeds and relative images such as `./img.png`. Add `?entry=<path>` to download one entry from a member zip. |
 | `/d/<dir>/archive` | A zip of every live member named by its filename, so `./img.png` still resolves after unzip; deleted files and deleted versions are excluded. Needs the directory cookie, `Authorization: Bearer`, admin session or `?key=` (view or edit); answers `application/zip` as `attachment; filename="<dir-slug>.zip"` with `Cache-Control: no-store`. A directory with no files returns a valid empty zip. |
 
+The directory page has a **List / Grid** toggle, with List as the default. Grid shows cards with previews: images as `<img>` thumbnails from `/d/<dir>/raw/<filename>`, videos as a `<video preload="metadata" muted playsinline>` first frame with a play badge, and markdown, text, PDF, audio and archives as a type badge (`MD`, `TXT`, `PDF`, `AUDIO`, `ZIP`, else `FILE`). A card shows the filename when the title is absent or equals the filename stem, otherwise the title with the filename in the meta line, then size and `v<version>` (`size · v<version>`). The choice is remembered per browser in `localStorage` under `md-live-viewer:dir-view` (`list` or `grid`). When the directory has files, a **Download .zip** link on the page downloads them from `/d/<dir>/archive`.
+
 Redeeming a directory key at `/d/<dir>?key=<key>` (or at a member page, `/d/<dir>/<slug>?key=<key>`) sets a cookie named `v_<directoryId>` whose signed payload is `{ role, directory_id, key, exp }`. Like the per-file cookie, it records the key it was redeemed with, so rotating the directory view or edit key revokes every session minted from the old key immediately. `POST /api/view-key` also accepts a directory key from the in-page key prompt and answers `{ ok: true, directory, directory_id, url }`. Authorisation for `/d/<dir>...` is that cookie, an admin session, or `Authorization: Bearer` with the directory view/edit key.
 
 A member file has no key of its own: its credentials are the directory's. `GET /api/admin/files/:id/keys` for a member therefore answers with the owning directory's `view_key` and `edit_key` (plus `directory_id`, `directory_slug` and `url`), and the file page's key dialog shows those directory keys. Rotating from that dialog targets the directory endpoint; calling `POST /api/admin/files/:id/rotate-view` or `rotate-edit` on a member directly answers `400` telling you to rotate the directory key instead. `POST /api/forget-key` accepts `{"directory":"<dir-slug>"}` to clear the directory cookie too.
@@ -124,6 +126,8 @@ curl -s -b jar -D- "http://localhost:8138/raw/bundle.zip?entry=notes%2Findex.md"
 ## Replace, restore and delete a file
 
 **Replace** — upload a new version of the same file. The URL does not change, and the old version stays in the history, numbered.
+
+Shared pages do **not** live-refresh: `md-share` serves no SSE stream and the client's `connectEvents()` runs only in `md-view`, not in files mode. After uploading a new version, retitling, deleting or rotating a key, an open page keeps showing what it loaded until you reload it.
 
 **Restore** — a deleted version keeps its bytes and can be restored from the version history until the file is purged.
 

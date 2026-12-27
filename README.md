@@ -17,7 +17,7 @@ The package ships two binaries: this page documents **`md-view`**, the viewer;
 npx --package md-live-viewer md-share
 ```
 
-See [docs/share.md](./docs/share.md) for the operator guide and the HTTP API.
+Shared directory pages have a **List / Grid** toggle (remembered per browser), and shared pages do not live-refresh — reload to see a new upload. See [docs/share.md](./docs/share.md) for the operator guide and the HTTP API.
 
 ## Installation
 
