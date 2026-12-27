@@ -8,3 +8,4 @@ public/katex
 .DS_Store
 data
 pnpm-lock.yaml
+.npm-size
