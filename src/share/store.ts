@@ -18,6 +18,8 @@ export type FileRow = {
   edit_key: string | null
   /** The live version's number; maintained by the store on every write. */
   current_version: number | null
+  /** Owning API key; NULL for master-created content. */
+  owner_id: number | null
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -29,6 +31,8 @@ export type DirectoryRow = {
   title: string
   view_key: string
   edit_key: string
+  /** Owning API key; NULL for master-created content. */
+  owner_id: number | null
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -39,6 +43,25 @@ export type NewDirectory = {
   title: string
   view_key: string
   edit_key: string
+  /** Owning API key; omitted/null for master-created content. */
+  owner_id?: number | null
+  now: string
+}
+
+export type ApiKeyRow = {
+  id: number
+  name: string
+  key: string
+  created_at: string
+  expires_at: string | null
+  revoked_at: string | null
+  last_used_at: string | null
+}
+
+export type NewApiKey = {
+  name: string
+  key: string
+  expires_at?: string | null
   now: string
 }
 
@@ -76,6 +99,8 @@ export type NewFile = {
   /** The credential itself; a random string for a loose file, null for a member. */
   edit_key: string | null
   view_expires_at?: string | null
+  /** Owning API key; omitted/null for master-created content. */
+  owner_id?: number | null
   now: string
 }
 
@@ -117,6 +142,8 @@ export type FileListOptions = {
   includeDeleted?: boolean
   /** Number = members of that directory; null = loose files only. */
   directory_id?: number | null
+  /** Restrict to rows owned by this API key (or members of its directories). */
+  owner_id?: number
   /** Case-insensitive substring matched against slug, filename or title. */
   query?: string
   limit?: number
@@ -130,6 +157,8 @@ export type FilePage = {
 
 export type DirectoryListOptions = {
   includeDeleted?: boolean
+  /** Restrict to directories owned by this API key. */
+  owner_id?: number
   /** Case-insensitive substring matched against slug or title. */
   query?: string
   limit?: number
@@ -175,12 +204,22 @@ export type Store = {
   listVersions(file_id: number): FileVersionRow[]
   listFiles(options?: FileListOptions): FileWithVersion[]
   listFilesPage(options?: FileListOptions): FilePage
+  createApiKey(input: NewApiKey): ApiKeyRow
+  getApiKey(id: number): ApiKeyRow | null
+  findApiKeyByKey(key: string): ApiKeyRow | null
+  listApiKeys(): ApiKeyRow[]
+  /** Sets revoked_at once; an already-revoked row keeps its original time. */
+  revokeApiKey(id: number, now: string): ApiKeyRow | null
+  touchApiKeyLastUsed(id: number, now: string): void
   createDirectory(directory: NewDirectory): DirectoryRow
   getDirectory(id: number): DirectoryRow | null
   getDirectoryBySlug(slug: string): DirectoryRow | null
   findDirectoryByViewKey(view_key: string): DirectoryRow | null
   findDirectoryByEditKey(edit_key: string): DirectoryRow | null
-  listDirectories(options?: { includeDeleted?: boolean }): DirectoryRow[]
+  listDirectories(options?: {
+    includeDeleted?: boolean
+    owner_id?: number
+  }): DirectoryRow[]
   listDirectoriesPage(options?: DirectoryListOptions): DirectoryPage
   updateDirectoryTitle(directory_id: number, title: string, now: string): boolean
   rotateDirectoryViewKey(
@@ -255,6 +294,7 @@ function fileFromRow(row: Row): FileRow {
       row.current_version === null || row.current_version === undefined
         ? null
         : Number(row.current_version),
+    owner_id: numberOrNull(row.owner_id),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     deleted_at: text(row.deleted_at),
@@ -268,9 +308,22 @@ function directoryFromRow(row: Row): DirectoryRow {
     title: String(row.title),
     view_key: String(row.view_key),
     edit_key: String(row.edit_key),
+    owner_id: numberOrNull(row.owner_id),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     deleted_at: text(row.deleted_at),
+  }
+}
+
+function apiKeyFromRow(row: Row): ApiKeyRow {
+  return {
+    id: Number(row.id),
+    name: String(row.name),
+    key: String(row.key),
+    created_at: String(row.created_at),
+    expires_at: text(row.expires_at),
+    revoked_at: text(row.revoked_at),
+    last_used_at: text(row.last_used_at),
   }
 }
 
@@ -411,8 +464,8 @@ export async function openStore(options: StoreOptions): Promise<Store> {
         .prepare(
           /* sql */ `INSERT INTO file (
              slug, directory_id, view_key, edit_key, view_expires_at,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+             owner_id, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           file.slug,
@@ -420,6 +473,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
           file.view_key,
           file.edit_key,
           file.view_expires_at ?? null,
+          file.owner_id ?? null,
           file.now,
           file.now,
         )
@@ -471,14 +525,15 @@ export async function openStore(options: StoreOptions): Promise<Store> {
         let directoryResult = db
           .prepare(
             /* sql */ `INSERT INTO directory (
-               slug, title, view_key, edit_key, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?)`,
+               slug, title, view_key, edit_key, owner_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             input.directory.slug,
             input.directory.title,
             input.directory.view_key,
             input.directory.edit_key,
+            input.directory.owner_id ?? null,
             input.directory.now,
             input.directory.now,
           )
@@ -490,8 +545,8 @@ export async function openStore(options: StoreOptions): Promise<Store> {
           .prepare(
             /* sql */ `INSERT INTO file (
                slug, directory_id, view_key, edit_key, view_expires_at,
-               created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+               owner_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           )
           .run(
             item.file.slug,
@@ -499,6 +554,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
             item.file.view_key,
             item.file.edit_key,
             item.file.view_expires_at ?? null,
+            item.file.owner_id ?? null,
             item.file.now,
             item.file.now,
           )
@@ -719,6 +775,10 @@ export async function openStore(options: StoreOptions): Promise<Store> {
         params.push(listOptions.directory_id)
       }
     }
+    if (listOptions.owner_id !== undefined) {
+      clauses.push('(f.owner_id = ? OR d.owner_id = ?)')
+      params.push(listOptions.owner_id, listOptions.owner_id)
+    }
     let query = (listOptions.query ?? '').trim()
     if (query) {
       clauses.push(
@@ -733,7 +793,8 @@ export async function openStore(options: StoreOptions): Promise<Store> {
       LEFT JOIN file_version v
         ON v.file_id = f.id
         AND v.version = f.current_version
-        AND v.deleted_at IS NULL`
+        AND v.deleted_at IS NULL
+      LEFT JOIN directory d ON d.id = f.directory_id`
 
     let countRow = db
       .prepare(/* sql */ `SELECT COUNT(*) AS total ${from} ${where}`)
@@ -805,18 +866,74 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     return listFilesPage(listOptions).files
   }
 
+  function createApiKey(input: NewApiKey): ApiKeyRow {
+    let result = db
+      .prepare(
+        /* sql */ `INSERT INTO api_key (
+           name, key, created_at, expires_at
+         ) VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        input.name,
+        input.key,
+        input.now,
+        input.expires_at ?? null,
+      )
+    let created = getApiKey(Number(result.lastInsertRowid))
+    if (!created) throw new Error('api key vanished after insert')
+    return created
+  }
+
+  function getApiKey(id: number): ApiKeyRow | null {
+    let row = db.prepare('SELECT * FROM api_key WHERE id = ?').get(id) as
+      | Row
+      | undefined
+    return row ? apiKeyFromRow(row) : null
+  }
+
+  function findApiKeyByKey(key: string): ApiKeyRow | null {
+    let row = db
+      .prepare('SELECT * FROM api_key WHERE key = ?')
+      .get(key) as Row | undefined
+    return row ? apiKeyFromRow(row) : null
+  }
+
+  function listApiKeys(): ApiKeyRow[] {
+    let rows = db
+      .prepare(
+        /* sql */ `SELECT * FROM api_key ORDER BY created_at DESC, id DESC`,
+      )
+      .all() as Row[]
+    return rows.map(apiKeyFromRow)
+  }
+
+  function revokeApiKey(id: number, now: string): ApiKeyRow | null {
+    db.prepare(
+      /* sql */ `UPDATE api_key SET revoked_at = ?
+         WHERE id = ? AND revoked_at IS NULL`,
+    ).run(now, id)
+    return getApiKey(id)
+  }
+
+  function touchApiKeyLastUsed(id: number, now: string): void {
+    db.prepare(
+      /* sql */ `UPDATE api_key SET last_used_at = ? WHERE id = ?`,
+    ).run(now, id)
+  }
+
   function createDirectory(directory: NewDirectory): DirectoryRow {
     let result = db
       .prepare(
         /* sql */ `INSERT INTO directory (
-           slug, title, view_key, edit_key, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?)`,
+           slug, title, view_key, edit_key, owner_id, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         directory.slug,
         directory.title,
         directory.view_key,
         directory.edit_key,
+        directory.owner_id ?? null,
         directory.now,
         directory.now,
       )
@@ -858,14 +975,21 @@ export async function openStore(options: StoreOptions): Promise<Store> {
   }
 
   function listDirectories(
-    listOptions: { includeDeleted?: boolean } = {},
+    listOptions: { includeDeleted?: boolean; owner_id?: number } = {},
   ): DirectoryRow[] {
-    let where = listOptions.includeDeleted ? '' : 'WHERE deleted_at IS NULL'
+    let clauses: string[] = []
+    let params: number[] = []
+    if (!listOptions.includeDeleted) clauses.push('deleted_at IS NULL')
+    if (listOptions.owner_id !== undefined) {
+      clauses.push('owner_id = ?')
+      params.push(listOptions.owner_id)
+    }
+    let where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
     let rows = db
       .prepare(
         /* sql */ `SELECT * FROM directory ${where} ORDER BY updated_at DESC, id`,
       )
-      .all() as Row[]
+      .all(...params) as Row[]
     return rows.map(directoryFromRow)
   }
 
@@ -875,6 +999,10 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     let clauses: string[] = []
     let params: (number | string | null)[] = []
     if (!listOptions.includeDeleted) clauses.push('deleted_at IS NULL')
+    if (listOptions.owner_id !== undefined) {
+      clauses.push('owner_id = ?')
+      params.push(listOptions.owner_id)
+    }
     let query = (listOptions.query ?? '').trim()
     if (query) {
       clauses.push(
@@ -979,6 +1107,12 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     listVersions,
     listFiles,
     listFilesPage,
+    createApiKey,
+    getApiKey,
+    findApiKeyByKey,
+    listApiKeys,
+    revokeApiKey,
+    touchApiKeyLastUsed,
     createDirectory,
     getDirectory,
     getDirectoryBySlug,

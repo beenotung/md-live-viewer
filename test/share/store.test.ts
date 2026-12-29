@@ -410,3 +410,199 @@ test('directory slugs and keys are unique', async () => {
     store.close()
   }
 })
+
+test('api keys are created, listed, found and revoked idempotently', async () => {
+  let store = await openStore({ dbFile: ':memory:' })
+  let now = '2026-12-06T00:00:00.000Z'
+  try {
+    let alice = store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_key_1234567890',
+      expires_at: '2027-01-01T00:00:00.000Z',
+      now,
+    })
+    let bob = store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_key_1234567890',
+      now,
+    })
+    assert.equal(alice.name, 'alice')
+    assert.equal(alice.expires_at, '2027-01-01T00:00:00.000Z')
+    assert.equal(alice.revoked_at, null)
+    assert.equal(alice.last_used_at, null)
+    assert.equal(bob.expires_at, null)
+
+    assert.deepEqual(
+      store.listApiKeys().map(item => item.name),
+      ['bob', 'alice'],
+    )
+    assert.equal(store.findApiKeyByKey(alice.key)?.id, alice.id)
+    assert.equal(store.getApiKey(alice.id)?.name, 'alice')
+    assert.equal(store.findApiKeyByKey('a_missing'), null)
+    assert.equal(store.getApiKey(999), null)
+
+    store.touchApiKeyLastUsed(alice.id, '2026-12-06T01:00:00.000Z')
+    assert.equal(
+      store.getApiKey(alice.id)?.last_used_at,
+      '2026-12-06T01:00:00.000Z',
+    )
+
+    let revoked = store.revokeApiKey(alice.id, '2026-12-06T02:00:00.000Z')
+    assert.equal(revoked?.revoked_at, '2026-12-06T02:00:00.000Z')
+    let again = store.revokeApiKey(alice.id, '2026-12-06T03:00:00.000Z')
+    assert.equal(again?.revoked_at, '2026-12-06T02:00:00.000Z')
+    assert.equal(store.revokeApiKey(999, now), null)
+
+    assert.throws(() =>
+      store.createApiKey({
+        name: 'duplicate',
+        key: alice.key,
+        now,
+      }),
+    )
+  } finally {
+    store.close()
+  }
+})
+
+test('file and directory listings scope to one api key owner', async () => {
+  let store = await openStore({ dbFile: ':memory:' })
+  let now = '2026-12-06T00:00:00.000Z'
+  let version = (filename: string, title = filename) => ({
+    filename,
+    size: 1,
+    title,
+    mime_type: 'text/markdown',
+    now,
+  })
+  try {
+    let alice = store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_scope_1234567890',
+      now,
+    })
+    let bob = store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_scope_1234567890',
+      now,
+    })
+
+    let aliceDir = store.createDirectory({
+      slug: 'alice-dir',
+      title: 'Alice Dir',
+      view_key: 'v_alice_dir',
+      edit_key: 'e_alice_dir',
+      owner_id: alice.id,
+      now,
+    })
+    store.createDirectory({
+      slug: 'bob-dir',
+      title: 'Bob Dir',
+      view_key: 'v_bob_dir',
+      edit_key: 'e_bob_dir',
+      owner_id: bob.id,
+      now,
+    })
+    store.createDirectory({
+      slug: 'master-dir',
+      title: 'Master Dir',
+      view_key: 'v_master_dir',
+      edit_key: 'e_master_dir',
+      now,
+    })
+
+    let aliceFile = store.createFileWithVersion(
+      {
+        slug: 'alice-file',
+        view_key: 'v_alice_file',
+        edit_key: 'e_alice_file',
+        owner_id: alice.id,
+        now,
+      },
+      version('alice.md', 'Alice Doc'),
+    )
+    store.createFileWithVersion(
+      {
+        slug: 'bob-file',
+        view_key: 'v_bob_file',
+        edit_key: 'e_bob_file',
+        owner_id: bob.id,
+        now,
+      },
+      version('bob.md', 'Bob Doc'),
+    )
+    store.createFileWithVersion(
+      {
+        slug: 'master-file',
+        view_key: 'v_master_file',
+        edit_key: 'e_master_file',
+        now,
+      },
+      version('master.md', 'Master Doc'),
+    )
+    // A member in Alice's directory uploaded by the master has no owner_id of
+    // its own, but still belongs to Alice's directory.
+    store.createFileWithVersion(
+      {
+        slug: 'member-by-master',
+        directory_id: aliceDir.id,
+        view_key: null,
+        edit_key: null,
+        now,
+      },
+      version('member.md', 'Member Doc'),
+    )
+
+    assert.equal(aliceFile.file.owner_id, alice.id)
+    assert.equal(store.getFile(aliceFile.file.id)?.owner_id, alice.id)
+
+    let alicePage = store.listFilesPage({ owner_id: alice.id })
+    assert.equal(alicePage.total, 2)
+    assert.deepEqual(
+      alicePage.files.map(item => item.file.slug).sort(),
+      ['alice-file', 'member-by-master'],
+    )
+
+    let filtered = store.listFilesPage({
+      owner_id: alice.id,
+      query: 'alice',
+      limit: 1,
+      offset: 0,
+    })
+    assert.equal(filtered.total, 1)
+    assert.equal(filtered.files[0].file.slug, 'alice-file')
+
+    let byDirectory = store.listFilesPage({
+      owner_id: alice.id,
+      directory_id: aliceDir.id,
+    })
+    assert.equal(byDirectory.total, 1)
+    assert.equal(byDirectory.files[0].file.slug, 'member-by-master')
+
+    let bobInAliceDir = store.listFilesPage({
+      owner_id: bob.id,
+      directory_id: aliceDir.id,
+    })
+    assert.equal(bobInAliceDir.total, 0)
+
+    assert.deepEqual(
+      store.listDirectories({ owner_id: alice.id }).map(item => item.slug),
+      ['alice-dir'],
+    )
+    let dirPage = store.listDirectoriesPage({
+      owner_id: alice.id,
+      query: 'dir',
+      limit: 10,
+    })
+    assert.equal(dirPage.total, 1)
+    assert.equal(dirPage.directories[0].slug, 'alice-dir')
+    assert.equal(dirPage.directories[0].owner_id, alice.id)
+
+    // Master scope is the absence of an owner filter: sees everything,
+    // including owner_id NULL rows.
+    assert.equal(store.listFilesPage().total, 4)
+    assert.equal(store.listDirectoriesPage().total, 3)
+  } finally {
+    store.close()
+  }
+})
