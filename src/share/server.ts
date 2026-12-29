@@ -1062,6 +1062,10 @@ function isAdmin(
   return resolveAdmin(request, secrets, store).ok
 }
 
+function hasAdminCookie(request: http.IncomingMessage): boolean {
+  return Boolean(parseCookies(request.headers.cookie)[ADMIN_COOKIE])
+}
+
 type AdminKeyLogin =
   | { ok: true; key_id: number | null }
   | { ok: false; kind: 'wrong' | 'expired' | 'revoked'; message: string }
@@ -1122,6 +1126,48 @@ function requireMaster(
     return null
   }
   return admin
+}
+
+function apiKeyScope(admin: AdminIdentity): number | undefined {
+  return admin.role === 'api_key' ? admin.key_id : undefined
+}
+
+function adminOwnsFile(
+  store: Store,
+  admin: AdminIdentity,
+  file: FileRow,
+): boolean {
+  if (admin.role === 'master') return true
+  if (file.owner_id === admin.key_id) return true
+  if (file.directory_id === null) return false
+  return store.getDirectory(file.directory_id)?.owner_id === admin.key_id
+}
+
+function adminOwnsDirectory(
+  admin: AdminIdentity,
+  directory: DirectoryRow,
+): boolean {
+  return admin.role === 'master' || directory.owner_id === admin.key_id
+}
+
+function apiKeyJson(row: {
+  id: number
+  name: string
+  key: string
+  created_at: string
+  expires_at: string | null
+  revoked_at: string | null
+  last_used_at: string | null
+}) {
+  return {
+    id: row.id,
+    name: row.name,
+    key: row.key,
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    revoked_at: row.revoked_at,
+    last_used_at: row.last_used_at,
+  }
 }
 
 function isSecure(request: http.IncomingMessage): boolean {
@@ -3704,6 +3750,44 @@ export function createShareServer(
     }
   }
 
+  async function adminFileRows(
+    page: ReturnType<Store['listFilesPage']>,
+    owner_id: number | undefined,
+  ) {
+    let directorySlugs = new Map(
+      store
+        .listDirectories({ includeDeleted: true, owner_id })
+        .map(directory => [directory.id, directory.slug]),
+    )
+    return Promise.all(
+      page.files.map(async item => {
+        let { file, version } = item
+        return {
+          id: file.id,
+          slug: file.slug,
+          directory_id: file.directory_id,
+          directory_slug:
+            file.directory_id === null
+              ? null
+              : (directorySlugs.get(file.directory_id) ?? null),
+          owner_id: file.owner_id,
+          title: version?.title ?? '',
+          filename: version?.filename ?? '',
+          mime_type: version?.mime_type ?? '',
+          viewer: version ? resolveViewer(uploadsDir, version) : 'download',
+          size: version?.size ?? 0,
+          version: version?.version ?? 0,
+          total_size: item.total_size ?? 0,
+          version_count: item.version_count ?? 0,
+          updated_at: version?.updated_at ?? file.updated_at,
+          share_expires_at: file.view_expires_at,
+          view_key: file.view_key,
+          edit_key: file.edit_key,
+        }
+      }),
+    )
+  }
+
   /**
    * The share page for a key holder: a 200 shell carrying OpenGraph tags, so
    * chat/Slack unfurls see the title. The tags are only emitted on the keyed
@@ -4126,11 +4210,96 @@ export function createShareServer(
       return
     }
 
-    if (pathname === '/api/admin/files' && method === 'GET') {
-      if (!isAdmin(request, secrets, store)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+    if (pathname === '/api/admin/api-keys' && method === 'GET') {
+      if (!requireMaster(request, response, secrets, store)) return
+      sendJson(response, 200, {
+        api_keys: store.listApiKeys().map(apiKeyJson),
+      })
+      return
+    }
+
+    if (pathname === '/api/admin/api-keys' && method === 'POST') {
+      if (!requireMaster(request, response, secrets, store)) return
+      let body: string
+      try {
+        body = await readBody(request)
+      } catch {
+        sendJson(response, 413, { error: 'Request too large' })
         return
       }
+      let input: { name?: unknown; expires_at?: unknown }
+      try {
+        input = JSON.parse(body) as typeof input
+      } catch {
+        sendJson(response, 400, { error: 'Expected a JSON body' })
+        return
+      }
+      let name = String(input?.name ?? '').trim().slice(0, 200)
+      if (!name) {
+        sendJson(response, 400, { error: 'Name is required' })
+        return
+      }
+      let expires_at: string | null = null
+      if (
+        input?.expires_at !== undefined &&
+        input?.expires_at !== null &&
+        input?.expires_at !== ''
+      ) {
+        if (typeof input.expires_at !== 'string') {
+          sendJson(response, 400, { error: 'Invalid expires_at' })
+          return
+        }
+        let date = new Date(input.expires_at)
+        if (Number.isNaN(date.getTime())) {
+          sendJson(response, 400, { error: 'Invalid expires_at' })
+          return
+        }
+        expires_at = date.toISOString()
+      }
+      try {
+        let created = store.createApiKey({
+          name,
+          key: randomKey('a_'),
+          expires_at,
+          now: new Date().toISOString(),
+        })
+        sendJson(response, 201, { api_key: apiKeyJson(created) })
+      } catch (error) {
+        let message = (error as Error).message
+        if (/UNIQUE constraint failed/i.test(message)) {
+          sendJson(response, 409, { error: 'Key already in use' })
+          return
+        }
+        sendJson(response, 500, { error: message })
+      }
+      return
+    }
+
+    let revokeApiKeyRoute = /^\/api\/admin\/api-keys\/(\d+)\/revoke$/.exec(
+      pathname,
+    )
+    if (revokeApiKeyRoute) {
+      if (method !== 'POST') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      if (!requireMaster(request, response, secrets, store)) return
+      let updated = store.revokeApiKey(
+        Number(revokeApiKeyRoute[1]),
+        new Date().toISOString(),
+      )
+      if (!updated) {
+        sendJson(response, 404, { error: 'API key not found' })
+        return
+      }
+      sendJson(response, 200, { api_key: apiKeyJson(updated) })
+      return
+    }
+
+    if (pathname === '/api/admin/files' && method === 'GET') {
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
       let directory_id: number | null | undefined
       let filter = url.searchParams.get('directory_id')
       if (filter !== null) {
@@ -4172,52 +4341,22 @@ export function createShareServer(
         }
       }
 
-      let directorySlugs = new Map(
-        store
-          .listDirectories({ includeDeleted: true })
-          .map(directory => [directory.id, directory.slug]),
-      )
       let page = store.listFilesPage({
         directory_id,
+        owner_id,
         query: url.searchParams.get('q') ?? '',
         limit,
         offset,
       })
-      let files = await Promise.all(
-        page.files.map(async item => {
-          let { file, version } = item
-          return {
-            id: file.id,
-            slug: file.slug,
-            directory_id: file.directory_id,
-            directory_slug:
-              file.directory_id === null
-                ? null
-                : (directorySlugs.get(file.directory_id) ?? null),
-            title: version?.title ?? '',
-            filename: version?.filename ?? '',
-            mime_type: version?.mime_type ?? '',
-            viewer: version ? resolveViewer(uploadsDir, version) : 'download',
-            size: version?.size ?? 0,
-            version: version?.version ?? 0,
-            total_size: item.total_size ?? 0,
-            version_count: item.version_count ?? 0,
-            updated_at: version?.updated_at ?? file.updated_at,
-            share_expires_at: file.view_expires_at,
-            view_key: file.view_key,
-            edit_key: file.edit_key,
-          }
-        }),
-      )
+      let files = await adminFileRows(page, owner_id)
       sendJson(response, 200, { files, total: page.total, limit, offset })
       return
     }
 
     if (pathname === '/api/admin/files' && method === 'POST') {
-      if (!isAdmin(request, secrets, store)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
 
       let suppliedView = decodeHeader(request.headers['x-view-key']).trim()
       let suppliedEdit = decodeHeader(request.headers['x-edit-key']).trim()
@@ -4226,7 +4365,11 @@ export function createShareServer(
       let directory: DirectoryRow | null = null
       if (suppliedDirectory) {
         directory = store.getDirectoryBySlug(suppliedDirectory)
-        if (!directory || directory.deleted_at) {
+        if (
+          !directory ||
+          directory.deleted_at ||
+          (admin.role === 'api_key' && directory.owner_id !== admin.key_id)
+        ) {
           sendJson(response, 404, { error: 'Directory not found' })
           return
         }
@@ -4284,6 +4427,7 @@ export function createShareServer(
             directory_id: directory?.id ?? null,
             view_key: view_key,
             edit_key: edit_key,
+            owner_id: owner_id ?? null,
             now,
           },
           { filename, size, title, mime_type: mime, now },
@@ -4349,9 +4493,21 @@ export function createShareServer(
         sendJson(response, 405, { error: 'Method not allowed' })
         return
       }
+      let auth = resolveAdmin(request, secrets, store)
       if (!canEdit(request, secrets, store, id)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+        if (!auth.ok && hasAdminCookie(request)) {
+          sendJson(response, auth.status, { error: auth.message })
+        } else {
+          sendJson(response, 401, { error: 'Unauthorized' })
+        }
         return
+      }
+      if (auth.ok && auth.admin.role === 'api_key') {
+        let file = store.getFile(id)
+        if (!file || !adminOwnsFile(store, auth.admin, file)) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
       }
       if (!store.restoreVersion(id, version_number, new Date().toISOString())) {
         sendJson(response, 404, { error: 'Version not found or not deleted' })
@@ -4369,6 +4525,8 @@ export function createShareServer(
       let id = Number(adminFile[1])
       let action = adminFile[2]
       let version_number = adminFile[3] ? Number(adminFile[3]) : null
+      let auth = resolveAdmin(request, secrets, store)
+      let admin = auth.ok ? auth.admin : null
       // Writes are for the edit key too; destructive admin ops stay admin-only.
       let byEditKey =
         action === 'rotate-edit' ||
@@ -4383,10 +4541,21 @@ export function createShareServer(
         ? canEdit(request, secrets, store, id)
         : action === 'versions'
           ? isViewer(request, secrets, store, id)
-          : isAdmin(request, secrets, store)
+          : admin !== null
       if (!allowed) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+        if (!auth.ok && hasAdminCookie(request)) {
+          sendJson(response, auth.status, { error: auth.message })
+        } else {
+          sendJson(response, 401, { error: 'Unauthorized' })
+        }
         return
+      }
+      if (admin?.role === 'api_key') {
+        let file = store.getFile(id)
+        if (!file || !adminOwnsFile(store, admin, file)) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
       }
       if (method === 'GET' && action === 'keys') {
         let file = store.getFile(id)
@@ -4669,10 +4838,9 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories' && method === 'GET') {
-      if (!isAdmin(request, secrets, store)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
       let limit = DEFAULT_ADMIN_PAGE_SIZE
       let rawLimit = url.searchParams.get('limit')
       if (rawLimit !== null && rawLimit !== '') {
@@ -4703,6 +4871,7 @@ export function createShareServer(
       }
 
       let page = store.listDirectoriesPage({
+        owner_id,
         query: url.searchParams.get('q') ?? '',
         limit,
         offset,
@@ -4711,6 +4880,7 @@ export function createShareServer(
         id: directory.id,
         slug: directory.slug,
         title: directory.title,
+        owner_id: directory.owner_id,
         url: `/d/${directory.slug}`,
         share_url: `/d/${directory.slug}?key=${encodeURIComponent(directory.view_key)}`,
         view_key: directory.view_key,
@@ -4728,10 +4898,9 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories' && method === 'POST') {
-      if (!isAdmin(request, secrets, store)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
       let body: string
       try {
         body = await readBody(request)
@@ -4807,12 +4976,14 @@ export function createShareServer(
           title,
           view_key,
           edit_key,
+          owner_id: owner_id ?? null,
           now: new Date().toISOString(),
         })
         sendJson(response, 201, {
           id: created.id,
           slug: created.slug,
           title: created.title,
+          owner_id: created.owner_id,
           url: `/d/${created.slug}`,
           share_url: `/d/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
           view_key: created.view_key,
@@ -4831,6 +5002,9 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories/import' && method === 'POST') {
+      let adminAuth = resolveAdmin(request, secrets, store)
+      let admin = adminAuth.ok ? adminAuth.admin : null
+      let owner_id = admin ? (apiKeyScope(admin) ?? null) : null
       let suppliedDirectory = decodeHeader(request.headers['x-directory']).trim()
       let suppliedName = decodeHeader(request.headers['x-name']).trim()
       if (suppliedDirectory && suppliedName) {
@@ -4848,18 +5022,26 @@ export function createShareServer(
       let existingDirectory: DirectoryRow | null = null
       if (suppliedDirectory) {
         let found = store.getDirectoryBySlug(suppliedDirectory)
-        if (!found || found.deleted_at) {
+        if (
+          !found ||
+          found.deleted_at ||
+          (admin?.role === 'api_key' && !adminOwnsDirectory(admin, found))
+        ) {
           sendJson(response, 404, { error: 'Directory not found' })
           return
         }
         if (!canEditDirectory(request, secrets, store, found.id)) {
-          sendJson(response, 401, { error: 'Unauthorized' })
+          if (!adminAuth.ok && hasAdminCookie(request)) {
+            sendJson(response, adminAuth.status, { error: adminAuth.message })
+          } else {
+            sendJson(response, 401, { error: 'Unauthorized' })
+          }
           return
         }
         existingDirectory = found
       } else {
-        if (!isAdmin(request, secrets, store)) {
-          sendJson(response, 401, { error: 'Unauthorized' })
+        if (!adminAuth.ok) {
+          sendJson(response, adminAuth.status, { error: adminAuth.message })
           return
         }
         let inferred = inferDirectorySlug(suppliedName)
@@ -4964,6 +5146,7 @@ export function createShareServer(
             title: suppliedName.slice(0, 200),
             view_key: randomKey(VIEW_KEY_PREFIX),
             edit_key: randomKey(EDIT_KEY_PREFIX),
+            owner_id,
             now,
           }
         }
@@ -4997,6 +5180,7 @@ export function createShareServer(
                 directory_id: existingDirectory?.id ?? null,
                 view_key: null,
                 edit_key: null,
+                owner_id,
                 now,
               },
               version: {
@@ -5043,6 +5227,7 @@ export function createShareServer(
             id: directoryRow.id,
             slug: directoryRow.slug,
             title: directoryRow.title,
+            owner_id: directoryRow.owner_id,
             url: `/d/${directoryRow.slug}`,
             share_url: `/d/${directoryRow.slug}?key=${encodeURIComponent(directoryRow.view_key)}`,
             view_key: directoryRow.view_key,
@@ -5064,6 +5249,65 @@ export function createShareServer(
       return
     }
 
+    let adminDirectoryFiles =
+      /^\/api\/admin\/directories\/(\d+)\/files$/.exec(pathname)
+    if (adminDirectoryFiles) {
+      if (method !== 'GET') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let id = Number(adminDirectoryFiles[1])
+      let directory = store.getDirectory(id)
+      if (
+        !directory ||
+        directory.deleted_at ||
+        !adminOwnsDirectory(admin, directory)
+      ) {
+        sendJson(response, 404, { error: 'Directory not found' })
+        return
+      }
+      let limit = DEFAULT_ADMIN_PAGE_SIZE
+      let rawLimit = url.searchParams.get('limit')
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Number(rawLimit)
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Math.min(limit, MAX_ADMIN_PAGE_SIZE)
+      }
+      let offset = 0
+      let rawOffset = url.searchParams.get('offset')
+      if (rawOffset !== null && rawOffset !== '') {
+        if (!/^\d+$/.test(rawOffset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+        offset = Number(rawOffset)
+        if (!Number.isSafeInteger(offset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+      }
+      let owner_id = apiKeyScope(admin)
+      let page = store.listFilesPage({
+        directory_id: id,
+        owner_id,
+        query: url.searchParams.get('q') ?? '',
+        limit,
+        offset,
+      })
+      let files = await adminFileRows(page, owner_id)
+      sendJson(response, 200, { files, total: page.total, limit, offset })
+      return
+    }
+
     let adminDirectory =
       /^\/api\/admin\/directories\/(\d+)(?:\/(keys|rotate-view|rotate-edit))?$/.exec(
         pathname,
@@ -5071,9 +5315,21 @@ export function createShareServer(
     if (adminDirectory) {
       let id = Number(adminDirectory[1])
       let action = adminDirectory[2]
+      let auth = resolveAdmin(request, secrets, store)
       if (!canEditDirectory(request, secrets, store, id)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+        if (!auth.ok && hasAdminCookie(request)) {
+          sendJson(response, auth.status, { error: auth.message })
+        } else {
+          sendJson(response, 401, { error: 'Unauthorized' })
+        }
         return
+      }
+      if (auth.ok && auth.admin.role === 'api_key') {
+        let directory = store.getDirectory(id)
+        if (!directory || !adminOwnsDirectory(auth.admin, directory)) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
       }
       if (method === 'GET' && action === 'keys') {
         let directory = store.getDirectory(id)
@@ -5266,10 +5522,30 @@ export function createShareServer(
         /^\/admin\/directories\/\d+$/.test(pathname)) &&
       method === 'GET'
     ) {
-      if (!isAdmin(request, secrets, store)) {
+      let auth = resolveAdmin(request, secrets, store)
+      if (!auth.ok) {
         response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' })
         response.end()
         return
+      }
+      let directoryPage = /^\/admin\/directories\/(\d+)$/.exec(pathname)
+      if (directoryPage && auth.admin.role === 'api_key') {
+        let directory = store.getDirectory(Number(directoryPage[1]))
+        if (
+          !directory ||
+          directory.deleted_at ||
+          !adminOwnsDirectory(auth.admin, directory)
+        ) {
+          sendHtml(
+            response,
+            404,
+            adminPage(
+              options.brand,
+              '<main><div class="card"><h1>Directory not found</h1></div></main>',
+            ),
+          )
+          return
+        }
       }
       sendHtml(response, 200, adminAppHtml(options.brand))
       return
