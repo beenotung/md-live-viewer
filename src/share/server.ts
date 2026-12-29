@@ -1006,13 +1006,122 @@ function verifyValue(
   }
 }
 
+export type AdminIdentity =
+  | { role: 'master'; key_id: null }
+  | { role: 'api_key'; key_id: number; name: string }
+
+type AdminAuthResult =
+  | { ok: true; admin: AdminIdentity }
+  | { ok: false; status: number; message: string }
+
+/**
+ * Resolve the admin session cookie to the master key or a live API key. An
+ * API-key session is re-checked against the database on every request, so
+ * revoking or expiring the key ends sessions already handed out.
+ */
+function resolveAdmin(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+): AdminAuthResult {
+  let cookies = parseCookies(request.headers.cookie)
+  let payload = verifyValue(cookies[ADMIN_COOKIE], secrets.cookieSecret)
+  if (!payload || payload.role !== 'admin') {
+    return { ok: false, status: 401, message: 'Unauthorized' }
+  }
+  if (payload.key_id === undefined || payload.key_id === null) {
+    return { ok: true, admin: { role: 'master', key_id: null } }
+  }
+  let key_id = Number(payload.key_id)
+  if (!Number.isInteger(key_id) || key_id < 1) {
+    return { ok: false, status: 401, message: 'Unauthorized' }
+  }
+  let row = store.getApiKey(key_id)
+  if (!row) {
+    return { ok: false, status: 401, message: 'Unauthorized' }
+  }
+  let now = new Date().toISOString()
+  if (row.revoked_at) {
+    return { ok: false, status: 401, message: 'This API key was revoked' }
+  }
+  if (row.expires_at && row.expires_at <= now) {
+    return { ok: false, status: 401, message: 'This API key has expired' }
+  }
+  store.touchApiKeyLastUsed(key_id, now)
+  return {
+    ok: true,
+    admin: { role: 'api_key', key_id, name: row.name },
+  }
+}
+
 function isAdmin(
   request: http.IncomingMessage,
   secrets: ShareSecrets,
+  store: Store,
 ): boolean {
-  let cookies = parseCookies(request.headers.cookie)
-  let payload = verifyValue(cookies[ADMIN_COOKIE], secrets.cookieSecret)
-  return payload?.role === 'admin'
+  return resolveAdmin(request, secrets, store).ok
+}
+
+type AdminKeyLogin =
+  | { ok: true; key_id: number | null }
+  | { ok: false; kind: 'wrong' | 'expired' | 'revoked'; message: string }
+
+/** Resolve a key typed at login: the master key or an active API key. */
+function checkAdminKey(
+  store: Store,
+  secrets: ShareSecrets,
+  key: string,
+  now: string,
+): AdminKeyLogin {
+  let given = Buffer.from(key)
+  let expected = Buffer.from(secrets.adminKey)
+  if (given.length === expected.length && timingSafeEqual(given, expected)) {
+    return { ok: true, key_id: null }
+  }
+  if (!key) {
+    return { ok: false, kind: 'wrong', message: 'Wrong admin key' }
+  }
+  let row = store.findApiKeyByKey(key)
+  if (!row) {
+    return { ok: false, kind: 'wrong', message: 'Wrong admin key' }
+  }
+  if (row.revoked_at) {
+    return { ok: false, kind: 'revoked', message: 'This API key was revoked' }
+  }
+  if (row.expires_at && row.expires_at <= now) {
+    return { ok: false, kind: 'expired', message: 'This API key has expired' }
+  }
+  store.touchApiKeyLastUsed(row.id, now)
+  return { ok: true, key_id: row.id }
+}
+
+function requireAdmin(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  secrets: ShareSecrets,
+  store: Store,
+): AdminIdentity | null {
+  let auth = resolveAdmin(request, secrets, store)
+  if (!auth.ok) {
+    sendJson(response, auth.status, { error: auth.message })
+    return null
+  }
+  return auth.admin
+}
+
+function requireMaster(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  secrets: ShareSecrets,
+  store: Store,
+): AdminIdentity | null {
+  let admin = requireAdmin(request, response, secrets, store)
+  if (!admin) return null
+  if (admin.role !== 'master') {
+    sendJson(response, 403, { error: 'Master key required' })
+    return null
+  }
+  return admin
 }
 
 function isSecure(request: http.IncomingMessage): boolean {
@@ -3110,12 +3219,16 @@ function sendHtml(
   response.end(body)
 }
 
-function adminCookie(secrets: ShareSecrets, secure: boolean): string {
+function adminCookie(
+  secrets: ShareSecrets,
+  secure: boolean,
+  key_id?: number,
+): string {
   let maxAge = ADMIN_DAYS * 24 * 60 * 60
-  let value = signValue(
-    { role: 'admin', exp: Date.now() + maxAge * 1000 },
-    secrets.cookieSecret,
-  )
+  let payload: Record<string, unknown> = { role: 'admin' }
+  if (key_id !== undefined) payload.key_id = key_id
+  payload.exp = Date.now() + maxAge * 1000
+  let value = signValue(payload, secrets.cookieSecret)
   return `${ADMIN_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
 }
 
@@ -3171,7 +3284,7 @@ function directoryKeyKind(
   store: Store,
   directory: DirectoryRow,
 ): KeyKind {
-  if (isAdmin(request, secrets)) return 'admin'
+  if (isAdmin(request, secrets, store)) return 'admin'
 
   let cookies = parseCookies(request.headers.cookie)
   let payload = verifyValue(
@@ -3221,12 +3334,12 @@ function keyKindFor(
   file: FileRow,
 ): KeyKind {
   if (file.directory_id !== null) {
-    if (isAdmin(request, secrets)) return 'admin'
+    if (isAdmin(request, secrets, store)) return 'admin'
     let directory = store.getDirectory(file.directory_id)
     if (!directory || directory.deleted_at) return null
     return directoryKeyKind(request, secrets, store, directory)
   }
-  if (isAdmin(request, secrets)) return 'admin'
+  if (isAdmin(request, secrets, store)) return 'admin'
 
   let cookies = parseCookies(request.headers.cookie)
   let payload = verifyValue(
@@ -3270,7 +3383,7 @@ function isViewer(
   store: Store,
   file_id: number,
 ): boolean {
-  if (isAdmin(request, secrets)) return true
+  if (isAdmin(request, secrets, store)) return true
 
   let file = store.getFile(file_id)
   if (!file) return false
@@ -3454,6 +3567,48 @@ function loadOrCreateSecret(
     mode: 0o600,
   })
   return { value, created: true }
+}
+
+function readSecret(file: string): string | null {
+  try {
+    let value = fs.readFileSync(file, 'utf8').trim()
+    return value || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Load `<data>/master-key`, creating it on first run. A data directory from
+ * before the rename has `admin-key` instead: adopt it by renaming it to
+ * `master-key` so the key value (and every existing link/session) keeps
+ * working. When both files exist, the new `master-key` wins.
+ */
+export function loadOrCreateMasterKey(dataDir: string): {
+  value: string
+  created: boolean
+  legacyRenamed: boolean
+} {
+  let masterKeyFile = path.join(dataDir, 'master-key')
+  let legacyKeyFile = path.join(dataDir, 'admin-key')
+  let existing = readSecret(masterKeyFile)
+  if (existing) {
+    return { value: existing, created: false, legacyRenamed: false }
+  }
+  let legacy = readSecret(legacyKeyFile)
+  if (legacy) {
+    fs.mkdirSync(dataDir, { recursive: true })
+    if (fs.existsSync(masterKeyFile)) fs.rmSync(masterKeyFile, { force: true })
+    fs.renameSync(legacyKeyFile, masterKeyFile)
+    try {
+      fs.chmodSync(masterKeyFile, 0o600)
+    } catch {
+      // best effort: the legacy file keeps its own mode if chmod is denied
+    }
+    return { value: legacy, created: false, legacyRenamed: true }
+  }
+  let secret = loadOrCreateSecret(masterKeyFile, { bytes: 24, prefix: 'a_' })
+  return { value: secret.value, created: secret.created, legacyRenamed: false }
 }
 
 export function createShareServer(
@@ -3890,21 +4045,26 @@ export function createShareServer(
       }
       let key = new URLSearchParams(body).get('key')?.trim() ?? ''
 
-      // The admin key works here too: it buys a session, not a file cookie, so
-      // the master key never has to travel in a URL.
-      let given = Buffer.from(key)
-      let expected = Buffer.from(secrets.adminKey)
-      if (
-        given.length === expected.length &&
-        timingSafeEqual(given, expected)
-      ) {
+      // An admin key (master or API) works here too: it buys a session, not a
+      // file cookie, so the key never has to travel in a URL.
+      let login = checkAdminKey(store, secrets, key, new Date().toISOString())
+      if (login.ok) {
         clearFailures('view-key', request)
         response.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
-          'Set-Cookie': adminCookie(secrets, isSecure(request)),
+          'Set-Cookie': adminCookie(
+            secrets,
+            isSecure(request),
+            login.key_id ?? undefined,
+          ),
         })
         response.end(JSON.stringify({ ok: true, admin: true }))
+        return
+      }
+      if (login.kind !== 'wrong') {
+        recordFailure('view-key', request)
+        sendJson(response, 401, { error: login.message })
         return
       }
 
@@ -3961,16 +4121,13 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/key' && method === 'GET') {
-      if (!isAdmin(request, secrets)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      if (!requireMaster(request, response, secrets, store)) return
       sendJson(response, 200, { key: secrets.adminKey })
       return
     }
 
     if (pathname === '/api/admin/files' && method === 'GET') {
-      if (!isAdmin(request, secrets)) {
+      if (!isAdmin(request, secrets, store)) {
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
@@ -4057,7 +4214,7 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/files' && method === 'POST') {
-      if (!isAdmin(request, secrets)) {
+      if (!isAdmin(request, secrets, store)) {
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
@@ -4226,7 +4383,7 @@ export function createShareServer(
         ? canEdit(request, secrets, store, id)
         : action === 'versions'
           ? isViewer(request, secrets, store, id)
-          : isAdmin(request, secrets)
+          : isAdmin(request, secrets, store)
       if (!allowed) {
         sendJson(response, 401, { error: 'Unauthorized' })
         return
@@ -4512,7 +4669,7 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories' && method === 'GET') {
-      if (!isAdmin(request, secrets)) {
+      if (!isAdmin(request, secrets, store)) {
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
@@ -4571,7 +4728,7 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories' && method === 'POST') {
-      if (!isAdmin(request, secrets)) {
+      if (!isAdmin(request, secrets, store)) {
         sendJson(response, 401, { error: 'Unauthorized' })
         return
       }
@@ -4701,7 +4858,7 @@ export function createShareServer(
         }
         existingDirectory = found
       } else {
-        if (!isAdmin(request, secrets)) {
+        if (!isAdmin(request, secrets, store)) {
           sendJson(response, 401, { error: 'Unauthorized' })
           return
         }
@@ -5074,19 +5231,20 @@ export function createShareServer(
         return
       }
       let key = new URLSearchParams(body).get('key') ?? ''
-      let given = Buffer.from(key)
-      let expected = Buffer.from(secrets.adminKey)
-      let allowed =
-        given.length === expected.length && timingSafeEqual(given, expected)
-      if (!allowed) {
+      let login = checkAdminKey(store, secrets, key, new Date().toISOString())
+      if (!login.ok) {
         recordFailure('login', request)
-        sendHtml(response, 401, adminLoginHtml(options.brand, 'Wrong admin key'))
+        sendHtml(response, 401, adminLoginHtml(options.brand, login.message))
         return
       }
       clearFailures('login', request)
       response.writeHead(302, {
         Location: '/admin',
-        'Set-Cookie': adminCookie(secrets, isSecure(request)),
+        'Set-Cookie': adminCookie(
+          secrets,
+          isSecure(request),
+          login.key_id ?? undefined,
+        ),
         'Cache-Control': 'no-store',
       })
       response.end()
@@ -5108,7 +5266,7 @@ export function createShareServer(
         /^\/admin\/directories\/\d+$/.test(pathname)) &&
       method === 'GET'
     ) {
-      if (!isAdmin(request, secrets)) {
+      if (!isAdmin(request, secrets, store)) {
         response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' })
         response.end()
         return
@@ -5118,7 +5276,7 @@ export function createShareServer(
     }
 
     if (pathname === '/' && method === 'GET') {
-      if (isAdmin(request, secrets)) {
+      if (isAdmin(request, secrets, store)) {
         response.writeHead(302, { Location: '/admin' })
         response.end()
         return
@@ -5783,13 +5941,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   }
 
   let uploadsDir = path.join(options.dataDir, 'uploads')
-  let adminKeyFile = path.join(options.dataDir, 'admin-key')
+  let masterKeyFile = path.join(options.dataDir, 'master-key')
+  let legacyAdminKeyFile = path.join(options.dataDir, 'admin-key')
   let cookieSecretFile = path.join(options.dataDir, 'cookie-secret')
-  let adminKey = { value: '', created: false }
+  let masterKey = { value: '', created: false, legacyRenamed: false }
   let cookieSecret = { value: '', created: false }
   try {
     fs.mkdirSync(path.join(uploadsDir, '.tmp'), { recursive: true })
-    adminKey = loadOrCreateSecret(adminKeyFile, { bytes: 24, prefix: 'a_' })
+    masterKey = loadOrCreateMasterKey(options.dataDir)
     cookieSecret = loadOrCreateSecret(cookieSecretFile, { bytes: 32 })
   } catch (error) {
     process.stderr.write(
@@ -5814,7 +5973,7 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
 
   let server: http.Server
   let shareSecrets = {
-    adminKey: adminKey.value,
+    adminKey: masterKey.value,
     cookieSecret: cookieSecret.value,
   }
   try {
@@ -5872,9 +6031,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
       version: PACKAGE_VERSION,
     }).join('\n'),
   )
-  if (adminKey.created) {
-    console.log(`admin key: ${adminKey.value}`)
-    console.log(`  (generated ${adminKeyFile}, mode 0600)`)
+  if (masterKey.legacyRenamed) {
+    console.log(
+      `note: renamed legacy ${legacyAdminKeyFile} to ${masterKeyFile}`,
+    )
+  }
+  if (masterKey.created) {
+    console.log(`master key: ${masterKey.value}`)
+    console.log(`  (generated ${masterKeyFile}, mode 0600)`)
   }
 
   let shutdown = () => {
