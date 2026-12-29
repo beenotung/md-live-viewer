@@ -1343,6 +1343,17 @@ function adminPage(brand: string, body: string): string {
   .dir-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
   .dir-create label { margin-bottom: 0; }
   .dir-create button { margin-top: 0; }
+  .header-identity { font-size: .8rem; color: var(--muted); margin-left: .5rem; padding: .1rem .45rem; border: 1px solid var(--border); border-radius: 999px; white-space: nowrap; }
+  .api-key-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
+  .api-key-create label { margin-bottom: 0; }
+  .api-key-create button { margin-top: 0; }
+  .api-key-code { word-break: break-all; }
+  .api-key-code code { font-size: .82rem; }
+  .api-key-state { font-size: .85rem; }
+  .api-key-state[data-state='active'] { color: var(--accent); }
+  .api-key-state[data-state='revoked'] { color: var(--danger); }
+  .api-key-state[data-state='expired'] { color: var(--warning); }
+  .api-keys-muted { margin-top: .25rem; }
   .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
   .upload-target[hidden] { display: none; }
   .upload-target label { margin-bottom: 0; white-space: nowrap; }
@@ -1400,10 +1411,207 @@ function adminLoginHtml(brand: string, error?: string): string {
   )
 }
 
-function adminAppHtml(brand: string): string {
+function adminAppHtml(brand: string, admin: AdminIdentity): string {
+  let isMaster = admin.role === 'master'
+  let identity = admin.role === 'master' ? 'Master key' : admin.name
+  let masterKeyBoxHtml = isMaster
+    ? `<details id="keyBox" class="key-box">
+        <summary>Master key</summary>
+        <div class="key-row">
+          <code id="adminKeyValue">••••••••••••••••</code>
+          <button id="revealKey" type="button" class="button neutral">Reveal</button>
+          <button id="copyKey" type="button" class="button">Copy</button>
+        </div>
+        <p class="muted">Master key: anyone with it can manage every API key and every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
+      </details>`
+    : ''
+  let apiKeysHtml = isMaster
+    ? `<section id="apiKeysSection">
+        <h2>API keys</h2>
+        <p class="muted api-keys-muted">API keys are admin keys scoped to the holder's own files and directories; they cannot manage API keys.</p>
+        <div class="api-key-create">
+          <label>Name <input id="apiKeyName" placeholder="e.g. alice" autocomplete="off"></label>
+          <label>Expires at (optional) <input id="apiKeyExpires" type="datetime-local"></label>
+          <button id="createApiKey" type="button">Create API key</button>
+        </div>
+        <p id="apiKeyError" class="error"></p>
+        <div id="newApiKey" class="key-box" hidden>
+          <div id="newApiKeyLabel" class="muted"></div>
+          <div class="key-row">
+            <code id="newApiKeyValue"></code>
+            <button id="newApiKeyCopy" type="button" class="button">Copy</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Expires</th><th>Last used</th><th>State</th><th>Actions</th></tr></thead>
+            <tbody id="apiKeys"></tbody>
+          </table>
+        </div>
+      </section>`
+    : ''
+  let apiKeysScript = isMaster
+    ? `
+        var apiKeyName = document.querySelector('#apiKeyName')
+        var apiKeyExpires = document.querySelector('#apiKeyExpires')
+        var createApiKeyBtn = document.querySelector('#createApiKey')
+        var apiKeyError = document.querySelector('#apiKeyError')
+        var newApiKey = document.querySelector('#newApiKey')
+        var newApiKeyLabel = document.querySelector('#newApiKeyLabel')
+        var newApiKeyValue = document.querySelector('#newApiKeyValue')
+        var newApiKeyCopy = document.querySelector('#newApiKeyCopy')
+        var apiKeysBody = document.querySelector('#apiKeys')
+        function apiKeyState(item) {
+          if (item.revoked_at) return 'revoked'
+          if (item.expires_at && new Date(item.expires_at).getTime() <= Date.now()) return 'expired'
+          return 'active'
+        }
+        function renderApiKeys(list) {
+          apiKeysBody.replaceChildren()
+          if (!list.length) {
+            var emptyRow = document.createElement('tr')
+            var emptyCell = document.createElement('td')
+            emptyCell.colSpan = 7
+            emptyCell.textContent = 'No API keys yet.'
+            emptyRow.append(emptyCell)
+            apiKeysBody.append(emptyRow)
+            return
+          }
+          for (var index = 0; index < list.length; index++) {
+            var item = list[index]
+            var row = document.createElement('tr')
+            var nameCell = document.createElement('td')
+            nameCell.textContent = item.name
+            row.append(nameCell)
+            var keyCell = document.createElement('td')
+            keyCell.className = 'api-key-code'
+            var keyCode = document.createElement('code')
+            keyCode.textContent = item.key
+            keyCell.append(keyCode, ' ')
+            var copyBtn = document.createElement('button')
+            copyBtn.type = 'button'
+            copyBtn.className = 'button neutral'
+            copyBtn.dataset.copy = item.key
+            copyBtn.textContent = 'Copy'
+            keyCell.append(copyBtn)
+            row.append(keyCell)
+            var createdCell = document.createElement('td')
+            createdCell.textContent = formatTime(item.created_at)
+            row.append(createdCell)
+            var expiresCell = document.createElement('td')
+            expiresCell.textContent = item.expires_at ? formatTime(item.expires_at) : 'Never'
+            row.append(expiresCell)
+            var lastUsedCell = document.createElement('td')
+            lastUsedCell.textContent = item.last_used_at ? formatTime(item.last_used_at) : '-'
+            row.append(lastUsedCell)
+            var state = apiKeyState(item)
+            var stateCell = document.createElement('td')
+            var stateSpan = document.createElement('span')
+            stateSpan.className = 'api-key-state'
+            stateSpan.dataset.state = state
+            stateSpan.textContent = state
+            stateCell.append(stateSpan)
+            row.append(stateCell)
+            var actionsCell = document.createElement('td')
+            actionsCell.className = 'actions'
+            if (state !== 'revoked') {
+              var revokeBtn = document.createElement('button')
+              revokeBtn.type = 'button'
+              revokeBtn.className = 'button danger'
+              revokeBtn.dataset.revoke = String(item.id)
+              revokeBtn.dataset.revokeName = item.name
+              revokeBtn.textContent = 'Revoke'
+              actionsCell.append(revokeBtn)
+            }
+            row.append(actionsCell)
+            apiKeysBody.append(row)
+          }
+        }
+        function loadApiKeys() {
+          return fetch('/api/admin/api-keys')
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (data) {
+              renderApiKeys(data.api_keys || [])
+            })
+            .catch(function (error) {
+              apiKeyError.textContent = 'Could not load API keys: ' + error.message
+            })
+        }
+        createApiKeyBtn.addEventListener('click', function () {
+          var name = apiKeyName.value.trim()
+          if (!name) {
+            apiKeyError.textContent = 'Name is required'
+            return
+          }
+          var payload = { name: name }
+          var expiresValue = apiKeyExpires.value.trim()
+          if (expiresValue) {
+            var expiresDate = new Date(expiresValue)
+            if (isNaN(expiresDate.getTime())) {
+              apiKeyError.textContent = 'Invalid expiry time'
+              return
+            }
+            payload.expires_at = expiresDate.toISOString()
+          }
+          apiKeyError.textContent = ''
+          fetch('/api/admin/api-keys', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (data) {
+              var created = data.api_key
+              apiKeyName.value = ''
+              apiKeyExpires.value = ''
+              newApiKey.hidden = false
+              newApiKeyLabel.textContent =
+                'New API key for ' + created.name + ' (copy it now or from the list below):'
+              newApiKeyValue.textContent = created.key
+              newApiKeyCopy.dataset.copy = created.key
+              loadApiKeys()
+            })
+            .catch(function (error) {
+              apiKeyError.textContent = error.message
+            })
+        })
+        apiKeysBody.addEventListener('click', function (event) {
+          var button = event.target.closest('[data-revoke]')
+          if (!button) return
+          var id = button.dataset.revoke
+          var name = button.dataset.revokeName || ''
+          if (!confirm('Revoke API key "' + name + '"? Anyone using it will be signed out.')) return
+          apiKeyError.textContent = ''
+          fetch('/api/admin/api-keys/' + id + '/revoke', { method: 'POST' })
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function () {
+              loadApiKeys()
+            })
+            .catch(function (error) {
+              apiKeyError.textContent = error.message
+            })
+        })
+        loadApiKeys()
+      `
+    : ''
   return adminPage(
     brand,
-    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerDirectory" class="header-directory" hidden></span></div>
+    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerIdentity" class="header-identity" data-role="${admin.role}">${escapeHtml(identity)}</span><span id="headerDirectory" class="header-directory" hidden></span></div>
       <div class="header-actions">
         <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
         <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
@@ -1443,15 +1651,8 @@ function adminAppHtml(brand: string): string {
         </div>
       </div>
       <div id="links" class="links"></div>
-      <details id="keyBox" class="key-box">
-        <summary>Admin key</summary>
-        <div class="key-row">
-          <code id="adminKeyValue">••••••••••••••••</code>
-          <button id="revealKey" type="button" class="button neutral">Reveal</button>
-          <button id="copyKey" type="button" class="button">Copy</button>
-        </div>
-        <p class="muted">Master key: anyone with it can manage every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
-      </details>
+      ${masterKeyBoxHtml}
+      ${apiKeysHtml}
       <section id="adminHome">
         <h2>Create directory</h2>
         <div class="dir-create">
@@ -1648,32 +1849,34 @@ function adminAppHtml(brand: string): string {
             keyValue.textContent = '\u2022'.repeat(Math.min(loadedKey.length, 32))
           }
         }
-        keyBox.addEventListener('toggle', function () {
-          if (!keyBox.open || loadedKey) return
-          fetch('/api/admin/key')
-            .then(function (res) {
-              return res.ok ? res.json() : Promise.reject(res.status)
-            })
-            .then(function (data) {
-              loadedKey = data.key
-              paintKey()
-            })
-            .catch(function () {
-              keyValue.textContent = 'Could not load the key'
-            })
-        })
-        revealKey.addEventListener('click', function () {
-          revealed = !revealed
-          revealKey.textContent = revealed ? 'Hide' : 'Reveal'
-          paintKey()
-        })
-        copyKey.addEventListener('click', function () {
-          if (!loadedKey) return
-          navigator.clipboard.writeText(loadedKey).then(function () {
-            copyKey.textContent = 'Copied'
-            setTimeout(function () { copyKey.textContent = 'Copy' }, 1500)
+        if (keyBox) {
+          keyBox.addEventListener('toggle', function () {
+            if (!keyBox.open || loadedKey) return
+            fetch('/api/admin/key')
+              .then(function (res) {
+                return res.ok ? res.json() : Promise.reject(res.status)
+              })
+              .then(function (data) {
+                loadedKey = data.key
+                paintKey()
+              })
+              .catch(function () {
+                keyValue.textContent = 'Could not load the key'
+              })
           })
-        })
+          revealKey.addEventListener('click', function () {
+            revealed = !revealed
+            revealKey.textContent = revealed ? 'Hide' : 'Reveal'
+            paintKey()
+          })
+          copyKey.addEventListener('click', function () {
+            if (!loadedKey) return
+            navigator.clipboard.writeText(loadedKey).then(function () {
+              copyKey.textContent = 'Copied'
+              setTimeout(function () { copyKey.textContent = 'Copy' }, 1500)
+            })
+          })
+        }
         function escapeText(text) {
           return String(text).replace(/[&<>"]/g, function (c) {
             return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]
@@ -3244,6 +3447,7 @@ function adminAppHtml(brand: string): string {
             directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
           }
         }
+        ${apiKeysScript}
         load().catch(showLoadError)
       })()
     </script>`,
@@ -5547,7 +5751,7 @@ export function createShareServer(
           return
         }
       }
-      sendHtml(response, 200, adminAppHtml(options.brand))
+      sendHtml(response, 200, adminAppHtml(options.brand, auth.admin))
       return
     }
 

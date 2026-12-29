@@ -237,6 +237,61 @@ test('expired and revoked API keys are rejected at login and on existing session
   }
 })
 
+test('admin page shows key management to the master and the key name to an API-key user', async () => {
+  let vm = await import('node:vm')
+  let harness = await startServer()
+  try {
+    let alice = harness.store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_ui_key_1234567890',
+      now: '2026-12-30T00:00:00.000Z',
+    })
+    let master = await login(harness.base, 'a_auth_test_key_1234567890')
+    let masterCookie = master.setCookie!.split(';')[0]
+    let apiLogin = await login(harness.base, alice.key)
+    let apiCookie = apiLogin.setCookie!.split(';')[0]
+
+    let masterPage = await fetch(`${harness.base}/admin`, {
+      headers: { cookie: masterCookie },
+    })
+    assert.equal(masterPage.status, 200)
+    let masterHtml = await masterPage.text()
+    assert.match(masterHtml, /id="apiKeysSection"/)
+    assert.match(masterHtml, /<summary>Master key<\/summary>/)
+    assert.match(
+      masterHtml,
+      /id="headerIdentity"[^>]*data-role="master"[^>]*>Master key</,
+    )
+    assert.match(masterHtml, /Create API key/)
+    let masterScript = [
+      ...masterHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
+    ].find(match => match[1].includes('function renderApiKeys'))
+    assert.ok(masterScript)
+    assert.doesNotThrow(() => new vm.Script(masterScript[1]))
+
+    let apiPage = await fetch(`${harness.base}/admin`, {
+      headers: { cookie: apiCookie },
+    })
+    assert.equal(apiPage.status, 200)
+    let apiHtml = await apiPage.text()
+    assert.doesNotMatch(apiHtml, /apiKeysSection/)
+    assert.doesNotMatch(apiHtml, /API keys/)
+    assert.doesNotMatch(apiHtml, /id="keyBox"/)
+    assert.doesNotMatch(apiHtml, /Master key/)
+    assert.match(
+      apiHtml,
+      /id="headerIdentity"[^>]*data-role="api_key"[^>]*>alice</,
+    )
+    let apiScript = [
+      ...apiHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
+    ].find(match => match[1].includes('function uploadBatch'))
+    assert.ok(apiScript)
+    assert.doesNotThrow(() => new vm.Script(apiScript[1]))
+  } finally {
+    await harness.close()
+  }
+})
+
 test('an expired API key counts as a failed admin login attempt', async () => {
   let harness = await startServer()
   try {
