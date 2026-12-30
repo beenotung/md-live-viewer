@@ -4528,7 +4528,7 @@ export function loadOrCreateMasterKey(dataDir: string): {
     }
     return { value: legacy, created: false, legacyRenamed: true }
   }
-  let secret = loadOrCreateSecret(masterKeyFile, { bytes: 24, prefix: 'a_' })
+  let secret = loadOrCreateSecret(masterKeyFile, { bytes: 24, prefix: 'm_' })
   return { value: secret.value, created: secret.created, legacyRenamed: false }
 }
 

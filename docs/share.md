@@ -24,7 +24,7 @@ md-share v1.9.0
   url:     http://localhost:8138/
   data:    /home/user/md-share
 server ready.
-master key: a_x1Y2...
+master key: m_x1Y2...
   (generated /home/user/md-share/master-key, mode 0600)
 ```
 
@@ -145,12 +145,12 @@ New-version uploads use optimistic locking: send `X-Expected-Version` with the v
 
 | Credential | Format | Where it comes from | What it allows |
 | --- | --- | --- | --- |
-| Master key | `a_…` | `<data>/master-key`, printed on first run | Everything: the admin page, uploads, purge, key rotation, reading any file, and managing API keys. |
+| Master key | `m_…` (older installs keep an `a_…` value) | `<data>/master-key`, printed on first run | Everything: the admin page, uploads, purge, key rotation, reading any file, and managing API keys. |
 | API key | `a_…` | Created from the **API keys** section on `/admin` or `POST /api/admin/api-keys` (master only) | The admin page and admin APIs scoped to the holder's own files and directories only; cannot manage API keys or read the master key. |
 | View key | `v_…` | Generated per loose file at upload or per directory at creation, or issued in the link dialog | Read the file or directory and its files/versions. No writes. |
 | Edit key | `e_…` | Generated per loose file at upload or per directory at creation, or issued in the link dialog | Read, upload a new version, retitle, delete the file, delete and restore versions, and rotate either key; for a directory, also upload/manage members and rotate the directory keys. |
 
-The master key and API keys are both **admin keys**: either one signs in to `/admin`, and the login form accepts either as `Admin key`. The master key is the root secret and sees everything; an API key is a named, per-person admin key with an optional expiry and sees only its own content. File view/edit keys and API keys are stored in the database as-is, not hashed (the master key is the plain file `<data>/master-key`), and the link dialog and API keys table show them; treat the data directory, and any backup of it, as a secret.
+The master key and API keys are both **admin keys**: either one signs in to `/admin`, and the login form accepts either as `Admin key`. The master key is the root secret and sees everything; an API key is a named, per-person admin key with an optional expiry and sees only its own content. Freshly generated master keys carry the `m_` prefix and API keys the `a_` prefix; a master key created before that rename still starts with `a_` and keeps working (the value is compared as-is, never by prefix). File view/edit keys and API keys are stored in the database as-is, not hashed (the master key is the plain file `<data>/master-key`), and the link dialog and API keys table show them; treat the data directory, and any backup of it, as a secret.
 
 Rotate a file's (or directory's) view or edit key from the link dialog on its page. Rotating a key invalidates the cookies minted from the old one, because the cookie records which key it was redeemed with. An **edit-key** page also shows the editing controls; a view key cannot write. A member file has no key of its own — its dialog shows the directory's keys and rotation changes the directory's key.
 

@@ -84,7 +84,7 @@ test('loadOrCreateMasterKey creates master-key and adopts a legacy admin-key', (
     let fresh = loadOrCreateMasterKey(freshDir)
     assert.equal(fresh.created, true)
     assert.equal(fresh.legacyRenamed, false)
-    assert.match(fresh.value, /^a_/)
+    assert.match(fresh.value, /^m_/)
     let freshFile = path.join(freshDir, 'master-key')
     assert.equal(fs.readFileSync(freshFile, 'utf8').trim(), fresh.value)
     assert.equal(fs.statSync(freshFile).mode & 0o777, 0o600)
@@ -155,10 +155,10 @@ test('startup prints the master key and adopts a legacy admin-key file', async (
     // stdout chunk before the "(generated …)" line that follows it.
     let fresh = await startShareServer(
       freshDir,
-      /master key: a_[A-Za-z0-9_-]+\n\s+\(generated [^\n]*master-key, mode 0600\)/,
+      /master key: m_[A-Za-z0-9_-]+\n\s+\(generated [^\n]*master-key, mode 0600\)/,
     )
     try {
-      let match = /master key: (a_[A-Za-z0-9_-]+)/.exec(fresh.stdout)
+      let match = /master key: (m_[A-Za-z0-9_-]+)/.exec(fresh.stdout)
       assert.ok(match, fresh.stdout)
       assert.match(
         fresh.stdout,
