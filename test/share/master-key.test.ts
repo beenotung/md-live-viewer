@@ -151,7 +151,12 @@ test('startup prints the master key and adopts a legacy admin-key file', async (
       mode: 0o600,
     })
 
-    let fresh = await startShareServer(freshDir, /master key:/)
+    // Wait for the generated line too: "master key:" can arrive in its own
+    // stdout chunk before the "(generated …)" line that follows it.
+    let fresh = await startShareServer(
+      freshDir,
+      /master key: a_[A-Za-z0-9_-]+\n\s+\(generated [^\n]*master-key, mode 0600\)/,
+    )
     try {
       let match = /master key: (a_[A-Za-z0-9_-]+)/.exec(fresh.stdout)
       assert.ok(match, fresh.stdout)
