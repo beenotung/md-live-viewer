@@ -1331,6 +1331,7 @@ function adminPage(brand: string, body: string): string {
       color-scheme: dark;
     }
   }
+  html { scrollbar-gutter: stable; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; background: var(--bg); color: var(--fg); }
   header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding: .6rem 1rem; border-bottom: 1px solid var(--border); background: var(--panel); }
   .brand-group { min-width: 0; }
