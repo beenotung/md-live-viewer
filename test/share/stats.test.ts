@@ -33,6 +33,7 @@ type StatsResponse = {
     url: string
   }[]
   opened_recent: {
+    id: number
     kind: 'file' | 'directory' | 'member'
     name: string
     url: string

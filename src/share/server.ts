@@ -1129,6 +1129,21 @@ function requireMaster(
   return admin
 }
 
+function requireApiKeySession(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  secrets: ShareSecrets,
+  store: Store,
+): Extract<AdminIdentity, { role: 'api_key' }> | null {
+  let admin = requireAdmin(request, response, secrets, store)
+  if (!admin) return null
+  if (admin.role !== 'api_key') {
+    sendJson(response, 403, { error: 'API key session required' })
+    return null
+  }
+  return admin
+}
+
 function apiKeyScope(admin: AdminIdentity): number | undefined {
   return admin.role === 'api_key' ? admin.key_id : undefined
 }
@@ -1582,8 +1597,14 @@ function adminPage(brand: string, body: string): string {
   .overview-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.1rem; }
   .overview-card { border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); padding: .8rem .9rem; min-width: 0; }
   .overview-card h2 { margin: 0 0 .5rem; font-size: 1rem; }
+  .overview-card-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }
+  .overview-card-head h2 { margin: 0; }
+  .overview-card-head button { margin-top: 0; flex: none; min-height: 2rem; padding: .3rem .65rem; font-size: .8rem; }
+  .overview-card-head button[hidden] { display: none; }
+  .overview-card .error[hidden] { display: none; }
   .overview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .45rem; }
   .overview-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .5rem; min-width: 0; }
+  .overview-list .overview-remove { margin-top: 0; flex: none; min-height: 2rem; min-width: 2rem; padding: .3rem .65rem; font-size: .8rem; }
   .overview-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
   .overview-list a:hover { text-decoration: underline; }
   .overview-badge { flex: none; font-size: .68rem; padding: .05rem .35rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
@@ -2206,7 +2227,11 @@ function adminAppHtml(
   let openedCardHtml = isMaster
     ? ''
     : `<div class="overview-card">
-            <h2>Recently opened by you</h2>
+            <div class="overview-card-head">
+              <h2>Recently opened by you</h2>
+              <button id="clearRecentOpened" type="button" class="button danger" hidden disabled>Clear all</button>
+            </div>
+            <p id="recentOpenedError" class="error" hidden></p>
             <ul id="recentOpenedList" class="overview-list"></ul>
           </div>`
 
@@ -4073,6 +4098,8 @@ function adminAppHtml(
         var recentList = document.querySelector('#recentList')
         var viewedRecentList = document.querySelector('#viewedRecentList')
         var recentOpenedList = document.querySelector('#recentOpenedList')
+        var clearRecentOpened = document.querySelector('#clearRecentOpened')
+        var recentOpenedError = document.querySelector('#recentOpenedError')
         function addStatCard(label, value, detail) {
           var card = document.createElement('div')
           card.className = 'stat-card'
@@ -4159,20 +4186,96 @@ function adminAppHtml(
             'No views yet.',
           )
         }
+        function showRecentOpenedError(message) {
+          if (!recentOpenedError) return
+          recentOpenedError.textContent = message || ''
+          recentOpenedError.hidden = !message
+        }
         function renderOverviewOpened(list) {
           if (!recentOpenedList) return
-          renderOverviewList(
-            recentOpenedList,
-            list.map(function (item) {
-              return {
-                kind: item.kind,
-                name: item.name,
-                url: item.url,
-                meta: formatTime(item.opened_at),
-              }
-            }),
-            'Nothing opened yet.',
-          )
+          if (clearRecentOpened) {
+            clearRecentOpened.hidden = !list.length
+            clearRecentOpened.disabled = !list.length
+          }
+          recentOpenedList.replaceChildren()
+          if (!list.length) {
+            var empty = document.createElement('li')
+            empty.className = 'overview-empty'
+            empty.textContent = 'Nothing opened yet.'
+            recentOpenedList.append(empty)
+            return
+          }
+          for (var index = 0; index < list.length; index++) {
+            var item = list[index]
+            var row = document.createElement('li')
+            var badge = document.createElement('span')
+            badge.className = 'overview-badge'
+            badge.textContent = item.kind === 'directory'
+              ? 'DIR'
+              : item.kind === 'member'
+                ? 'MEMBER'
+                : 'FILE'
+            var link = document.createElement('a')
+            link.href = item.url
+            link.textContent = item.name
+            var meta = document.createElement('span')
+            meta.className = 'overview-meta'
+            meta.textContent = formatTime(item.opened_at)
+            var remove = document.createElement('button')
+            remove.type = 'button'
+            remove.className = 'button danger overview-remove'
+            remove.textContent = 'Remove'
+            remove.setAttribute('aria-label', 'Remove ' + item.name + ' from recently opened')
+            remove.dataset.removeOpened = String(item.id)
+            row.append(badge, link, meta, remove)
+            recentOpenedList.append(row)
+          }
+        }
+        function removeRecentOpened(id) {
+          showRecentOpenedError('')
+          return fetch('/api/admin/opened-recent/' + encodeURIComponent(id), {
+            method: 'DELETE',
+          })
+            .then(function (response) {
+              if (response.ok) return
+              return response.json()
+                .catch(function () { return {} })
+                .then(function (data) {
+                  throw new Error(data.error || ('HTTP ' + response.status))
+                })
+            })
+            .then(loadStats)
+            .catch(function (error) {
+              showRecentOpenedError('Could not remove link: ' + error.message)
+            })
+        }
+        function clearRecentOpenedAll() {
+          showRecentOpenedError('')
+          return fetch('/api/admin/opened-recent', {
+            method: 'DELETE',
+          })
+            .then(function (response) {
+              if (response.ok) return
+              return response.json()
+                .catch(function () { return {} })
+                .then(function (data) {
+                  throw new Error(data.error || ('HTTP ' + response.status))
+                })
+            })
+            .then(loadStats)
+            .catch(function (error) {
+              showRecentOpenedError('Could not clear links: ' + error.message)
+            })
+        }
+        if (recentOpenedList) {
+          recentOpenedList.addEventListener('click', function (event) {
+            var button = event.target.closest('[data-remove-opened]')
+            if (!button) return
+            removeRecentOpened(button.getAttribute('data-remove-opened'))
+          })
+        }
+        if (clearRecentOpened) {
+          clearRecentOpened.addEventListener('click', clearRecentOpenedAll)
         }
         function loadStats() {
           if (!statsCards) return Promise.resolve()
@@ -5382,6 +5485,34 @@ export function createShareServer(
       return
     }
 
+    if (pathname === '/api/admin/opened-recent' && method === 'DELETE') {
+      let admin = requireApiKeySession(request, response, secrets, store)
+      if (!admin) return
+      store.clearOpened(admin.key_id)
+      response.writeHead(204, { 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+
+    let openedRecentRoute = /^\/api\/admin\/opened-recent\/(\d+)$/.exec(
+      pathname,
+    )
+    if (openedRecentRoute) {
+      if (method !== 'DELETE') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      let admin = requireApiKeySession(request, response, secrets, store)
+      if (!admin) return
+      if (!store.deleteOpened(admin.key_id, Number(openedRecentRoute[1]))) {
+        sendJson(response, 404, { error: 'Opened link not found' })
+        return
+      }
+      response.writeHead(204, { 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+
     if (pathname === '/api/admin/stats' && method === 'GET') {
       let admin = requireAdmin(request, response, secrets, store)
       if (!admin) return
@@ -5456,6 +5587,7 @@ export function createShareServer(
           ? store
               .openedRecent({ api_key_id: admin.key_id, limit: 5 })
               .map(entry => ({
+                id: entry.id,
                 kind: entry.kind,
                 name: entry.name,
                 url: entry.url,

@@ -411,73 +411,272 @@ test('GET /api/admin/stats reports opened_recent per API key (limit 5), newest f
       headers: { cookie: aliceCookie },
     })
     assert.equal(aliceResponse.status, 200)
+    let aliceStored = harness.store.openedRecent({
+      api_key_id: alice.id,
+      limit: 5,
+    })
     let aliceBody = (await aliceResponse.json()) as {
       opened_recent: {
+        id: number
         kind: string
         name: string
         url: string
         opened_at: string
       }[]
     }
-    assert.deepEqual(aliceBody.opened_recent, [
-      {
-        kind: 'file',
-        name: 'Alice 6',
-        url: '/f/a-6',
-        opened_at: '2026-12-30T10:06:00.000Z',
-      },
-      {
-        kind: 'file',
-        name: 'Alice 5',
-        url: '/f/a-5',
-        opened_at: '2026-12-30T10:05:00.000Z',
-      },
-      {
-        kind: 'file',
-        name: 'Alice 4',
-        url: '/f/a-4',
-        opened_at: '2026-12-30T10:04:00.000Z',
-      },
-      {
-        kind: 'member',
-        name: 'Alice 3',
-        url: '/d/docs/a-3',
-        opened_at: '2026-12-30T10:03:00.000Z',
-      },
-      {
-        kind: 'file',
-        name: 'Alice 2',
-        url: '/f/a-2',
-        opened_at: '2026-12-30T10:02:00.000Z',
-      },
-    ])
+    assert.deepEqual(
+      aliceBody.opened_recent.map(item => ({
+        id: typeof item.id === 'number' && item.id > 0,
+        kind: item.kind,
+        name: item.name,
+        url: item.url,
+        opened_at: item.opened_at,
+      })),
+      [
+        {
+          id: true,
+          kind: 'file',
+          name: 'Alice 6',
+          url: '/f/a-6',
+          opened_at: '2026-12-30T10:06:00.000Z',
+        },
+        {
+          id: true,
+          kind: 'file',
+          name: 'Alice 5',
+          url: '/f/a-5',
+          opened_at: '2026-12-30T10:05:00.000Z',
+        },
+        {
+          id: true,
+          kind: 'file',
+          name: 'Alice 4',
+          url: '/f/a-4',
+          opened_at: '2026-12-30T10:04:00.000Z',
+        },
+        {
+          id: true,
+          kind: 'member',
+          name: 'Alice 3',
+          url: '/d/docs/a-3',
+          opened_at: '2026-12-30T10:03:00.000Z',
+        },
+        {
+          id: true,
+          kind: 'file',
+          name: 'Alice 2',
+          url: '/f/a-2',
+          opened_at: '2026-12-30T10:02:00.000Z',
+        },
+      ],
+    )
+    assert.deepEqual(
+      aliceBody.opened_recent.map(item => item.id),
+      aliceStored.map(row => row.id),
+    )
+    assert.equal(
+      new Set(aliceBody.opened_recent.map(item => item.id)).size,
+      5,
+    )
 
     let bobResponse = await fetch(`${harness.base}/api/admin/stats`, {
       headers: { cookie: bobCookie },
     })
     assert.equal(bobResponse.status, 200)
+    let bobStored = harness.store.openedRecent({
+      api_key_id: bob.id,
+      limit: 5,
+    })
     let bobBody = (await bobResponse.json()) as {
       opened_recent: {
+        id: number
         kind: string
         name: string
         url: string
         opened_at: string
       }[]
     }
-    assert.deepEqual(bobBody.opened_recent, [
-      {
-        kind: 'directory',
-        name: 'Bob Dir',
-        url: '/d/b-dir',
-        opened_at: '2026-12-30T11:01:00.000Z',
-      },
-      {
+    assert.deepEqual(
+      bobBody.opened_recent.map(item => ({
+        id: typeof item.id === 'number' && item.id > 0,
+        kind: item.kind,
+        name: item.name,
+        url: item.url,
+        opened_at: item.opened_at,
+      })),
+      [
+        {
+          id: true,
+          kind: 'directory',
+          name: 'Bob Dir',
+          url: '/d/b-dir',
+          opened_at: '2026-12-30T11:01:00.000Z',
+        },
+        {
+          id: true,
+          kind: 'file',
+          name: 'Bob 0',
+          url: '/f/b-0',
+          opened_at: '2026-12-30T11:00:00.000Z',
+        },
+      ],
+    )
+    assert.deepEqual(
+      bobBody.opened_recent.map(item => item.id),
+      bobStored.map(row => row.id),
+    )
+  } finally {
+    await harness.close()
+  }
+})
+
+test('DELETE /api/admin/opened-recent removes own rows or clears the key and rejects other callers', async () => {
+  let harness = await startServer()
+  try {
+    let alice = harness.store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_delete_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let bob = harness.store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_delete_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let masterCookie = await login(harness.base, 'a_opened_test_key_1234567890')
+    let aliceCookie = await login(harness.base, alice.key)
+    let bobCookie = await login(harness.base, bob.key)
+
+    for (let [api_key_id, slug] of [
+      [alice.id, 'alice-a'],
+      [alice.id, 'alice-b'],
+      [alice.id, 'alice-c'],
+      [bob.id, 'bob-a'],
+      [bob.id, 'bob-b'],
+    ] as const) {
+      harness.store.recordOpened({
+        api_key_id,
         kind: 'file',
-        name: 'Bob 0',
-        url: '/f/b-0',
-        opened_at: '2026-12-30T11:00:00.000Z',
-      },
-    ])
+        slug,
+        name: slug,
+        url: `/f/${slug}`,
+        now: '2026-12-30T10:00:00.000Z',
+      })
+    }
+    let aliceRows = harness.store.openedRecent({
+      api_key_id: alice.id,
+      limit: 10,
+    })
+    let bobRows = harness.store.openedRecent({ api_key_id: bob.id, limit: 10 })
+    assert.equal(aliceRows.length, 3)
+    assert.equal(bobRows.length, 2)
+
+    // Unauthenticated calls answer 401 on both routes.
+    let unauthDelete = await fetch(
+      `${harness.base}/api/admin/opened-recent/${aliceRows[0].id}`,
+      { method: 'DELETE' },
+    )
+    assert.equal(unauthDelete.status, 401)
+    let unauthClear = await fetch(`${harness.base}/api/admin/opened-recent`, {
+      method: 'DELETE',
+    })
+    assert.equal(unauthClear.status, 401)
+
+    // The master has no opened list, so both routes answer 403.
+    let masterDelete = await fetch(
+      `${harness.base}/api/admin/opened-recent/${aliceRows[0].id}`,
+      { method: 'DELETE', headers: { cookie: masterCookie } },
+    )
+    assert.equal(masterDelete.status, 403)
+    let masterClear = await fetch(`${harness.base}/api/admin/opened-recent`, {
+      method: 'DELETE',
+      headers: { cookie: masterCookie },
+    })
+    assert.equal(masterClear.status, 403)
+
+    // Another key cannot delete or clear Alice's rows.
+    let foreignDelete = await fetch(
+      `${harness.base}/api/admin/opened-recent/${aliceRows[0].id}`,
+      { method: 'DELETE', headers: { cookie: bobCookie } },
+    )
+    assert.equal(foreignDelete.status, 404)
+    assert.deepEqual(await foreignDelete.json(), {
+      error: 'Opened link not found',
+    })
+    let bobClear = await fetch(`${harness.base}/api/admin/opened-recent`, {
+      method: 'DELETE',
+      headers: { cookie: bobCookie },
+    })
+    assert.equal(bobClear.status, 204)
+    assert.equal(await bobClear.text(), '')
+    assert.deepEqual(harness.store.openedRecent({ api_key_id: bob.id, limit: 10 }), [])
+    assert.equal(
+      harness.store.openedRecent({ api_key_id: alice.id, limit: 10 }).length,
+      3,
+    )
+
+    // Unknown ids and wrong methods are rejected without touching rows.
+    let unknownId = await fetch(`${harness.base}/api/admin/opened-recent/999999`, {
+      method: 'DELETE',
+      headers: { cookie: aliceCookie },
+    })
+    assert.equal(unknownId.status, 404)
+    let wrongMethod = await fetch(
+      `${harness.base}/api/admin/opened-recent/${aliceRows[0].id}`,
+      { method: 'GET', headers: { cookie: aliceCookie } },
+    )
+    assert.equal(wrongMethod.status, 405)
+
+    // Owner deletes one row; the other rows stay.
+    let aliceDelete = await fetch(
+      `${harness.base}/api/admin/opened-recent/${aliceRows[0].id}`,
+      { method: 'DELETE', headers: { cookie: aliceCookie } },
+    )
+    assert.equal(aliceDelete.status, 204)
+    assert.equal(await aliceDelete.text(), '')
+    assert.deepEqual(
+      harness.store
+        .openedRecent({ api_key_id: alice.id, limit: 10 })
+        .map(row => row.slug),
+      ['alice-b', 'alice-a'],
+    )
+    assert.equal(
+      harness.store.openedRecent({ api_key_id: bob.id, limit: 10 }).length,
+      0,
+    )
+
+    // Deleting the same row again answers 404.
+    let repeatDelete = await fetch(
+      `${harness.base}/api/admin/opened-recent/${aliceRows[0].id}`,
+      { method: 'DELETE', headers: { cookie: aliceCookie } },
+    )
+    assert.equal(repeatDelete.status, 404)
+
+    // Clear all removes Alice's remaining rows only.
+    harness.store.recordOpened({
+      api_key_id: bob.id,
+      kind: 'directory',
+      slug: 'bob-dir',
+      name: 'Bob Dir',
+      url: '/d/bob-dir',
+      now: '2026-12-30T10:05:00.000Z',
+    })
+    let aliceClear = await fetch(`${harness.base}/api/admin/opened-recent`, {
+      method: 'DELETE',
+      headers: { cookie: aliceCookie },
+    })
+    assert.equal(aliceClear.status, 204)
+    assert.equal(await aliceClear.text(), '')
+    assert.deepEqual(
+      harness.store.openedRecent({ api_key_id: alice.id, limit: 10 }),
+      [],
+    )
+    assert.deepEqual(
+      harness.store
+        .openedRecent({ api_key_id: bob.id, limit: 10 })
+        .map(row => row.slug),
+      ['bob-dir'],
+    )
   } finally {
     await harness.close()
   }
