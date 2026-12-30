@@ -606,3 +606,101 @@ test('file and directory listings scope to one api key owner', async () => {
     store.close()
   }
 })
+
+test('recent opened upserts per key and target and caps at 20 per key', async () => {
+  let store = await openStore({ dbFile: ':memory:' })
+  try {
+    let alice = store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let bob = store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+
+    store.recordOpened({
+      api_key_id: alice.id,
+      kind: 'file',
+      slug: 'notes',
+      name: 'Notes',
+      url: '/f/notes',
+      now: '2026-12-30T10:00:00.000Z',
+    })
+    store.recordOpened({
+      api_key_id: alice.id,
+      kind: 'directory',
+      slug: 'docs',
+      name: 'Docs',
+      url: '/d/docs',
+      now: '2026-12-30T10:01:00.000Z',
+    })
+    // Reopening the same target updates name/url/time and moves it to the top.
+    store.recordOpened({
+      api_key_id: alice.id,
+      kind: 'file',
+      slug: 'notes',
+      name: 'Notes v2',
+      url: '/f/notes',
+      now: '2026-12-30T10:02:00.000Z',
+    })
+    assert.deepEqual(
+      store
+        .openedRecent({ api_key_id: alice.id, limit: 5 })
+        .map(row => [row.kind, row.slug, row.name, row.url, row.opened_at]),
+      [
+        ['file', 'notes', 'Notes v2', '/f/notes', '2026-12-30T10:02:00.000Z'],
+        ['directory', 'docs', 'Docs', '/d/docs', '2026-12-30T10:01:00.000Z'],
+      ],
+    )
+
+    // A member with the same slug as a loose file is a separate target, and
+    // another key's history is independent.
+    store.recordOpened({
+      api_key_id: alice.id,
+      kind: 'member',
+      slug: 'notes',
+      directory: 'docs',
+      name: 'Member Notes',
+      url: '/d/docs/notes',
+      now: '2026-12-30T10:03:00.000Z',
+    })
+    store.recordOpened({
+      api_key_id: bob.id,
+      kind: 'file',
+      slug: 'bob-doc',
+      name: 'Bob Doc',
+      url: '/f/bob-doc',
+      now: '2026-12-30T10:04:00.000Z',
+    })
+    assert.equal(store.openedRecent({ api_key_id: alice.id, limit: 10 }).length, 3)
+    assert.deepEqual(
+      store
+        .openedRecent({ api_key_id: bob.id, limit: 10 })
+        .map(row => row.slug),
+      ['bob-doc'],
+    )
+
+    for (let index = 0; index < 25; index++) {
+      let minute = String(index).padStart(2, '0')
+      store.recordOpened({
+        api_key_id: alice.id,
+        kind: 'file',
+        slug: `bulk-${index}`,
+        name: `Bulk ${index}`,
+        url: `/f/bulk-${index}`,
+        now: `2026-12-30T11:${minute}:00.000Z`,
+      })
+    }
+    let kept = store.openedRecent({ api_key_id: alice.id, limit: 100 })
+    assert.equal(kept.length, 20)
+    assert.equal(kept[0].slug, 'bulk-24')
+    assert.equal(kept[19].slug, 'bulk-5')
+    assert.ok(kept.every(row => row.slug.startsWith('bulk-')))
+    assert.equal(store.openedRecent({ api_key_id: bob.id, limit: 100 }).length, 1)
+  } finally {
+    store.close()
+  }
+})

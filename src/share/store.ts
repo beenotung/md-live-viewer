@@ -319,6 +319,35 @@ export type Store = {
     limit: number
     owner_id?: number
   }): ViewedRecentEntry[]
+  recordOpened(input: RecordOpenedInput): void
+  openedRecent(options: {
+    api_key_id: number
+    limit: number
+  }): OpenedRecentEntry[]
+}
+
+export type OpenedRecentKind = 'file' | 'directory' | 'member'
+
+export type OpenedRecentEntry = {
+  id: number
+  api_key_id: number
+  kind: OpenedRecentKind
+  slug: string
+  /** Directory slug for a member; empty string otherwise. */
+  directory: string
+  name: string
+  url: string
+  opened_at: string
+}
+
+export type RecordOpenedInput = {
+  api_key_id: number
+  kind: OpenedRecentKind
+  slug: string
+  directory?: string | null
+  name: string
+  url: string
+  now: string
 }
 
 export type StoreOptions = {
@@ -1030,6 +1059,75 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     }))
   }
 
+  const MAX_RECENT_OPENED = 20
+
+  function recordOpened(input: RecordOpenedInput): void {
+    let directory = input.directory ?? ''
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.prepare(
+        /* sql */ `INSERT INTO recent_opened (
+           api_key_id, kind, slug, directory, name, url, opened_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (api_key_id, kind, slug, directory) DO UPDATE SET
+           name = excluded.name,
+           url = excluded.url,
+           opened_at = excluded.opened_at`,
+      ).run(
+        input.api_key_id,
+        input.kind,
+        input.slug,
+        directory,
+        input.name,
+        input.url,
+        input.now,
+      )
+      db.prepare(
+        /* sql */ `DELETE FROM recent_opened
+         WHERE api_key_id = ?
+           AND id NOT IN (
+             SELECT id FROM recent_opened
+             WHERE api_key_id = ?
+             ORDER BY opened_at DESC, id DESC
+             LIMIT ?
+           )`,
+      ).run(input.api_key_id, input.api_key_id, MAX_RECENT_OPENED)
+      db.exec('COMMIT')
+    } catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  function openedRecent(options: {
+    api_key_id: number
+    limit: number
+  }): OpenedRecentEntry[] {
+    let rows = db
+      .prepare(
+        /* sql */ `SELECT * FROM recent_opened
+         WHERE api_key_id = ?
+         ORDER BY opened_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(options.api_key_id, options.limit) as Row[]
+    return rows.map(row => ({
+      id: Number(row.id),
+      api_key_id: Number(row.api_key_id),
+      kind:
+        row.kind === 'directory'
+          ? 'directory'
+          : row.kind === 'member'
+            ? 'member'
+            : 'file',
+      slug: String(row.slug),
+      directory: String(row.directory ?? ''),
+      name: String(row.name),
+      url: String(row.url),
+      opened_at: String(row.opened_at),
+    }))
+  }
+
   function listFilesPage(listOptions: FileListOptions = {}): FilePage {
     let clauses: string[] = []
     let params: (number | string | null)[] = []
@@ -1426,5 +1524,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     stats,
     recent,
     viewedRecent,
+    recordOpened,
+    openedRecent,
   }
 }

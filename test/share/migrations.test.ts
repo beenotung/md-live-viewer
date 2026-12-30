@@ -192,6 +192,62 @@ test('a fresh database has the directory shape', async () => {
       directoryForeignKeys.map(fk => [fk.table, fk.from, fk.to]),
       [['api_key', 'owner_id', 'id']],
     )
+
+    let openedColumns = db
+      .prepare('PRAGMA table_info(recent_opened)')
+      .all() as unknown as {
+      name: string
+      notnull: number
+      dflt_value: string | null
+    }[]
+    assert.deepEqual(
+      openedColumns.map(column => column.name),
+      [
+        'id',
+        'api_key_id',
+        'kind',
+        'slug',
+        'directory',
+        'name',
+        'url',
+        'opened_at',
+      ],
+    )
+    assert.equal(
+      openedColumns.find(column => column.name === 'api_key_id')?.notnull,
+      1,
+    )
+    assert.equal(
+      openedColumns.find(column => column.name === 'directory')?.notnull,
+      1,
+    )
+    assert.equal(
+      openedColumns.find(column => column.name === 'directory')?.dflt_value,
+      "''",
+    )
+    let openedForeignKeys = db
+      .prepare('PRAGMA foreign_key_list(recent_opened)')
+      .all() as unknown as {
+      table: string
+      from: string
+      to: string
+      on_delete: string
+    }[]
+    assert.deepEqual(
+      openedForeignKeys.map(fk => [fk.table, fk.from, fk.to, fk.on_delete]),
+      [['api_key', 'api_key_id', 'id', 'CASCADE']],
+    )
+    let openedIndexes = db
+      .prepare('PRAGMA index_list(recent_opened)')
+      .all() as unknown as { name: string; unique: number; origin: string }[]
+    assert.ok(
+      openedIndexes.some(index => index.unique === 1 && index.origin === 'u'),
+      'recent_opened must have a UNIQUE constraint',
+    )
+    assert.ok(
+      openedIndexes.some(index => index.name === 'recent_opened_key'),
+      'missing index recent_opened_key',
+    )
   } finally {
     db.close()
   }
@@ -346,7 +402,7 @@ test('a pending migration writes its row with a fingerprint', async () => {
     assert.equal(rows[1].id, 'denormalise-current-version')
     assert.match(rows[1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(rows[rows.length - 1].seq, MIGRATIONS.length)
-    assert.equal(rows[rows.length - 1].id, 'add-view-tracking')
+    assert.equal(rows[rows.length - 1].id, 'add-recent-opened')
     assert.match(rows[rows.length - 1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(userVersion(db), LATEST_VERSION)
   } finally {
@@ -406,7 +462,10 @@ test('a v5 database upgrades to v6 with zeroed view tracking', async () => {
     assert.equal(rows[4].fingerprint, v5Fingerprint)
     assert.equal(rows[5].seq, 6)
     assert.equal(rows[5].id, 'add-view-tracking')
-    assert.equal(rows[5].fingerprint, schemaFingerprint(db))
+    assert.match(rows[5].fingerprint ?? '', /^[0-9a-f]{64}$/)
+    assert.equal(rows[6].seq, 7)
+    assert.equal(rows[6].id, 'add-recent-opened')
+    assert.equal(rows[6].fingerprint, schemaFingerprint(db))
     assert.equal(userVersion(db), LATEST_VERSION)
 
     let storedFile = db
@@ -493,6 +552,86 @@ test('a v4 database upgrades to v5 with existing rows owned by the master', asyn
     assert.equal(storedFile.owner_id, null)
     assert.equal(
       (db.prepare('SELECT COUNT(*) AS count FROM api_key').get() as {
+        count: number
+      }).count,
+      0,
+    )
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+    db.close()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a v6 database upgrades to v7 with an empty recent_opened table', async () => {
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mdv-migrations-'))
+  let file = path.join(dir, 'store.db')
+  try {
+    let db = await newDb(file)
+    for (let migration of MIGRATIONS.slice(0, 6)) {
+      migration.up(db)
+      db.exec(`PRAGMA user_version = ${migration.version}`)
+    }
+    db.exec(/* sql */ `
+      CREATE TABLE schema_migration (
+        seq         INTEGER PRIMARY KEY,
+        id          TEXT NOT NULL UNIQUE,
+        fingerprint TEXT,
+        applied_at  TEXT NOT NULL
+      );
+    `)
+    let appliedAt = '2026-12-01T00:00:00.000Z'
+    let v6Fingerprint = schemaFingerprint(db)
+    let insert = db.prepare(
+      /* sql */ `INSERT INTO schema_migration (seq, id, fingerprint, applied_at)
+         VALUES (?, ?, ?, ?)`,
+    )
+    for (let index = 0; index < 6; index++) {
+      let migration = MIGRATIONS[index]
+      insert.run(
+        migration.version,
+        migration.id,
+        migration.version === 6 ? v6Fingerprint : null,
+        appliedAt,
+      )
+    }
+    db.exec(/* sql */ `
+      INSERT INTO api_key (name, key, created_at)
+      VALUES ('alice', 'a_alice_migration_key', '2026-12-01');
+      INSERT INTO file (
+        slug, view_key, edit_key, created_at, updated_at, current_version
+      ) VALUES ('notes', 'v_notes', 'e_notes', '2026-12-01', '2026-12-01', 1);
+      INSERT INTO file_version (
+        file_id, version, filename, size, title, mime_type, created_at, updated_at
+      ) VALUES (1, 1, 'notes.md', 5, 'Notes', 'text/markdown', '2026-12-01', '2026-12-01');
+    `)
+    db.close()
+
+    db = await newDb(file)
+    migrate(db)
+    let rows = ledger(db)
+    assert.equal(rows.length, MIGRATIONS.length)
+    assert.equal(rows[5].id, 'add-view-tracking')
+    assert.equal(rows[5].fingerprint, v6Fingerprint)
+    assert.equal(rows[6].seq, 7)
+    assert.equal(rows[6].id, 'add-recent-opened')
+    assert.equal(rows[6].fingerprint, schemaFingerprint(db))
+    assert.equal(userVersion(db), LATEST_VERSION)
+
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS count FROM recent_opened').get() as {
+        count: number
+      }).count,
+      0,
+    )
+    db.prepare(
+      /* sql */ `INSERT INTO recent_opened (
+         api_key_id, kind, slug, directory, name, url, opened_at
+       ) VALUES (1, 'file', 'notes', '', 'Notes', '/f/notes', '2026-12-02')`,
+    ).run()
+    db.prepare('DELETE FROM api_key WHERE id = 1').run()
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS count FROM recent_opened').get() as {
         count: number
       }).count,
       0,

@@ -38,6 +38,7 @@ import type {
   FileRow,
   FileVersionRow,
   NewDirectory,
+  OpenedRecentKind,
   Store,
 } from './store.ts'
 
@@ -1132,6 +1133,57 @@ function apiKeyScope(admin: AdminIdentity): number | undefined {
   return admin.role === 'api_key' ? admin.key_id : undefined
 }
 
+function recordOpenedForKey(
+  store: Store,
+  api_key_id: number,
+  entry: {
+    kind: OpenedRecentKind
+    slug: string
+    directory?: string
+    name: string
+    url: string
+  },
+): void {
+  try {
+    store.recordOpened({
+      api_key_id,
+      kind: entry.kind,
+      slug: entry.slug,
+      directory: entry.directory,
+      name: entry.name,
+      url: entry.url,
+      now: new Date().toISOString(),
+    })
+  } catch {
+    // recent-opened tracking must never break serving
+  }
+}
+
+/**
+ * Record a share/dashboard open for an API-key session only. Master sessions
+ * and anonymous view/edit-key visitors record nothing.
+ */
+function recordOpenedForSession(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  entry: {
+    kind: OpenedRecentKind
+    slug: string
+    directory?: string
+    name: string
+    url: string
+  },
+): void {
+  try {
+    let auth = resolveAdmin(request, secrets, store)
+    if (!auth.ok || auth.admin.role !== 'api_key') return
+    recordOpenedForKey(store, auth.admin.key_id, entry)
+  } catch {
+    // recent-opened tracking must never break serving
+  }
+}
+
 function adminOwnsFile(
   store: Store,
   admin: AdminIdentity,
@@ -2150,6 +2202,13 @@ function adminAppHtml(
         </div>
       </div>`
 
+  let openedCardHtml = isMaster
+    ? ''
+    : `<div class="overview-card">
+            <h2>Recently opened by you</h2>
+            <ul id="recentOpenedList" class="overview-list"></ul>
+          </div>`
+
   let overviewTabHtml = `<section id="overviewTab" class="tab-panel" data-tab-panel="overview">
         <div id="statsCards" class="stats-grid"></div>
         <p id="statsError" class="error"></p>
@@ -2162,6 +2221,7 @@ function adminAppHtml(
             <h2>Recently viewed by others</h2>
             <ul id="viewedRecentList" class="overview-list"></ul>
           </div>
+          ${openedCardHtml}
         </div>
       </section>`
 
@@ -4010,6 +4070,7 @@ function adminAppHtml(
         var statsError = document.querySelector('#statsError')
         var recentList = document.querySelector('#recentList')
         var viewedRecentList = document.querySelector('#viewedRecentList')
+        var recentOpenedList = document.querySelector('#recentOpenedList')
         function addStatCard(label, value, detail) {
           var card = document.createElement('div')
           card.className = 'stat-card'
@@ -4052,7 +4113,11 @@ function adminAppHtml(
             var row = document.createElement('li')
             var badge = document.createElement('span')
             badge.className = 'overview-badge'
-            badge.textContent = item.kind === 'directory' ? 'DIR' : 'FILE'
+            badge.textContent = item.kind === 'directory'
+              ? 'DIR'
+              : item.kind === 'member'
+                ? 'MEMBER'
+                : 'FILE'
             var link = document.createElement('a')
             link.href = item.url
             link.textContent = item.name
@@ -4092,6 +4157,21 @@ function adminAppHtml(
             'No views yet.',
           )
         }
+        function renderOverviewOpened(list) {
+          if (!recentOpenedList) return
+          renderOverviewList(
+            recentOpenedList,
+            list.map(function (item) {
+              return {
+                kind: item.kind,
+                name: item.name,
+                url: item.url,
+                meta: formatTime(item.opened_at),
+              }
+            }),
+            'Nothing opened yet.',
+          )
+        }
         function loadStats() {
           if (!statsCards) return Promise.resolve()
           return fetch('/api/admin/stats')
@@ -4106,6 +4186,7 @@ function adminAppHtml(
               renderStatsCards(data)
               renderOverviewRecent(data.recent || [])
               renderOverviewViewed(data.viewed_recent || [])
+              renderOverviewOpened(data.opened_recent || [])
             })
             .catch(function (error) {
               statsError.textContent = 'Could not load overview: ' + error.message
@@ -5368,11 +5449,23 @@ export function createShareServer(
             url,
           }
         })
+      let opened_recent =
+        admin.role === 'api_key'
+          ? store
+              .openedRecent({ api_key_id: admin.key_id, limit: 5 })
+              .map(entry => ({
+                kind: entry.kind,
+                name: entry.name,
+                url: entry.url,
+                opened_at: entry.opened_at,
+              }))
+          : null
       sendJson(response, 200, {
         ...summary,
         api_keys,
         recent,
         viewed_recent,
+        opened_recent,
       })
       return
     }
@@ -6629,6 +6722,12 @@ export function createShareServer(
           )
           return
         }
+        recordOpenedForKey(store, auth.admin.key_id, {
+          kind: 'directory',
+          slug: directory.slug,
+          name: directory.title || directory.slug,
+          url: `/admin/directories/${directory.id}`,
+        })
       }
       sendHtml(
         response,
@@ -6779,6 +6878,13 @@ export function createShareServer(
           is_current: version.version === currentVersion?.version,
           current_version: currentVersion?.version ?? null,
         }
+        recordOpenedForSession(request, secrets, store, {
+          kind: 'member',
+          slug: file.slug,
+          directory: directory.slug,
+          name: version.title || version.filename || file.slug,
+          url: `/d/${encodeURIComponent(directory.slug)}/${encodeURIComponent(file.slug)}`,
+        })
         if (viewer === 'markdown' || viewer === 'text') {
           sendJson(response, 200, {
             ...head,
@@ -6818,6 +6924,12 @@ export function createShareServer(
           // view tracking must never break serving
         }
       }
+      recordOpenedForSession(request, secrets, store, {
+        kind: 'directory',
+        slug: directory.slug,
+        name: directory.title || directory.slug,
+        url: `/d/${encodeURIComponent(directory.slug)}`,
+      })
       sendJson(response, 200, {
         id: directory.id,
         slug: directory.slug,
@@ -6927,6 +7039,12 @@ export function createShareServer(
         is_current: version.version === currentVersion?.version,
         current_version: currentVersion?.version ?? null,
       }
+      recordOpenedForSession(request, secrets, store, {
+        kind: 'file',
+        slug: file.slug,
+        name: version.title || version.filename || file.slug,
+        url: `/f/${encodeURIComponent(file.slug)}`,
+      })
       if (kind === 'view') {
         try {
           store.recordFileView(file.id, new Date().toISOString())

@@ -281,6 +281,8 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.match(masterHtml, /id="recentList"/)
     assert.match(masterHtml, /id="viewedRecentList"/)
     assert.match(masterHtml, /Recently viewed by others/)
+    assert.doesNotMatch(masterHtml, /id="recentOpenedList"/)
+    assert.doesNotMatch(masterHtml, /Recently opened by you/)
     assert.ok(
       masterHtml.indexOf('id="adminTabs"') < masterHtml.indexOf('id="overviewTab"'),
     )
@@ -355,6 +357,10 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.deepEqual(apiTabs, ['overview', 'dirs', 'files'])
     assert.doesNotMatch(apiHtml, /id="apiTab"/)
     assert.match(apiHtml, /id="overviewTab"/)
+    assert.match(apiHtml, /id="recentList"/)
+    assert.match(apiHtml, /id="viewedRecentList"/)
+    assert.match(apiHtml, /id="recentOpenedList"/)
+    assert.match(apiHtml, /Recently opened by you/)
     assert.match(apiHtml, /<th>Viewed<\/th>/)
     assert.match(apiHtml, /<main>\s*<div id="drop"/)
     assert.ok(apiHtml.indexOf('id="drop"') < apiHtml.indexOf('id="adminTabs"'))
