@@ -2118,11 +2118,11 @@ function adminAppHtml(
         <p id="statsError" class="error"></p>
         <div class="overview-lists">
           <div class="overview-card">
-            <h2>Recent</h2>
+            <h2>Recent uploads</h2>
             <ul id="recentList" class="overview-list"></ul>
           </div>
           <div class="overview-card">
-            <h2>Recently viewed</h2>
+            <h2>Recently viewed by you</h2>
             <ul id="recentViewedList" class="overview-list"></ul>
           </div>
         </div>
