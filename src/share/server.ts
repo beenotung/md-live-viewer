@@ -5116,6 +5116,57 @@ export function createShareServer(
       return
     }
 
+    if (pathname === '/api/admin/stats' && method === 'GET') {
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
+      let summary = store.stats({ owner_id })
+      let now = new Date().toISOString()
+      let api_keys: {
+        total: number
+        active: number
+        revoked: number
+        expired: number
+      } | null = null
+      if (admin.role === 'master') {
+        let keys = store.listApiKeys()
+        api_keys = { total: keys.length, active: 0, revoked: 0, expired: 0 }
+        for (let key of keys) {
+          if (key.revoked_at) api_keys.revoked++
+          else if (key.expires_at && key.expires_at <= now) api_keys.expired++
+          else api_keys.active++
+        }
+      }
+      let recent = store.recent({ limit: 5, owner_id: owner_id }).map(entry => {
+        if (entry.kind === 'directory') {
+          let count = store.listDirectoryFiles(entry.id).length
+          return {
+            kind: 'directory' as const,
+            name: entry.title || entry.slug,
+            meta: `${count} file${count === 1 ? '' : 's'}`,
+            updated_at: entry.updated_at,
+            url: `/admin/directories/${entry.id}`,
+          }
+        }
+        let url = entry.directory_slug
+          ? `/d/${encodeURIComponent(entry.directory_slug)}/${encodeURIComponent(entry.slug)}`
+          : `/f/${encodeURIComponent(entry.slug)}`
+        return {
+          kind: 'file' as const,
+          name: entry.title || entry.filename || entry.slug,
+          meta: `${formatBytes(entry.size)} · v${entry.version}`,
+          updated_at: entry.updated_at,
+          url,
+        }
+      })
+      sendJson(response, 200, {
+        ...summary,
+        api_keys,
+        recent,
+      })
+      return
+    }
+
     if (pathname === '/api/admin/files' && method === 'GET') {
       let admin = requireAdmin(request, response, secrets, store)
       if (!admin) return
