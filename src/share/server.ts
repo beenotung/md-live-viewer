@@ -1490,6 +1490,7 @@ function adminPage(brand: string, body: string): string {
   .dir-actions { display: inline-flex; align-items: center; gap: .4rem; flex: 0 0 auto; white-space: nowrap; }
   .dir-list .dir-title { font-weight: 500; }
   .dir-list .dir-slug { color: var(--muted); font-size: .8rem; }
+  .dir-list .dir-viewed { color: var(--muted); font-size: .8rem; white-space: nowrap; }
   .dir-links { margin: .5rem 0; font-size: .9rem; word-break: break-all; }
 </style>
 </head>
@@ -2154,7 +2155,7 @@ function adminAppHtml(
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+            <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Viewed</th><th>Actions</th></tr></thead>
             <tbody id="files"></tbody>
           </table>
         </div>
@@ -2390,9 +2391,13 @@ function adminAppHtml(
             .replace(/^-+|-+$/g, '')
             .slice(0, 64)
         }
+        function formatViewed(item) {
+          if (!item.last_viewed_at || !item.view_count) return '-'
+          return item.view_count + '\\u00d7 \\u00b7 ' + formatTime(item.last_viewed_at)
+        }
         function render(list) {
           if (!list.length) {
-            tbody.innerHTML = '<tr><td colspan="5">' +
+            tbody.innerHTML = '<tr><td colspan="6">' +
               (fileQuery ? 'No files match this filter.' : 'No files yet.') +
               '</td></tr>'
             return
@@ -2420,6 +2425,8 @@ function adminAppHtml(
                 '<td>' + item.version + '</td>' +
                 '<td title="' + escapeText(item.updated_at) + '">' +
                   escapeText(formatTime(item.updated_at)) + '</td>' +
+                '<td title="' + escapeText(item.last_viewed_at || '') + '">' +
+                  escapeText(formatViewed(item)) + '</td>' +
                 '<td class="actions"><a class="button neutral" href="' + href + '?key=' + encodeURIComponent(item.view_key || '') + '" title="Open with the view key (read-only)">View</a> ' +
                 '<a class="button" href="' + href + '?key=' + encodeURIComponent(item.edit_key || '') + '" title="Open with the edit key (write access)">Edit</a> ' +
                 '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
@@ -2606,7 +2613,9 @@ function adminAppHtml(
               '<span class="grow"><a href="' + pageUrl + '">' +
                 '<span class="dir-title">' + escapeText(item.title) + '</span></a> ' +
                 '<span class="dir-slug">/' + escapeText(item.slug) + ' \u00b7 ' +
-                item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span></span>' +
+                item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span>' +
+                '<span class="dir-viewed" title="' + escapeText(item.last_viewed_at || '') + '"> \u00b7 Viewed: ' +
+                escapeText(formatViewed(item)) + '</span></span>' +
               '<span class="dir-actions">' +
               '<a class="button neutral" href="' + escapeText(viewUrl) + '" target="_blank" rel="noreferrer" title="Open with the view key (read-only)">View</a>' +
               '<a class="button" href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer" title="Open with the edit key (write access)">Edit</a>' +
@@ -3915,7 +3924,7 @@ function adminAppHtml(
         })
         function showLoadError(error) {
           var message = escapeText(error.message)
-          tbody.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
+          tbody.innerHTML = '<tr><td colspan="6">' + message + '</td></tr>'
           if (directoryPageId) {
             directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
           }
