@@ -9,3 +9,5 @@ public/katex
 data
 pnpm-lock.yaml
 .npm-size
+journal.md
+notepad.md
