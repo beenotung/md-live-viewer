@@ -38,6 +38,7 @@ import type {
   FileRow,
   FileVersionRow,
   NewDirectory,
+  OpenedRecentKind,
   Store,
 } from './store.ts'
 
@@ -1130,6 +1131,57 @@ function requireMaster(
 
 function apiKeyScope(admin: AdminIdentity): number | undefined {
   return admin.role === 'api_key' ? admin.key_id : undefined
+}
+
+function recordOpenedForKey(
+  store: Store,
+  api_key_id: number,
+  entry: {
+    kind: OpenedRecentKind
+    slug: string
+    directory?: string
+    name: string
+    url: string
+  },
+): void {
+  try {
+    store.recordOpened({
+      api_key_id,
+      kind: entry.kind,
+      slug: entry.slug,
+      directory: entry.directory,
+      name: entry.name,
+      url: entry.url,
+      now: new Date().toISOString(),
+    })
+  } catch {
+    // recent-opened tracking must never break serving
+  }
+}
+
+/**
+ * Record a share/dashboard open for an API-key session only. Master sessions
+ * and anonymous view/edit-key visitors record nothing.
+ */
+function recordOpenedForSession(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+  entry: {
+    kind: OpenedRecentKind
+    slug: string
+    directory?: string
+    name: string
+    url: string
+  },
+): void {
+  try {
+    let auth = resolveAdmin(request, secrets, store)
+    if (!auth.ok || auth.admin.role !== 'api_key') return
+    recordOpenedForKey(store, auth.admin.key_id, entry)
+  } catch {
+    // recent-opened tracking must never break serving
+  }
 }
 
 function adminOwnsFile(
@@ -5368,11 +5420,23 @@ export function createShareServer(
             url,
           }
         })
+      let opened_recent =
+        admin.role === 'api_key'
+          ? store
+              .openedRecent({ api_key_id: admin.key_id, limit: 5 })
+              .map(entry => ({
+                kind: entry.kind,
+                name: entry.name,
+                url: entry.url,
+                opened_at: entry.opened_at,
+              }))
+          : null
       sendJson(response, 200, {
         ...summary,
         api_keys,
         recent,
         viewed_recent,
+        opened_recent,
       })
       return
     }
@@ -6629,6 +6693,12 @@ export function createShareServer(
           )
           return
         }
+        recordOpenedForKey(store, auth.admin.key_id, {
+          kind: 'directory',
+          slug: directory.slug,
+          name: directory.title || directory.slug,
+          url: `/admin/directories/${directory.id}`,
+        })
       }
       sendHtml(
         response,
@@ -6779,6 +6849,13 @@ export function createShareServer(
           is_current: version.version === currentVersion?.version,
           current_version: currentVersion?.version ?? null,
         }
+        recordOpenedForSession(request, secrets, store, {
+          kind: 'member',
+          slug: file.slug,
+          directory: directory.slug,
+          name: version.title || version.filename || file.slug,
+          url: `/d/${encodeURIComponent(directory.slug)}/${encodeURIComponent(file.slug)}`,
+        })
         if (viewer === 'markdown' || viewer === 'text') {
           sendJson(response, 200, {
             ...head,
@@ -6818,6 +6895,12 @@ export function createShareServer(
           // view tracking must never break serving
         }
       }
+      recordOpenedForSession(request, secrets, store, {
+        kind: 'directory',
+        slug: directory.slug,
+        name: directory.title || directory.slug,
+        url: `/d/${encodeURIComponent(directory.slug)}`,
+      })
       sendJson(response, 200, {
         id: directory.id,
         slug: directory.slug,
@@ -6927,6 +7010,12 @@ export function createShareServer(
         is_current: version.version === currentVersion?.version,
         current_version: currentVersion?.version ?? null,
       }
+      recordOpenedForSession(request, secrets, store, {
+        kind: 'file',
+        slug: file.slug,
+        name: version.title || version.filename || file.slug,
+        url: `/f/${encodeURIComponent(file.slug)}`,
+      })
       if (kind === 'view') {
         try {
           store.recordFileView(file.id, new Date().toISOString())
