@@ -283,6 +283,9 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.match(masterHtml, /Recently viewed by others/)
     assert.doesNotMatch(masterHtml, /id="recentOpenedList"/)
     assert.doesNotMatch(masterHtml, /Recently opened by you/)
+    assert.doesNotMatch(masterHtml, /data-tab="recent"/)
+    assert.doesNotMatch(masterHtml, /id="recentTab"/)
+    assert.doesNotMatch(masterHtml, /id="recentOpenedShowAll"/)
     assert.ok(
       masterHtml.indexOf('id="adminTabs"') < masterHtml.indexOf('id="overviewTab"'),
     )
@@ -354,13 +357,24 @@ test('admin page shows key management to the master and the key name to an API-k
     let apiTabs = [...apiHtml.matchAll(/data-tab="([^"]+)"/g)].map(
       match => match[1],
     )
-    assert.deepEqual(apiTabs, ['overview', 'dirs', 'files'])
+    assert.deepEqual(apiTabs, ['overview', 'dirs', 'files', 'recent'])
     assert.doesNotMatch(apiHtml, /id="apiTab"/)
     assert.match(apiHtml, /id="overviewTab"/)
     assert.match(apiHtml, /id="recentList"/)
     assert.match(apiHtml, /id="viewedRecentList"/)
     assert.match(apiHtml, /id="recentOpenedList"/)
+    assert.match(apiHtml, /id="recentOpenedShowAll"/)
     assert.match(apiHtml, /Recently opened by you/)
+    assert.match(
+      apiHtml,
+      /id="recentTab" class="tab-panel" data-tab-panel="recent" hidden/,
+    )
+    assert.match(apiHtml, /id="recentOpenedTable"/)
+    assert.match(apiHtml, /id="clearRecentOpenedTab"/)
+    assert.match(apiHtml, /data-tab="recent"[^>]*>Recent</)
+    assert.ok(
+      apiHtml.indexOf('id="filesTab"') < apiHtml.indexOf('id="recentTab"'),
+    )
     assert.match(apiHtml, /<th>Viewed<\/th>/)
     assert.match(apiHtml, /<main>\s*<div id="drop"/)
     assert.ok(apiHtml.indexOf('id="drop"') < apiHtml.indexOf('id="adminTabs"'))

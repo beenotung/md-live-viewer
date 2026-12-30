@@ -1129,6 +1129,21 @@ function requireMaster(
   return admin
 }
 
+function requireApiKeySession(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  secrets: ShareSecrets,
+  store: Store,
+): Extract<AdminIdentity, { role: 'api_key' }> | null {
+  let admin = requireAdmin(request, response, secrets, store)
+  if (!admin) return null
+  if (admin.role !== 'api_key') {
+    sendJson(response, 403, { error: 'API key session required' })
+    return null
+  }
+  return admin
+}
+
 function apiKeyScope(admin: AdminIdentity): number | undefined {
   return admin.role === 'api_key' ? admin.key_id : undefined
 }
@@ -1433,7 +1448,8 @@ function adminPage(brand: string, body: string): string {
   }
   .filter-row #filterCount,
   .filter-row #dirFilterCount,
-  .filter-row #dirFileFilterCount { white-space: nowrap; }
+  .filter-row #dirFileFilterCount,
+  .filter-row #recentOpenedCount { white-space: nowrap; }
   .filter-row .page-size { display: inline-flex; align-items: center; gap: .35rem; margin: 0 0 0 auto; font-size: .8rem; color: var(--muted); }
   .filter-row .page-size select { padding: .2rem .3rem; border: 1px solid var(--input-border); border-radius: .4rem; background: var(--panel); color: var(--fg); font: inherit; }
   .pager { display: flex; align-items: center; gap: .6rem; margin-top: .6rem; }
@@ -1582,10 +1598,25 @@ function adminPage(brand: string, body: string): string {
   .overview-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.1rem; }
   .overview-card { border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); padding: .8rem .9rem; min-width: 0; }
   .overview-card h2 { margin: 0 0 .5rem; font-size: 1rem; }
+  .overview-card-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .5rem; }
+  .overview-card-head h2 { margin: 0; }
+  .overview-card-head button { margin-top: 0; flex: none; min-height: 2rem; padding: .3rem .65rem; font-size: .8rem; }
+  .overview-card-head button[hidden] { display: none; }
+  .overview-card .error[hidden] { display: none; }
   .overview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .45rem; }
   .overview-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .5rem; min-width: 0; }
+  .overview-list .overview-remove { margin-top: 0; flex: none; min-height: 2rem; min-width: 2rem; padding: .3rem .65rem; font-size: .8rem; }
   .overview-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
   .overview-list a:hover { text-decoration: underline; }
+  .overview-show-all { display: inline-block; margin-top: .6rem; font-size: .85rem; color: var(--accent); text-decoration: none; }
+  .overview-show-all:hover { text-decoration: underline; }
+  .overview-show-all[hidden] { display: none; }
+  .recent-toolbar { margin-top: 1rem; }
+  .recent-toolbar button { margin-top: 0; min-height: 2rem; padding: .3rem .65rem; font-size: .8rem; }
+  .recent-toolbar button:disabled { opacity: .5; cursor: default; }
+  #recentTab .filter-row { margin-top: .6rem; }
+  .recent-remove { margin-top: 0; min-height: 2rem; min-width: 2rem; padding: .3rem .65rem; font-size: .8rem; }
+  #recentOpenedTabError[hidden] { display: none; }
   .overview-badge { flex: none; font-size: .68rem; padding: .05rem .35rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
   .overview-meta { color: var(--muted); font-size: .8rem; }
   .overview-empty { color: var(--muted); font-size: .85rem; }
@@ -2206,8 +2237,13 @@ function adminAppHtml(
   let openedCardHtml = isMaster
     ? ''
     : `<div class="overview-card">
-            <h2>Recently opened by you</h2>
+            <div class="overview-card-head">
+              <h2>Recently opened by you</h2>
+              <button id="clearRecentOpened" type="button" class="button danger" hidden disabled>Clear all</button>
+            </div>
+            <p id="recentOpenedError" class="error" hidden></p>
             <ul id="recentOpenedList" class="overview-list"></ul>
+            <a id="recentOpenedShowAll" class="overview-show-all" href="#recent" hidden>Show all</a>
           </div>`
 
   let overviewTabHtml = `<section id="overviewTab" class="tab-panel" data-tab-panel="overview">
@@ -2238,7 +2274,7 @@ function adminAppHtml(
         <button type="button" class="tab active" role="tab" data-tab="overview" aria-selected="true">Overview</button>
         <button type="button" class="tab" role="tab" data-tab="dirs" aria-selected="false">Directories</button>
         <button type="button" class="tab" role="tab" data-tab="files" aria-selected="false">Files</button>
-        ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : ''}
+        ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : '<button type="button" class="tab" role="tab" data-tab="recent" aria-selected="false">Recent</button>'}
       </nav>`
     : ''
 
@@ -2299,6 +2335,39 @@ function adminAppHtml(
         </div>
       </section>`
 
+  let recentTabHtml = isMaster
+    ? ''
+    : `<section id="recentTab" class="tab-panel" data-tab-panel="recent" hidden>
+        <div class="recent-toolbar">
+          <button id="clearRecentOpenedTab" type="button" class="button danger" disabled>Clear all</button>
+        </div>
+        <p id="recentOpenedTabError" class="error" hidden></p>
+        <div class="filter-row">
+          <input id="recentOpenedFilter" type="search" placeholder="Filter by name or URL" autocomplete="off">
+          <span id="recentOpenedCount" class="muted"></span>
+          <label class="page-size">Per page
+            <select id="recentOpenedPageSize">
+              <option value="10" selected>10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="200">200</option>
+            </select>
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Kind</th><th>Name</th><th>Opened</th><th>Actions</th></tr></thead>
+            <tbody id="recentOpenedTable"></tbody>
+          </table>
+        </div>
+        <div id="recentOpenedPager" class="pager">
+          <button id="prevRecentOpenedPage" type="button" class="button neutral">Previous</button>
+          <span id="recentOpenedPageInfo" class="muted pager-info" hidden>Page <input id="recentOpenedPageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="recentOpenedPageTotal">1</span></span>
+          <button id="nextRecentOpenedPage" type="button" class="button neutral">Next</button>
+        </div>
+      </section>`
+
   return adminPage(
     brand,
     `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerIdentity" class="header-identity" data-role="${admin.role}">${escapeHtml(identity)}</span><span id="headerDirectory" class="header-directory" hidden></span></div>
@@ -2317,6 +2386,7 @@ function adminAppHtml(
         ${apiTabHtml}
         ${dirsTabHtml}
         ${filesTabHtml}
+        ${recentTabHtml}
       </section>
       <section id="directoryView" hidden>
         <h2 id="directoryHeading"></h2>
@@ -2410,6 +2480,18 @@ function adminAppHtml(
         var dirFilePageInfo = document.querySelector('#dirFilePageInfo')
         var dirFilePageInput = document.querySelector('#dirFilePageInput')
         var dirFilePageTotal = document.querySelector('#dirFilePageTotal')
+        var recentOpenedTable = document.querySelector('#recentOpenedTable')
+        var recentOpenedFilter = document.querySelector('#recentOpenedFilter')
+        var recentOpenedCount = document.querySelector('#recentOpenedCount')
+        var recentOpenedPageSizeSelect = document.querySelector('#recentOpenedPageSize')
+        var recentPrevPageBtn = document.querySelector('#prevRecentOpenedPage')
+        var recentNextPageBtn = document.querySelector('#nextRecentOpenedPage')
+        var recentPageInfo = document.querySelector('#recentOpenedPageInfo')
+        var recentPageInput = document.querySelector('#recentOpenedPageInput')
+        var recentPageTotal = document.querySelector('#recentOpenedPageTotal')
+        var clearRecentOpenedTab = document.querySelector('#clearRecentOpenedTab')
+        var recentOpenedTabError = document.querySelector('#recentOpenedTabError')
+        var recentOpenedShowAll = document.querySelector('#recentOpenedShowAll')
         var uploadViewKeyRow = document.querySelector('#uploadViewKeyRow')
         var uploadEditKeyRow = document.querySelector('#uploadEditKeyRow')
         var directories = []
@@ -2434,6 +2516,7 @@ function adminAppHtml(
         pageSizeSelect.value = String(fileLimit)
         dirPageSizeSelect.value = String(fileLimit)
         dirFilePageSizeSelect.value = String(fileLimit)
+        if (recentOpenedPageSizeSelect) recentOpenedPageSizeSelect.value = String(fileLimit)
         var fileTotal = 0
         var fileRequest = 0
         var filterTimer = null
@@ -2449,6 +2532,12 @@ function adminAppHtml(
         var dirFileTotal = 0
         var dirFileRequest = 0
         var dirFileFilterTimer = null
+        var recentQuery = ''
+        var recentOffset = 0
+        var recentLimit = fileLimit
+        var recentTotal = 0
+        var recentRequest = 0
+        var recentFilterTimer = null
         function paintKey() {
           if (!loadedKey) {
             keyValue.textContent = '\u2022'.repeat(16)
@@ -2710,18 +2799,22 @@ function adminAppHtml(
           fileLimit = next
           dirLimit = next
           dirFileLimit = next
+          recentLimit = next
           pageSizeSelect.value = String(next)
           dirPageSizeSelect.value = String(next)
           dirFilePageSizeSelect.value = String(next)
+          if (recentOpenedPageSizeSelect) recentOpenedPageSizeSelect.value = String(next)
           try { localStorage.setItem(FILE_PAGE_SIZE_KEY, String(next)) } catch (error) {}
           fileOffset = 0
           dirOffset = 0
           dirFileOffset = 0
+          recentOffset = 0
           if (directoryPageId) {
             loadDirectoryFiles(0).catch(showLoadError)
           } else {
             loadFiles(0).catch(showLoadError)
             loadDirectories(0).catch(showLoadError)
+            if (recentOpenedTable) loadRecentOpened(0).catch(showRecentOpenedTabError)
           }
         }
         pageSizeSelect.addEventListener('change', function () {
@@ -2733,6 +2826,11 @@ function adminAppHtml(
         dirFilePageSizeSelect.addEventListener('change', function () {
           setPageSize(Number(dirFilePageSizeSelect.value))
         })
+        if (recentOpenedPageSizeSelect) {
+          recentOpenedPageSizeSelect.addEventListener('change', function () {
+            setPageSize(Number(recentOpenedPageSizeSelect.value))
+          })
+        }
         function renderDirectories(list) {
           if (!list.length) {
             directoriesList.innerHTML = '<li class="muted">' +
@@ -3065,6 +3163,179 @@ function adminAppHtml(
             loadDirectoryFiles((page - 1) * dirFileLimit).catch(showLoadError)
           },
         })
+        function showRecentOpenedTabError(error) {
+          if (!recentOpenedTabError) return
+          recentOpenedTabError.textContent = error
+            ? 'Could not load recently opened links: ' + (error.message || error)
+            : ''
+          recentOpenedTabError.hidden = !error
+        }
+        function renderRecentOpened(list) {
+          if (!recentOpenedTable) return
+          if (!list.length) {
+            recentOpenedTable.innerHTML = '<tr><td colspan="4">' +
+              (recentQuery ? 'No links match this filter.' : 'Nothing opened yet.') +
+              '</td></tr>'
+            return
+          }
+          recentOpenedTable.innerHTML = list.map(function (item) {
+            var badge = item.kind === 'directory'
+              ? 'DIR'
+              : item.kind === 'member'
+                ? 'MEMBER'
+                : 'FILE'
+            return '<tr>' +
+              '<td><span class="overview-badge">' + badge + '</span></td>' +
+              '<td><a href="' + escapeText(item.url) + '" rel="noreferrer">' +
+                escapeText(item.name) + '</a></td>' +
+              '<td title="' + escapeText(item.opened_at) + '">' +
+                escapeText(formatTime(item.opened_at)) + '</td>' +
+              '<td class="actions"><button type="button" class="button danger recent-remove" data-remove-opened-row="' + item.id + '">Remove</button></td>' +
+              '</tr>'
+          }).join('')
+        }
+        function renderRecentOpenedSummary(data) {
+          recentLimit = data.limit
+          recentTotal = data.total
+          var shown = data.entries.length
+          if (data.total === 0) {
+            recentOpenedCount.textContent = '0'
+          } else if (shown === 0) {
+            recentOpenedCount.textContent = 'showing 0 of ' + data.total.toLocaleString()
+          } else {
+            var start = data.offset + 1
+            var end = data.offset + shown
+            recentOpenedCount.textContent = 'showing ' +
+              start.toLocaleString() + '\u2013' +
+              end.toLocaleString() + ' of ' + data.total.toLocaleString()
+          }
+          if (clearRecentOpenedTab) clearRecentOpenedTab.disabled = data.total === 0
+          recentPrevPageBtn.disabled = data.offset <= 0
+          recentNextPageBtn.disabled = data.offset + data.limit >= data.total
+          var page = data.total === 0 ? 0 : Math.floor(data.offset / data.limit) + 1
+          var pages = data.total === 0 ? 0 : Math.ceil(data.total / data.limit)
+          renderPager({
+            info: recentPageInfo,
+            input: recentPageInput,
+            totalLabel: recentPageTotal,
+            page: page,
+            pages: pages,
+          })
+        }
+        function loadRecentOpened(offset) {
+          if (!recentOpenedTable) return Promise.resolve()
+          var targetOffset = typeof offset === 'number' ? offset : recentOffset
+          var requestId = ++recentRequest
+          var params = new URLSearchParams()
+          params.set('limit', String(recentLimit))
+          params.set('offset', String(targetOffset))
+          if (recentQuery) params.set('q', recentQuery)
+          return fetch('/api/admin/opened-recent?' + params.toString())
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (data) {
+              if (requestId !== recentRequest) return
+              if (data.entries.length === 0 && data.total > 0 && targetOffset > 0) {
+                var lastOffset = Math.floor((data.total - 1) / data.limit) * data.limit
+                if (lastOffset !== targetOffset) return loadRecentOpened(lastOffset)
+              }
+              recentOffset = targetOffset
+              renderRecentOpened(data.entries)
+              renderRecentOpenedSummary(data)
+              showRecentOpenedTabError(null)
+            })
+        }
+        function removeRecentOpenedRow(id) {
+          showRecentOpenedTabError(null)
+          return fetch('/api/admin/opened-recent/' + encodeURIComponent(id), {
+            method: 'DELETE',
+          })
+            .then(function (response) {
+              if (response.ok) return
+              return response.json()
+                .catch(function () { return {} })
+                .then(function (data) {
+                  throw new Error(data.error || ('HTTP ' + response.status))
+                })
+            })
+            .then(function () {
+              return Promise.all([loadRecentOpened(recentOffset), loadStats()])
+            })
+            .catch(function (error) {
+              showRecentOpenedTabError(error)
+            })
+        }
+        function clearRecentOpenedTabAll() {
+          showRecentOpenedTabError(null)
+          return fetch('/api/admin/opened-recent', {
+            method: 'DELETE',
+          })
+            .then(function (response) {
+              if (response.ok) return
+              return response.json()
+                .catch(function () { return {} })
+                .then(function (data) {
+                  throw new Error(data.error || ('HTTP ' + response.status))
+                })
+            })
+            .then(function () {
+              return Promise.all([loadRecentOpened(0), loadStats()])
+            })
+            .catch(function (error) {
+              showRecentOpenedTabError(error)
+            })
+        }
+        if (recentOpenedFilter) {
+          recentOpenedFilter.addEventListener('input', function () {
+            if (recentFilterTimer) clearTimeout(recentFilterTimer)
+            recentFilterTimer = setTimeout(function () {
+              recentFilterTimer = null
+              recentQuery = recentOpenedFilter.value.trim()
+              recentOffset = 0
+              loadRecentOpened(0).catch(showRecentOpenedTabError)
+            }, 250)
+          })
+        }
+        if (recentPrevPageBtn) {
+          recentPrevPageBtn.addEventListener('click', function () {
+            if (recentOffset <= 0) return
+            loadRecentOpened(Math.max(0, recentOffset - recentLimit)).catch(showRecentOpenedTabError)
+          })
+        }
+        if (recentNextPageBtn) {
+          recentNextPageBtn.addEventListener('click', function () {
+            if (recentOffset + recentLimit >= recentTotal) return
+            loadRecentOpened(recentOffset + recentLimit).catch(showRecentOpenedTabError)
+          })
+        }
+        if (recentPageInput) {
+          bindPageInput({
+            input: recentPageInput,
+            getCurrentPage: function () {
+              return Math.floor(recentOffset / recentLimit) + 1
+            },
+            getPages: function () {
+              return Math.ceil(recentTotal / recentLimit)
+            },
+            jump: function (page) {
+              loadRecentOpened((page - 1) * recentLimit).catch(showRecentOpenedTabError)
+            },
+          })
+        }
+        if (clearRecentOpenedTab) {
+          clearRecentOpenedTab.addEventListener('click', clearRecentOpenedTabAll)
+        }
+        if (recentOpenedTable) {
+          recentOpenedTable.addEventListener('click', function (event) {
+            var button = event.target.closest('[data-remove-opened-row]')
+            if (!button) return
+            removeRecentOpenedRow(button.getAttribute('data-remove-opened-row'))
+          })
+        }
         function load() {
           if (directoryPageId) {
             return loadDirectoryForPage(directoryPageId).then(function (current) {
@@ -3077,6 +3348,11 @@ function adminAppHtml(
           return loadDirectories(dirOffset)
             .then(function () {
               return loadFiles(fileOffset)
+            })
+            .then(function () {
+              if (recentOpenedTable) {
+                return loadRecentOpened(recentOffset).catch(showRecentOpenedTabError)
+              }
             })
             .then(function () {
               return loadStats()
@@ -4073,6 +4349,8 @@ function adminAppHtml(
         var recentList = document.querySelector('#recentList')
         var viewedRecentList = document.querySelector('#viewedRecentList')
         var recentOpenedList = document.querySelector('#recentOpenedList')
+        var clearRecentOpened = document.querySelector('#clearRecentOpened')
+        var recentOpenedError = document.querySelector('#recentOpenedError')
         function addStatCard(label, value, detail) {
           var card = document.createElement('div')
           card.className = 'stat-card'
@@ -4159,20 +4437,101 @@ function adminAppHtml(
             'No views yet.',
           )
         }
-        function renderOverviewOpened(list) {
+        function showRecentOpenedError(message) {
+          if (!recentOpenedError) return
+          recentOpenedError.textContent = message || ''
+          recentOpenedError.hidden = !message
+        }
+        function renderOverviewOpened(list, total) {
           if (!recentOpenedList) return
-          renderOverviewList(
-            recentOpenedList,
-            list.map(function (item) {
-              return {
-                kind: item.kind,
-                name: item.name,
-                url: item.url,
-                meta: formatTime(item.opened_at),
-              }
-            }),
-            'Nothing opened yet.',
-          )
+          if (recentOpenedShowAll) {
+            recentOpenedShowAll.hidden = !total
+            recentOpenedShowAll.textContent = 'Show all (' +
+              total.toLocaleString() + ') ' + String.fromCharCode(8594)
+          }
+          if (clearRecentOpened) {
+            clearRecentOpened.hidden = !list.length
+            clearRecentOpened.disabled = !list.length
+          }
+          recentOpenedList.replaceChildren()
+          if (!list.length) {
+            var empty = document.createElement('li')
+            empty.className = 'overview-empty'
+            empty.textContent = 'Nothing opened yet.'
+            recentOpenedList.append(empty)
+            return
+          }
+          for (var index = 0; index < list.length; index++) {
+            var item = list[index]
+            var row = document.createElement('li')
+            var badge = document.createElement('span')
+            badge.className = 'overview-badge'
+            badge.textContent = item.kind === 'directory'
+              ? 'DIR'
+              : item.kind === 'member'
+                ? 'MEMBER'
+                : 'FILE'
+            var link = document.createElement('a')
+            link.href = item.url
+            link.textContent = item.name
+            var meta = document.createElement('span')
+            meta.className = 'overview-meta'
+            meta.textContent = formatTime(item.opened_at)
+            var remove = document.createElement('button')
+            remove.type = 'button'
+            remove.className = 'button danger overview-remove'
+            remove.textContent = 'Remove'
+            remove.setAttribute('aria-label', 'Remove ' + item.name + ' from recently opened')
+            remove.dataset.removeOpened = String(item.id)
+            row.append(badge, link, meta, remove)
+            recentOpenedList.append(row)
+          }
+        }
+        function removeRecentOpened(id) {
+          showRecentOpenedError('')
+          return fetch('/api/admin/opened-recent/' + encodeURIComponent(id), {
+            method: 'DELETE',
+          })
+            .then(function (response) {
+              if (response.ok) return
+              return response.json()
+                .catch(function () { return {} })
+                .then(function (data) {
+                  throw new Error(data.error || ('HTTP ' + response.status))
+                })
+            })
+            .then(loadStats)
+            .catch(function (error) {
+              showRecentOpenedError('Could not remove link: ' + error.message)
+            })
+        }
+        function clearRecentOpenedAll() {
+          showRecentOpenedError('')
+          return fetch('/api/admin/opened-recent', {
+            method: 'DELETE',
+          })
+            .then(function (response) {
+              if (response.ok) return
+              return response.json()
+                .catch(function () { return {} })
+                .then(function (data) {
+                  throw new Error(data.error || ('HTTP ' + response.status))
+                })
+            })
+            .then(loadStats)
+            .catch(function (error) {
+              showRecentOpenedError('Could not clear links: ' + error.message)
+            })
+        }
+        if (recentOpenedList) {
+          recentOpenedList.addEventListener('click', function (event) {
+            var button = event.target.closest('[data-remove-opened]')
+            if (!button) return
+            removeRecentOpened(button.getAttribute('data-remove-opened'))
+          })
+        }
+        if (clearRecentOpened) {
+          clearRecentOpened.addEventListener('click', clearRecentOpenedAll)
         }
         function loadStats() {
           if (!statsCards) return Promise.resolve()
@@ -4188,7 +4547,10 @@ function adminAppHtml(
               renderStatsCards(data)
               renderOverviewRecent(data.recent || [])
               renderOverviewViewed(data.viewed_recent || [])
-              renderOverviewOpened(data.opened_recent || [])
+              renderOverviewOpened(
+                data.opened_recent || [],
+                data.opened_recent_total || 0,
+              )
             })
             .catch(function (error) {
               statsError.textContent = 'Could not load overview: ' + error.message
@@ -4219,6 +4581,9 @@ function adminAppHtml(
             }
           }
           if (tab === 'overview') loadStats()
+          if (tab === 'recent' && recentOpenedTable) {
+            loadRecentOpened(recentOffset).catch(showRecentOpenedTabError)
+          }
         }
         function syncAdminTab() {
           if (!adminTabs) return
@@ -5382,6 +5747,88 @@ export function createShareServer(
       return
     }
 
+    if (pathname === '/api/admin/opened-recent' && method === 'DELETE') {
+      let admin = requireApiKeySession(request, response, secrets, store)
+      if (!admin) return
+      store.clearOpened(admin.key_id)
+      response.writeHead(204, { 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+
+    if (pathname === '/api/admin/opened-recent' && method === 'GET') {
+      let admin = requireApiKeySession(request, response, secrets, store)
+      if (!admin) return
+      let limit = DEFAULT_ADMIN_PAGE_SIZE
+      let rawLimit = url.searchParams.get('limit')
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Number(rawLimit)
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Math.min(limit, MAX_ADMIN_PAGE_SIZE)
+      }
+
+      let offset = 0
+      let rawOffset = url.searchParams.get('offset')
+      if (rawOffset !== null && rawOffset !== '') {
+        if (!/^\d+$/.test(rawOffset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+        offset = Number(rawOffset)
+        if (!Number.isSafeInteger(offset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+      }
+
+      let page = store.listOpenedRecentPage({
+        api_key_id: admin.key_id,
+        query: url.searchParams.get('q') ?? '',
+        limit,
+        offset,
+      })
+      let entries = page.entries.map(entry => ({
+        id: entry.id,
+        kind: entry.kind,
+        name: entry.name,
+        url: entry.url,
+        opened_at: entry.opened_at,
+      }))
+      sendJson(response, 200, {
+        entries,
+        total: page.total,
+        limit,
+        offset,
+      })
+      return
+    }
+
+    let openedRecentRoute = /^\/api\/admin\/opened-recent\/(\d+)$/.exec(
+      pathname,
+    )
+    if (openedRecentRoute) {
+      if (method !== 'DELETE') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      let admin = requireApiKeySession(request, response, secrets, store)
+      if (!admin) return
+      if (!store.deleteOpened(admin.key_id, Number(openedRecentRoute[1]))) {
+        sendJson(response, 404, { error: 'Opened link not found' })
+        return
+      }
+      response.writeHead(204, { 'Cache-Control': 'no-store' })
+      response.end()
+      return
+    }
+
     if (pathname === '/api/admin/stats' && method === 'GET') {
       let admin = requireAdmin(request, response, secrets, store)
       if (!admin) return
@@ -5451,23 +5898,27 @@ export function createShareServer(
             url,
           }
         })
-      let opened_recent =
+      let openedPage =
         admin.role === 'api_key'
-          ? store
-              .openedRecent({ api_key_id: admin.key_id, limit: 5 })
-              .map(entry => ({
-                kind: entry.kind,
-                name: entry.name,
-                url: entry.url,
-                opened_at: entry.opened_at,
-              }))
+          ? store.listOpenedRecentPage({ api_key_id: admin.key_id, limit: 5 })
           : null
+      let opened_recent = openedPage
+        ? openedPage.entries.map(entry => ({
+            id: entry.id,
+            kind: entry.kind,
+            name: entry.name,
+            url: entry.url,
+            opened_at: entry.opened_at,
+          }))
+        : null
+      let opened_recent_total = openedPage ? openedPage.total : null
       sendJson(response, 200, {
         ...summary,
         api_keys,
         recent,
         viewed_recent,
         opened_recent,
+        opened_recent_total,
       })
       return
     }
