@@ -2202,6 +2202,13 @@ function adminAppHtml(
         </div>
       </div>`
 
+  let openedCardHtml = isMaster
+    ? ''
+    : `<div class="overview-card">
+            <h2>Recently opened by you</h2>
+            <ul id="recentOpenedList" class="overview-list"></ul>
+          </div>`
+
   let overviewTabHtml = `<section id="overviewTab" class="tab-panel" data-tab-panel="overview">
         <div id="statsCards" class="stats-grid"></div>
         <p id="statsError" class="error"></p>
@@ -2214,6 +2221,7 @@ function adminAppHtml(
             <h2>Recently viewed by others</h2>
             <ul id="viewedRecentList" class="overview-list"></ul>
           </div>
+          ${openedCardHtml}
         </div>
       </section>`
 
@@ -4062,6 +4070,7 @@ function adminAppHtml(
         var statsError = document.querySelector('#statsError')
         var recentList = document.querySelector('#recentList')
         var viewedRecentList = document.querySelector('#viewedRecentList')
+        var recentOpenedList = document.querySelector('#recentOpenedList')
         function addStatCard(label, value, detail) {
           var card = document.createElement('div')
           card.className = 'stat-card'
@@ -4104,7 +4113,11 @@ function adminAppHtml(
             var row = document.createElement('li')
             var badge = document.createElement('span')
             badge.className = 'overview-badge'
-            badge.textContent = item.kind === 'directory' ? 'DIR' : 'FILE'
+            badge.textContent = item.kind === 'directory'
+              ? 'DIR'
+              : item.kind === 'member'
+                ? 'MEMBER'
+                : 'FILE'
             var link = document.createElement('a')
             link.href = item.url
             link.textContent = item.name
@@ -4144,6 +4157,21 @@ function adminAppHtml(
             'No views yet.',
           )
         }
+        function renderOverviewOpened(list) {
+          if (!recentOpenedList) return
+          renderOverviewList(
+            recentOpenedList,
+            list.map(function (item) {
+              return {
+                kind: item.kind,
+                name: item.name,
+                url: item.url,
+                meta: formatTime(item.opened_at),
+              }
+            }),
+            'Nothing opened yet.',
+          )
+        }
         function loadStats() {
           if (!statsCards) return Promise.resolve()
           return fetch('/api/admin/stats')
@@ -4158,6 +4186,7 @@ function adminAppHtml(
               renderStatsCards(data)
               renderOverviewRecent(data.recent || [])
               renderOverviewViewed(data.viewed_recent || [])
+              renderOverviewOpened(data.opened_recent || [])
             })
             .catch(function (error) {
               statsError.textContent = 'Could not load overview: ' + error.message
