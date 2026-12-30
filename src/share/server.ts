@@ -1481,6 +1481,35 @@ function adminPage(brand: string, body: string): string {
   .api-key-expiry-edit select { width: auto; }
   .api-key-expiry-edit .api-key-relative input { width: 4.5rem; }
   .api-key-expiry-edit .api-key-expiry-exact { width: auto; }
+  @media (max-width: 40rem) {
+    #apiTab .table-wrap { overflow-x: visible; }
+    #apiTab table, #apiTab tbody { display: block; }
+    #apiTab thead { display: none; }
+    #apiTab table { margin-top: 0; }
+    #apiTab tbody { display: flex; flex-direction: column; gap: .65rem; margin-top: .65rem; }
+    #apiTab tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .3rem .5rem; padding: .6rem .7rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); }
+    #apiTab tbody td { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: .1rem .5rem; align-items: baseline; grid-column: 1 / -1; padding: 0; border: none; min-width: 0; font-size: .88rem; overflow-wrap: anywhere; }
+    #apiTab tbody td::before { content: attr(data-label); color: var(--muted); font-size: .78rem; }
+    #apiTab tbody td:not([data-label])::before { content: none; }
+    #apiTab .api-key-name { grid-column: 1; grid-row: 1; display: block; font-weight: 600; font-size: .95rem; overflow-wrap: anywhere; }
+    #apiTab td.api-key-state-cell { grid-column: 2; grid-row: 1; display: block; justify-self: end; }
+    #apiTab .api-key-name::before, #apiTab td.api-key-state-cell::before { content: none; }
+    #apiTab .api-key-code { align-items: center; }
+    #apiTab .api-key-code .api-key-cell { min-width: 0; }
+    #apiTab .api-key-code .api-key-value { flex: 1 1 auto; }
+    #apiTab tbody td.actions { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .1rem; white-space: normal; }
+    #apiTab tbody td.actions button { min-height: 2.25rem; padding: .45rem .75rem; font-size: .85rem; }
+    #apiTab .api-key-expiry-edit { grid-column: 2; min-width: 0; }
+    #apiTab .api-key-edit-error { grid-column: 2; }
+    #apiTab .api-key-expiry-edit select, #apiTab .api-key-expiry-edit input { max-width: 100%; min-width: 0; }
+    #apiTab .api-key-expiry-edit .api-key-expiry-exact { flex: 1 1 10rem; width: auto; }
+    #apiTab .api-key-rename { min-width: 0; }
+    #apiTab tbody tr.api-key-empty-row { display: block; padding: .2rem 0; border: none; background: transparent; }
+    #apiTab .api-key-empty-row td { display: block; color: var(--muted); }
+    #apiTab .api-key-empty-row td::before { content: none; }
+    #apiTab .api-key-create { grid-template-columns: 1fr; }
+    #apiTab .api-key-create button { width: 100%; }
+  }
   .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
   .upload-target[hidden] { display: none; }
   .upload-target label { margin-bottom: 0; white-space: nowrap; }
@@ -1643,6 +1672,7 @@ function adminAppHtml(
           apiKeysBody.replaceChildren()
           if (!list.length) {
             var emptyRow = document.createElement('tr')
+            emptyRow.className = 'api-key-empty-row'
             var emptyCell = document.createElement('td')
             emptyCell.colSpan = 7
             emptyCell.textContent = 'No API keys yet.'
@@ -1655,12 +1685,14 @@ function adminAppHtml(
             var row = document.createElement('tr')
             var nameCell = document.createElement('td')
             nameCell.className = 'api-key-name'
+            nameCell.dataset.label = 'Name'
             var nameText = document.createElement('span')
             nameText.textContent = item.name
             nameCell.append(nameText)
             row.append(nameCell)
             var keyCell = document.createElement('td')
             keyCell.className = 'api-key-code'
+            keyCell.dataset.label = 'Key'
             var keyCellBox = document.createElement('div')
             keyCellBox.className = 'api-key-cell'
             var keyCode = document.createElement('code')
@@ -1676,17 +1708,22 @@ function adminAppHtml(
             keyCell.append(keyCellBox)
             row.append(keyCell)
             var createdCell = document.createElement('td')
+            createdCell.dataset.label = 'Created'
             createdCell.textContent = formatTime(item.created_at)
             row.append(createdCell)
             var expiresCell = document.createElement('td')
             expiresCell.className = 'api-key-expires'
+            expiresCell.dataset.label = 'Expires'
             expiresCell.textContent = item.expires_at ? formatTime(item.expires_at) : 'Never'
             row.append(expiresCell)
             var lastUsedCell = document.createElement('td')
+            lastUsedCell.dataset.label = 'Last used'
             lastUsedCell.textContent = item.last_used_at ? formatTime(item.last_used_at) : '-'
             row.append(lastUsedCell)
             var state = apiKeyState(item)
             var stateCell = document.createElement('td')
+            stateCell.className = 'api-key-state-cell'
+            stateCell.dataset.label = 'State'
             var stateSpan = document.createElement('span')
             stateSpan.className = 'api-key-state'
             stateSpan.dataset.state = state
