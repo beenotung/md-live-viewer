@@ -153,7 +153,12 @@ test('API-key sessions record opened share links with upsert and dedupe, keeping
       headers: { cookie: aliceCookie },
     })
     assert.equal(emptyStats.status, 200)
-    assert.deepEqual((await emptyStats.json() as { opened_recent: unknown }).opened_recent, [])
+    let emptyStatsBody = (await emptyStats.json()) as {
+      opened_recent: unknown
+      opened_recent_total: unknown
+    }
+    assert.deepEqual(emptyStatsBody.opened_recent, [])
+    assert.equal(emptyStatsBody.opened_recent_total, 0)
 
     // Opening the share-page data with A's admin cookie records loose file,
     // directory and member targets.
@@ -402,10 +407,12 @@ test('GET /api/admin/stats reports opened_recent per API key (limit 5), newest f
       headers: { cookie: masterCookie },
     })
     assert.equal(masterResponse.status, 200)
-    assert.equal(
-      (await masterResponse.json() as { opened_recent: unknown }).opened_recent,
-      null,
-    )
+    let masterBody = (await masterResponse.json()) as {
+      opened_recent: unknown
+      opened_recent_total: unknown
+    }
+    assert.equal(masterBody.opened_recent, null)
+    assert.equal(masterBody.opened_recent_total, null)
 
     let aliceResponse = await fetch(`${harness.base}/api/admin/stats`, {
       headers: { cookie: aliceCookie },
@@ -423,7 +430,9 @@ test('GET /api/admin/stats reports opened_recent per API key (limit 5), newest f
         url: string
         opened_at: string
       }[]
+      opened_recent_total: number
     }
+    assert.equal(aliceBody.opened_recent_total, 7)
     assert.deepEqual(
       aliceBody.opened_recent.map(item => ({
         id: typeof item.id === 'number' && item.id > 0,
@@ -495,7 +504,9 @@ test('GET /api/admin/stats reports opened_recent per API key (limit 5), newest f
         url: string
         opened_at: string
       }[]
+      opened_recent_total: number
     }
+    assert.equal(bobBody.opened_recent_total, 2)
     assert.deepEqual(
       bobBody.opened_recent.map(item => ({
         id: typeof item.id === 'number' && item.id > 0,
@@ -677,6 +688,209 @@ test('DELETE /api/admin/opened-recent removes own rows or clears the key and rej
         .map(row => row.slug),
       ['bob-dir'],
     )
+  } finally {
+    await harness.close()
+  }
+})
+
+test('GET /api/admin/opened-recent pages and filters only the caller key history', async () => {
+  let harness = await startServer()
+  try {
+    let alice = harness.store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_list_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let bob = harness.store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_list_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let masterCookie = await login(harness.base, 'a_opened_test_key_1234567890')
+    let aliceCookie = await login(harness.base, alice.key)
+    let bobCookie = await login(harness.base, bob.key)
+
+    for (let index = 0; index < 25; index++) {
+      let minute = String(index).padStart(2, '0')
+      harness.store.recordOpened({
+        api_key_id: alice.id,
+        kind: index === 3 ? 'member' : index === 7 ? 'directory' : 'file',
+        slug: `row-${minute}`,
+        directory: index === 3 ? 'docs' : undefined,
+        name:
+          index === 4 || index === 17 ? `Report ${index}` : `Alice ${index}`,
+        url:
+          index === 7
+            ? '/d/docs'
+            : index === 3
+              ? '/d/docs/row-03'
+              : `/f/row-${minute}`,
+        now: `2026-12-30T10:${minute}:00.000Z`,
+      })
+    }
+    harness.store.recordOpened({
+      api_key_id: bob.id,
+      kind: 'file',
+      slug: 'bob-0',
+      name: 'Bob 0',
+      url: '/f/bob-0',
+      now: '2026-12-30T11:00:00.000Z',
+    })
+    harness.store.recordOpened({
+      api_key_id: bob.id,
+      kind: 'file',
+      slug: 'bob-1',
+      name: 'Bob 1',
+      url: '/f/bob-1',
+      now: '2026-12-30T11:01:00.000Z',
+    })
+
+    type OpenedListPage = {
+      entries: {
+        id: number
+        kind: string
+        name: string
+        url: string
+        opened_at: string
+      }[]
+      total: number
+      limit: number
+      offset: number
+    }
+    async function getPage(
+      query: string,
+      cookie: string = aliceCookie,
+    ): Promise<OpenedListPage> {
+      let response = await fetch(
+        `${harness.base}/api/admin/opened-recent${query}`,
+        { headers: { cookie } },
+      )
+      assert.equal(response.status, 200, query)
+      return (await response.json()) as OpenedListPage
+    }
+    let expectedNames = Array.from({ length: 25 }, (_, position) => {
+      let index = 24 - position
+      return index === 4 || index === 17 ? `Report ${index}` : `Alice ${index}`
+    })
+
+    assert.equal(
+      (await fetch(`${harness.base}/api/admin/opened-recent`)).status,
+      401,
+    )
+    let master = await fetch(`${harness.base}/api/admin/opened-recent`, {
+      headers: { cookie: masterCookie },
+    })
+    assert.equal(master.status, 403)
+    assert.deepEqual(await master.json(), {
+      error: 'API key session required',
+    })
+
+    // Default page size is 50; all 25 rows are returned (no cap) newest first.
+    let all = await getPage('')
+    assert.equal(all.limit, 50)
+    assert.equal(all.offset, 0)
+    assert.equal(all.total, 25)
+    assert.equal(all.entries.length, 25)
+    assert.deepEqual(
+      Object.keys(all.entries[0]).sort(),
+      ['id', 'kind', 'name', 'opened_at', 'url'],
+    )
+    assert.deepEqual(
+      all.entries.map(entry => entry.name),
+      expectedNames,
+    )
+    assert.equal(new Set(all.entries.map(entry => entry.id)).size, 25)
+    let member = all.entries.find(entry => entry.name === 'Alice 3')!
+    assert.equal(member.kind, 'member')
+    assert.equal(member.url, '/d/docs/row-03')
+    let directory = all.entries.find(entry => entry.name === 'Alice 7')!
+    assert.equal(directory.kind, 'directory')
+    assert.equal(directory.url, '/d/docs')
+
+    // Paging walks the whole list: 10 + 10 + 5 rows.
+    let firstPage = await getPage('?limit=10&offset=0')
+    assert.equal(firstPage.total, 25)
+    assert.equal(firstPage.limit, 10)
+    assert.equal(firstPage.offset, 0)
+    assert.deepEqual(
+      firstPage.entries.map(entry => entry.name),
+      expectedNames.slice(0, 10),
+    )
+    let secondPage = await getPage('?limit=10&offset=10')
+    assert.equal(secondPage.total, 25)
+    assert.deepEqual(
+      secondPage.entries.map(entry => entry.name),
+      expectedNames.slice(10, 20),
+    )
+    let thirdPage = await getPage('?limit=10&offset=20')
+    assert.equal(thirdPage.total, 25)
+    assert.deepEqual(
+      thirdPage.entries.map(entry => entry.name),
+      expectedNames.slice(20, 25),
+    )
+    assert.deepEqual(
+      [...firstPage.entries, ...secondPage.entries, ...thirdPage.entries].map(
+        entry => entry.name,
+      ),
+      expectedNames,
+    )
+    let pastEnd = await getPage('?offset=30')
+    assert.equal(pastEnd.total, 25)
+    assert.deepEqual(pastEnd.entries, [])
+
+    // limit clamps to 200.
+    let clamped = await getPage('?limit=500')
+    assert.equal(clamped.limit, 200)
+    assert.equal(clamped.total, 25)
+    assert.equal(clamped.entries.length, 25)
+
+    // q matches name or url case-insensitively and total follows the filter.
+    let byName = await getPage('?q=REPORT')
+    assert.equal(byName.total, 2)
+    assert.deepEqual(
+      byName.entries.map(entry => entry.name),
+      ['Report 17', 'Report 4'],
+    )
+    let byUrl = await getPage('?q=%2Fd%2Fdocs')
+    assert.equal(byUrl.total, 2)
+    assert.deepEqual(
+      byUrl.entries.map(entry => entry.name),
+      ['Alice 7', 'Alice 3'],
+    )
+    let pageFiltered = await getPage('?q=Alice&limit=10&offset=10')
+    assert.equal(pageFiltered.total, 23)
+    assert.equal(pageFiltered.entries.length, 10)
+    let noMatch = await getPage('?q=does-not-exist')
+    assert.equal(noMatch.total, 0)
+    assert.deepEqual(noMatch.entries, [])
+
+    // Only the caller's own rows are visible.
+    let bobPage = await getPage('', bobCookie)
+    assert.equal(bobPage.total, 2)
+    assert.deepEqual(
+      bobPage.entries.map(entry => entry.name),
+      ['Bob 1', 'Bob 0'],
+    )
+    let aliceLookingForBob = await getPage('?q=Bob')
+    assert.equal(aliceLookingForBob.total, 0)
+
+    // Invalid limit/offset are rejected with 400.
+    for (let value of ['-1', 'abc', '0', '1.5']) {
+      let response = await fetch(
+        `${harness.base}/api/admin/opened-recent?limit=${value}`,
+        { headers: { cookie: aliceCookie } },
+      )
+      assert.equal(response.status, 400, `limit=${value}`)
+      assert.deepEqual(await response.json(), { error: 'Invalid limit' })
+    }
+    for (let value of ['-1', 'abc', '1.5']) {
+      let response = await fetch(
+        `${harness.base}/api/admin/opened-recent?offset=${value}`,
+        { headers: { cookie: aliceCookie } },
+      )
+      assert.equal(response.status, 400, `offset=${value}`)
+      assert.deepEqual(await response.json(), { error: 'Invalid offset' })
+    }
   } finally {
     await harness.close()
   }

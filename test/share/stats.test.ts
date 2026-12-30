@@ -39,6 +39,7 @@ type StatsResponse = {
     url: string
     opened_at: string
   }[] | null
+  opened_recent_total: number | null
 }
 
 async function login(base: string, key: string): Promise<string> {
@@ -111,6 +112,7 @@ test('GET /api/admin/stats sums scoped content and reports recent items', async 
       recent: [],
       viewed_recent: [],
       opened_recent: null,
+      opened_recent_total: null,
     })
 
     let masterDoc = store.createFileWithVersion(
