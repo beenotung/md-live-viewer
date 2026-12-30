@@ -2138,9 +2138,9 @@ function adminAppHtml(
   let tabsHtml = !isDirectoryPage
     ? `<nav id="adminTabs" class="tabs" role="tablist" aria-label="Admin sections">
         <button type="button" class="tab active" role="tab" data-tab="overview" aria-selected="true">Overview</button>
-        ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : ''}
         <button type="button" class="tab" role="tab" data-tab="dirs" aria-selected="false">Directories</button>
         <button type="button" class="tab" role="tab" data-tab="files" aria-selected="false">Files</button>
+        ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : ''}
       </nav>`
     : ''
 

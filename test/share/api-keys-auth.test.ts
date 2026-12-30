@@ -266,7 +266,7 @@ test('admin page shows key management to the master and the key name to an API-k
     let masterTabs = [
       ...masterHtml.matchAll(/data-tab="([^"]+)"/g),
     ].map(match => match[1])
-    assert.deepEqual(masterTabs, ['overview', 'api', 'dirs', 'files'])
+    assert.deepEqual(masterTabs, ['overview', 'dirs', 'files', 'api'])
     assert.match(
       masterHtml,
       /id="overviewTab" class="tab-panel" data-tab-panel="overview"/,
