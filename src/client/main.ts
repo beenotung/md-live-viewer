@@ -2174,6 +2174,54 @@ function forgetFile(file: string) {
 }
 
 // ---------------------------------------------------------------------------
+// Recently viewed shares (shown on the admin Overview tab)
+// ---------------------------------------------------------------------------
+
+const RECENT_VIEWED_KEY = 'md-live-viewer:recent-viewed'
+const MAX_RECENT_VIEWED = 20
+
+type RecentViewed = {
+  kind: 'file' | 'directory'
+  slug: string
+  name: string
+  url: string
+  at: string
+}
+
+function rememberViewedShare(item: {
+  kind: 'file' | 'directory'
+  slug: string
+  name: string
+  url: string
+}) {
+  try {
+    let raw = localStorage.getItem(RECENT_VIEWED_KEY)
+    let parsed: unknown = raw ? JSON.parse(raw) : []
+    let list: RecentViewed[] = Array.isArray(parsed)
+      ? parsed.filter(
+          entry =>
+            entry &&
+            typeof entry === 'object' &&
+            typeof (entry as RecentViewed).slug === 'string' &&
+            typeof (entry as RecentViewed).url === 'string',
+        )
+      : []
+    list = list.filter(
+      entry =>
+        !(entry.kind === item.kind && entry.slug === item.slug) &&
+        entry.url !== item.url,
+    )
+    list.unshift({ ...item, at: new Date().toISOString() })
+    localStorage.setItem(
+      RECENT_VIEWED_KEY,
+      JSON.stringify(list.slice(0, MAX_RECENT_VIEWED)),
+    )
+  } catch {
+    // private mode / disabled storage: viewing still works
+  }
+}
+
+// ---------------------------------------------------------------------------
 // File palette (Ctrl/Cmd + P)
 // ---------------------------------------------------------------------------
 
@@ -4922,6 +4970,12 @@ async function bootFiles(config: ServerConfig) {
       return
     }
     let directory = (await directoryResponse.json()) as SharedDirectory
+    rememberViewedShare({
+      kind: 'directory',
+      slug: directory.slug,
+      name: directory.title || directory.slug,
+      url: `/d/${encodeURIComponent(directory.slug)}`,
+    })
     renderDirectoryPage(directory, share_key)
     return
   }
@@ -4958,6 +5012,14 @@ async function bootFiles(config: ServerConfig) {
   let file = (await response.json()) as SharedFile
   if (file.directory_slug) currentDirectorySlug = file.directory_slug
   currentDirectoryFilename = file.directory_slug ? file.filename : null
+  rememberViewedShare({
+    kind: 'file',
+    slug: file.slug,
+    name: file.title || file.filename || file.slug,
+    url: file.directory_slug
+      ? `/d/${encodeURIComponent(file.directory_slug)}/${encodeURIComponent(file.slug)}`
+      : `/f/${encodeURIComponent(file.slug)}`,
+  })
 
   currentFilePath = null
   currentIndex = null
