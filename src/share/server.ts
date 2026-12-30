@@ -1581,7 +1581,7 @@ function adminAppHtml(
         <h2>API keys</h2>
         <p class="muted api-keys-muted">API keys are admin keys scoped to the holder's own files and directories; they cannot manage API keys.</p>
         <div class="api-key-create">
-          <label>Name <input id="apiKeyName" placeholder="optional — unnamed" autocomplete="off"></label>
+          <label>Name <input id="apiKeyName" placeholder="optional — e.g. alice-laptop, crm-bot" autocomplete="off"></label>
           <div class="api-key-expiry">
             <label>Expires
               <select id="apiKeyExpiryMode">
