@@ -1391,6 +1391,7 @@ function adminPage(brand: string, body: string): string {
   .header-directory { font-weight: 400; color: var(--fg); overflow-wrap: anywhere; }
   .header-directory[hidden] { display: none; }
   .header-actions { display: flex; align-items: center; gap: .5rem; }
+  .admin-version { font-size: .8rem; color: var(--muted); white-space: nowrap; }
   main { max-width: 52rem; margin: 2rem auto; padding: 0 1rem; }
   .card { max-width: 24rem; margin: 4rem auto; padding: 1.5rem; border: 1px solid var(--border); border-radius: .6rem; background: var(--panel); }
   .card-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
@@ -2302,6 +2303,7 @@ function adminAppHtml(
     brand,
     `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerIdentity" class="header-identity" data-role="${admin.role}">${escapeHtml(identity)}</span><span id="headerDirectory" class="header-directory" hidden></span></div>
       <div class="header-actions">
+        <span id="adminVersion" class="admin-version" title="md-share version">v${escapeHtml(PACKAGE_VERSION)}</span>
         <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
         <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
       </div>
