@@ -278,11 +278,12 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.match(apiTabHtml, /id="keyBox"/)
     assert.match(apiTabHtml, /id="apiKeysSection"/)
     assert.doesNotMatch(apiTabHtml, /id="drop"/)
+    assert.ok(masterHtml.indexOf('id="drop"') < masterHtml.indexOf('id="adminTabs"'))
     let filesTabHtml = masterHtml.slice(
       masterHtml.indexOf('id="filesTab"'),
       masterHtml.indexOf('id="directoryView"'),
     )
-    assert.match(filesTabHtml, /id="drop"/)
+    assert.doesNotMatch(filesTabHtml, /id="drop"/)
     assert.match(filesTabHtml, /id="files"/)
     let dirsTabHtml = masterHtml.slice(
       masterHtml.indexOf('id="dirsTab"'),
@@ -333,7 +334,9 @@ test('admin page shows key management to the master and the key name to an API-k
     )
     assert.deepEqual(apiTabs, ['dirs', 'files'])
     assert.doesNotMatch(apiHtml, /id="apiTab"/)
-    assert.match(apiHtml, /id="filesTab"[^>]*>\s*<div id="drop"/)
+    assert.match(apiHtml, /<main>\s*<div id="drop"/)
+    assert.ok(apiHtml.indexOf('id="drop"') < apiHtml.indexOf('id="adminTabs"'))
+    assert.match(apiHtml, /id="filesTab"[^>]*>\s*<div class="filter-row"/)
 
     assert.ok(harness.store.updateApiKey(alice.id, { name: 'alice-wong' }))
     let renamedPage = await fetch(`${harness.base}/admin`, {

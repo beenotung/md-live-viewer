@@ -1432,7 +1432,7 @@ function adminPage(brand: string, body: string): string {
   .dir-create label { margin-bottom: 0; }
   .dir-create button { margin-top: 0; }
   .header-identity { font-size: .8rem; color: var(--muted); margin-left: .5rem; padding: .1rem .45rem; border: 1px solid var(--border); border-radius: 999px; white-space: nowrap; }
-  .tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 .9rem; border-bottom: 1px solid var(--border); }
+  .tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin: 1rem 0 .9rem; border-bottom: 1px solid var(--border); }
   .tab { margin: 0; padding: .45rem .8rem; border: 1px solid transparent; border-bottom: none; border-radius: .45rem .45rem 0 0; background: transparent; color: var(--muted); font: inherit; font-size: .9rem; font-weight: 500; cursor: pointer; }
   .tab:hover { color: var(--fg); background: var(--accent-soft); }
   .tab.active { color: var(--accent); border-color: var(--border); border-bottom-color: var(--panel); background: var(--panel); }
@@ -2140,7 +2140,6 @@ function adminAppHtml(
       </section>`
 
   let filesTabHtml = `<section id="filesTab" class="tab-panel" data-tab-panel="files">
-        ${isDirectoryPage ? '' : dropZoneHtml}
         <div class="filter-row">
           <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
           <span id="filterCount" class="muted"></span>
@@ -2176,7 +2175,7 @@ function adminAppHtml(
       </div>
     </header>
     <main>
-      ${isDirectoryPage ? dropZoneHtml : ''}
+      ${dropZoneHtml}
       ${tabsHtml}
       <div id="links" class="links"></div>
       <section id="adminHome"${isDirectoryPage ? ' hidden' : ''}>
