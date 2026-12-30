@@ -94,12 +94,18 @@ test('a fresh database has the directory shape', async () => {
     assert.ok(columnMap.has('edit_key'))
     assert.equal(columnMap.get('edit_key')?.notnull, 0)
 
+    assert.ok(columnMap.has('owner_id'))
+    assert.equal(columnMap.get('owner_id')?.notnull, 0)
+
     let foreignKeys = db
       .prepare('PRAGMA foreign_key_list(file)')
       .all() as unknown as { table: string; from: string; to: string }[]
     assert.deepEqual(
-      foreignKeys.map(fk => [fk.table, fk.from, fk.to]),
-      [['directory', 'directory_id', 'id']],
+      foreignKeys.map(fk => [fk.table, fk.from, fk.to]).sort(),
+      [
+        ['api_key', 'owner_id', 'id'],
+        ['directory', 'directory_id', 'id'],
+      ],
     )
 
     let indexes = db
@@ -141,7 +147,43 @@ test('a fresh database has the directory shape', async () => {
         'created_at',
         'updated_at',
         'deleted_at',
+        'owner_id',
       ],
+    )
+
+    let apiKeyColumns = db
+      .prepare('PRAGMA table_info(api_key)')
+      .all() as unknown as {
+      name: string
+      notnull: number
+      pk: number
+    }[]
+    assert.deepEqual(
+      apiKeyColumns.map(column => column.name),
+      [
+        'id',
+        'name',
+        'key',
+        'created_at',
+        'expires_at',
+        'revoked_at',
+        'last_used_at',
+      ],
+    )
+    assert.equal(apiKeyColumns.find(column => column.name === 'key')?.notnull, 1)
+    let apiKeyIndexes = db
+      .prepare('PRAGMA index_list(api_key)')
+      .all() as unknown as { name: string; unique: number }[]
+    assert.ok(
+      apiKeyIndexes.some(index => index.unique === 1),
+      'api_key.key must be unique',
+    )
+    let directoryForeignKeys = db
+      .prepare('PRAGMA foreign_key_list(directory)')
+      .all() as unknown as { table: string; from: string; to: string }[]
+    assert.deepEqual(
+      directoryForeignKeys.map(fk => [fk.table, fk.from, fk.to]),
+      [['api_key', 'owner_id', 'id']],
     )
   } finally {
     db.close()
@@ -297,11 +339,89 @@ test('a pending migration writes its row with a fingerprint', async () => {
     assert.equal(rows[1].id, 'denormalise-current-version')
     assert.match(rows[1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(rows[rows.length - 1].seq, MIGRATIONS.length)
-    assert.equal(rows[rows.length - 1].id, 'create-directory')
+    assert.equal(rows[rows.length - 1].id, 'add-api-keys')
     assert.match(rows[rows.length - 1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(userVersion(db), LATEST_VERSION)
   } finally {
     db.close()
+  }
+})
+
+test('a v4 database upgrades to v5 with existing rows owned by the master', async () => {
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mdv-migrations-'))
+  let file = path.join(dir, 'store.db')
+  try {
+    let db = await newDb(file)
+    for (let migration of MIGRATIONS.slice(0, 4)) {
+      migration.up(db)
+      db.exec(`PRAGMA user_version = ${migration.version}`)
+    }
+    db.exec(/* sql */ `
+      CREATE TABLE schema_migration (
+        seq         INTEGER PRIMARY KEY,
+        id          TEXT NOT NULL UNIQUE,
+        fingerprint TEXT,
+        applied_at  TEXT NOT NULL
+      );
+    `)
+    let appliedAt = '2026-12-01T00:00:00.000Z'
+    let v4Fingerprint = schemaFingerprint(db)
+    let insert = db.prepare(
+      /* sql */ `INSERT INTO schema_migration (seq, id, fingerprint, applied_at)
+         VALUES (?, ?, ?, ?)`,
+    )
+    for (let index = 0; index < 4; index++) {
+      let migration = MIGRATIONS[index]
+      insert.run(
+        migration.version,
+        migration.id,
+        migration.version === 4 ? v4Fingerprint : null,
+        appliedAt,
+      )
+    }
+    db.exec(/* sql */ `
+      INSERT INTO directory (slug, title, view_key, edit_key, created_at, updated_at)
+      VALUES ('docs', 'Docs', 'v_docs', 'e_docs', '2026-12-01', '2026-12-01');
+      INSERT INTO file (
+        slug, directory_id, view_key, edit_key, created_at, updated_at, current_version
+      ) VALUES ('notes', NULL, 'v_notes', 'e_notes', '2026-12-01', '2026-12-01', 1);
+      INSERT INTO file_version (
+        file_id, version, filename, size, title, mime_type, created_at, updated_at
+      ) VALUES (1, 1, 'notes.md', 5, 'Notes', 'text/markdown', '2026-12-01', '2026-12-01');
+    `)
+    db.close()
+
+    db = await newDb(file)
+    migrate(db)
+    let rows = ledger(db)
+    assert.equal(rows.length, MIGRATIONS.length)
+    assert.equal(rows[3].id, 'create-directory')
+    assert.equal(rows[3].fingerprint, v4Fingerprint)
+    assert.equal(rows[4].seq, 5)
+    assert.equal(rows[4].id, 'add-api-keys')
+    assert.match(rows[4].fingerprint ?? '', /^[0-9a-f]{64}$/)
+    assert.equal(userVersion(db), LATEST_VERSION)
+    assert.equal(rows[4].fingerprint, schemaFingerprint(db))
+
+    let directory = db
+      .prepare('SELECT owner_id FROM directory WHERE id = 1')
+      .get() as { owner_id: number | null }
+    assert.equal(directory.owner_id, null)
+    let storedFile = db
+      .prepare('SELECT owner_id, slug FROM file WHERE id = 1')
+      .get() as { owner_id: number | null; slug: string }
+    assert.equal(storedFile.slug, 'notes')
+    assert.equal(storedFile.owner_id, null)
+    assert.equal(
+      (db.prepare('SELECT COUNT(*) AS count FROM api_key').get() as {
+        count: number
+      }).count,
+      0,
+    )
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+    db.close()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 

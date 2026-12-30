@@ -14,6 +14,7 @@ type AdminDirectoryRow = {
   share_url: string
   view_key: string
   edit_key: string
+  owner_id: number | null
   updated_at: string
   file_count: number
 }
@@ -124,6 +125,7 @@ test('GET /api/admin/directories pages, searches and clamps', async () => {
         'edit_key',
         'file_count',
         'id',
+        'owner_id',
         'share_url',
         'slug',
         'title',

@@ -1006,13 +1006,168 @@ function verifyValue(
   }
 }
 
+export type AdminIdentity =
+  | { role: 'master'; key_id: null }
+  | { role: 'api_key'; key_id: number; name: string }
+
+type AdminAuthResult =
+  | { ok: true; admin: AdminIdentity }
+  | { ok: false; status: number; message: string }
+
+/**
+ * Resolve the admin session cookie to the master key or a live API key. An
+ * API-key session is re-checked against the database on every request, so
+ * revoking or expiring the key ends sessions already handed out.
+ */
+function resolveAdmin(
+  request: http.IncomingMessage,
+  secrets: ShareSecrets,
+  store: Store,
+): AdminAuthResult {
+  let cookies = parseCookies(request.headers.cookie)
+  let payload = verifyValue(cookies[ADMIN_COOKIE], secrets.cookieSecret)
+  if (!payload || payload.role !== 'admin') {
+    return { ok: false, status: 401, message: 'Unauthorized' }
+  }
+  if (payload.key_id === undefined || payload.key_id === null) {
+    return { ok: true, admin: { role: 'master', key_id: null } }
+  }
+  let key_id = Number(payload.key_id)
+  if (!Number.isInteger(key_id) || key_id < 1) {
+    return { ok: false, status: 401, message: 'Unauthorized' }
+  }
+  let row = store.getApiKey(key_id)
+  if (!row) {
+    return { ok: false, status: 401, message: 'Unauthorized' }
+  }
+  let now = new Date().toISOString()
+  if (row.revoked_at) {
+    return { ok: false, status: 401, message: 'This API key was revoked' }
+  }
+  if (row.expires_at && row.expires_at <= now) {
+    return { ok: false, status: 401, message: 'This API key has expired' }
+  }
+  store.touchApiKeyLastUsed(key_id, now)
+  return {
+    ok: true,
+    admin: { role: 'api_key', key_id, name: row.name },
+  }
+}
+
 function isAdmin(
   request: http.IncomingMessage,
   secrets: ShareSecrets,
+  store: Store,
 ): boolean {
-  let cookies = parseCookies(request.headers.cookie)
-  let payload = verifyValue(cookies[ADMIN_COOKIE], secrets.cookieSecret)
-  return payload?.role === 'admin'
+  return resolveAdmin(request, secrets, store).ok
+}
+
+function hasAdminCookie(request: http.IncomingMessage): boolean {
+  return Boolean(parseCookies(request.headers.cookie)[ADMIN_COOKIE])
+}
+
+type AdminKeyLogin =
+  | { ok: true; key_id: number | null }
+  | { ok: false; kind: 'wrong' | 'expired' | 'revoked'; message: string }
+
+/** Resolve a key typed at login: the master key or an active API key. */
+function checkAdminKey(
+  store: Store,
+  secrets: ShareSecrets,
+  key: string,
+  now: string,
+): AdminKeyLogin {
+  let given = Buffer.from(key)
+  let expected = Buffer.from(secrets.adminKey)
+  if (given.length === expected.length && timingSafeEqual(given, expected)) {
+    return { ok: true, key_id: null }
+  }
+  if (!key) {
+    return { ok: false, kind: 'wrong', message: 'Wrong admin key' }
+  }
+  let row = store.findApiKeyByKey(key)
+  if (!row) {
+    return { ok: false, kind: 'wrong', message: 'Wrong admin key' }
+  }
+  if (row.revoked_at) {
+    return { ok: false, kind: 'revoked', message: 'This API key was revoked' }
+  }
+  if (row.expires_at && row.expires_at <= now) {
+    return { ok: false, kind: 'expired', message: 'This API key has expired' }
+  }
+  store.touchApiKeyLastUsed(row.id, now)
+  return { ok: true, key_id: row.id }
+}
+
+function requireAdmin(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  secrets: ShareSecrets,
+  store: Store,
+): AdminIdentity | null {
+  let auth = resolveAdmin(request, secrets, store)
+  if (!auth.ok) {
+    sendJson(response, auth.status, { error: auth.message })
+    return null
+  }
+  return auth.admin
+}
+
+function requireMaster(
+  request: http.IncomingMessage,
+  response: http.ServerResponse,
+  secrets: ShareSecrets,
+  store: Store,
+): AdminIdentity | null {
+  let admin = requireAdmin(request, response, secrets, store)
+  if (!admin) return null
+  if (admin.role !== 'master') {
+    sendJson(response, 403, { error: 'Master key required' })
+    return null
+  }
+  return admin
+}
+
+function apiKeyScope(admin: AdminIdentity): number | undefined {
+  return admin.role === 'api_key' ? admin.key_id : undefined
+}
+
+function adminOwnsFile(
+  store: Store,
+  admin: AdminIdentity,
+  file: FileRow,
+): boolean {
+  if (admin.role === 'master') return true
+  if (file.owner_id === admin.key_id) return true
+  if (file.directory_id === null) return false
+  return store.getDirectory(file.directory_id)?.owner_id === admin.key_id
+}
+
+function adminOwnsDirectory(
+  admin: AdminIdentity,
+  directory: DirectoryRow,
+): boolean {
+  return admin.role === 'master' || directory.owner_id === admin.key_id
+}
+
+function apiKeyJson(row: {
+  id: number
+  name: string
+  key: string
+  created_at: string
+  expires_at: string | null
+  revoked_at: string | null
+  last_used_at: string | null
+}) {
+  return {
+    id: row.id,
+    name: row.name,
+    key: row.key,
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    revoked_at: row.revoked_at,
+    last_used_at: row.last_used_at,
+  }
 }
 
 function isSecure(request: http.IncomingMessage): boolean {
@@ -1188,6 +1343,44 @@ function adminPage(brand: string, body: string): string {
   .dir-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
   .dir-create label { margin-bottom: 0; }
   .dir-create button { margin-top: 0; }
+  .header-identity { font-size: .8rem; color: var(--muted); margin-left: .5rem; padding: .1rem .45rem; border: 1px solid var(--border); border-radius: 999px; white-space: nowrap; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 .9rem; border-bottom: 1px solid var(--border); }
+  .tab { margin: 0; padding: .45rem .8rem; border: 1px solid transparent; border-bottom: none; border-radius: .45rem .45rem 0 0; background: transparent; color: var(--muted); font: inherit; font-size: .9rem; font-weight: 500; cursor: pointer; }
+  .tab:hover { color: var(--fg); background: var(--accent-soft); }
+  .tab.active { color: var(--accent); border-color: var(--border); border-bottom-color: var(--panel); background: var(--panel); }
+  .tab-panel[hidden] { display: none; }
+  .links:empty { display: none; }
+  .api-key-create { display: grid; grid-template-columns: 1fr 1.5fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
+  .api-key-create label { margin-bottom: 0; }
+  .api-key-create button { margin-top: 0; }
+  .api-key-expiry { display: flex; flex-wrap: wrap; gap: .4rem; align-items: end; }
+  .api-key-expiry > label { flex: 1 1 7rem; min-width: 0; }
+  .api-key-expiry select, .api-key-expiry input {
+    padding: .5rem;
+    border: 1px solid var(--input-border);
+    border-radius: .4rem;
+    background: var(--panel);
+    color: var(--fg);
+    font: inherit;
+  }
+  .api-key-expiry select { width: 100%; }
+  .api-key-expiry > label select { width: 100%; }
+  .api-key-relative { display: inline-flex; flex-wrap: wrap; gap: .3rem; align-items: center; min-width: 0; }
+  .api-key-relative input { width: 5rem; }
+  .api-key-relative select { width: auto; }
+  #apiKeyExact { flex: 1 1 12rem; min-width: 0; width: auto; }
+  .api-key-expiry [hidden] { display: none; }
+  .dir-create input, .api-key-create input { min-width: 0; }
+  @media (max-width: 32rem) {
+    .dir-create, .api-key-create { grid-template-columns: 1fr; }
+  }
+  .api-key-code { word-break: break-all; }
+  .api-key-code code { font-size: .82rem; }
+  .api-key-state { font-size: .85rem; }
+  .api-key-state[data-state='active'] { color: var(--accent); }
+  .api-key-state[data-state='revoked'] { color: var(--danger); }
+  .api-key-state[data-state='expired'] { color: var(--warning); }
+  .api-keys-muted { margin-top: .25rem; }
   .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
   .upload-target[hidden] { display: none; }
   .upload-target label { margin-bottom: 0; white-space: nowrap; }
@@ -1245,17 +1438,265 @@ function adminLoginHtml(brand: string, error?: string): string {
   )
 }
 
-function adminAppHtml(brand: string): string {
-  return adminPage(
-    brand,
-    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerDirectory" class="header-directory" hidden></span></div>
-      <div class="header-actions">
-        <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
-        <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
-      </div>
-    </header>
-    <main>
-      <div id="drop" class="drop">
+function adminAppHtml(
+  brand: string,
+  admin: AdminIdentity,
+  isDirectoryPage = false,
+): string {
+  let isMaster = admin.role === 'master'
+  let identity = admin.role === 'master' ? 'Master key' : admin.name
+  let masterKeyBoxHtml = isMaster && !isDirectoryPage
+    ? `<details id="keyBox" class="key-box">
+        <summary>Master key</summary>
+        <div class="key-row">
+          <code id="adminKeyValue">••••••••••••••••</code>
+          <button id="revealKey" type="button" class="button neutral">Reveal</button>
+          <button id="copyKey" type="button" class="button">Copy</button>
+        </div>
+        <p class="muted">Master key: anyone with it can manage every API key and every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
+      </details>`
+    : ''
+  let apiKeysHtml = isMaster && !isDirectoryPage
+    ? `<section id="apiKeysSection">
+        <h2>API keys</h2>
+        <p class="muted api-keys-muted">API keys are admin keys scoped to the holder's own files and directories; they cannot manage API keys.</p>
+        <div class="api-key-create">
+          <label>Name <input id="apiKeyName" placeholder="e.g. alice" autocomplete="off"></label>
+          <div class="api-key-expiry">
+            <label>Expires
+              <select id="apiKeyExpiryMode">
+                <option value="never" selected>Never</option>
+                <option value="relative">Relative</option>
+                <option value="exact">Exact time</option>
+              </select>
+            </label>
+            <span id="apiKeyRelativeRow" class="api-key-relative" hidden>
+              <input id="apiKeyRelativeAmount" type="number" min="1" step="1" value="7" aria-label="Expiry amount">
+              <select id="apiKeyRelativeUnit" aria-label="Expiry unit">
+                <option value="days" selected>days</option>
+                <option value="hours">hours</option>
+              </select>
+            </span>
+            <input id="apiKeyExact" type="datetime-local" hidden aria-label="Exact expiry time">
+          </div>
+          <button id="createApiKey" type="button">Create API key</button>
+        </div>
+        <p id="apiKeyError" class="error"></p>
+        <div id="newApiKey" class="key-box" hidden>
+          <div id="newApiKeyLabel" class="muted"></div>
+          <div class="key-row">
+            <code id="newApiKeyValue"></code>
+            <button id="newApiKeyCopy" type="button" class="button">Copy</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Key</th><th>Created</th><th>Expires</th><th>Last used</th><th>State</th><th>Actions</th></tr></thead>
+            <tbody id="apiKeys"></tbody>
+          </table>
+        </div>
+      </section>`
+    : ''
+  let apiKeysScript = isMaster && !isDirectoryPage
+    ? `
+        var apiKeyName = document.querySelector('#apiKeyName')
+        var apiKeyExpiryMode = document.querySelector('#apiKeyExpiryMode')
+        var apiKeyRelativeRow = document.querySelector('#apiKeyRelativeRow')
+        var apiKeyRelativeAmount = document.querySelector('#apiKeyRelativeAmount')
+        var apiKeyRelativeUnit = document.querySelector('#apiKeyRelativeUnit')
+        var apiKeyExact = document.querySelector('#apiKeyExact')
+        var createApiKeyBtn = document.querySelector('#createApiKey')
+        var apiKeyError = document.querySelector('#apiKeyError')
+        var newApiKey = document.querySelector('#newApiKey')
+        var newApiKeyLabel = document.querySelector('#newApiKeyLabel')
+        var newApiKeyValue = document.querySelector('#newApiKeyValue')
+        var newApiKeyCopy = document.querySelector('#newApiKeyCopy')
+        var apiKeysBody = document.querySelector('#apiKeys')
+        function apiKeyState(item) {
+          if (item.revoked_at) return 'revoked'
+          if (item.expires_at && new Date(item.expires_at).getTime() <= Date.now()) return 'expired'
+          return 'active'
+        }
+        function renderApiKeys(list) {
+          apiKeysBody.replaceChildren()
+          if (!list.length) {
+            var emptyRow = document.createElement('tr')
+            var emptyCell = document.createElement('td')
+            emptyCell.colSpan = 7
+            emptyCell.textContent = 'No API keys yet.'
+            emptyRow.append(emptyCell)
+            apiKeysBody.append(emptyRow)
+            return
+          }
+          for (var index = 0; index < list.length; index++) {
+            var item = list[index]
+            var row = document.createElement('tr')
+            var nameCell = document.createElement('td')
+            nameCell.textContent = item.name
+            row.append(nameCell)
+            var keyCell = document.createElement('td')
+            keyCell.className = 'api-key-code'
+            var keyCode = document.createElement('code')
+            keyCode.textContent = item.key
+            keyCell.append(keyCode, ' ')
+            var copyBtn = document.createElement('button')
+            copyBtn.type = 'button'
+            copyBtn.className = 'button neutral'
+            copyBtn.dataset.copy = item.key
+            copyBtn.textContent = 'Copy'
+            keyCell.append(copyBtn)
+            row.append(keyCell)
+            var createdCell = document.createElement('td')
+            createdCell.textContent = formatTime(item.created_at)
+            row.append(createdCell)
+            var expiresCell = document.createElement('td')
+            expiresCell.textContent = item.expires_at ? formatTime(item.expires_at) : 'Never'
+            row.append(expiresCell)
+            var lastUsedCell = document.createElement('td')
+            lastUsedCell.textContent = item.last_used_at ? formatTime(item.last_used_at) : '-'
+            row.append(lastUsedCell)
+            var state = apiKeyState(item)
+            var stateCell = document.createElement('td')
+            var stateSpan = document.createElement('span')
+            stateSpan.className = 'api-key-state'
+            stateSpan.dataset.state = state
+            stateSpan.textContent = state
+            stateCell.append(stateSpan)
+            row.append(stateCell)
+            var actionsCell = document.createElement('td')
+            actionsCell.className = 'actions'
+            if (state !== 'revoked') {
+              var revokeBtn = document.createElement('button')
+              revokeBtn.type = 'button'
+              revokeBtn.className = 'button danger'
+              revokeBtn.dataset.revoke = String(item.id)
+              revokeBtn.dataset.revokeName = item.name
+              revokeBtn.textContent = 'Revoke'
+              actionsCell.append(revokeBtn)
+            }
+            row.append(actionsCell)
+            apiKeysBody.append(row)
+          }
+        }
+        function loadApiKeys() {
+          return fetch('/api/admin/api-keys')
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (data) {
+              renderApiKeys(data.api_keys || [])
+            })
+            .catch(function (error) {
+              apiKeyError.textContent = 'Could not load API keys: ' + error.message
+            })
+        }
+        function updateExpiryFields() {
+          var mode = apiKeyExpiryMode.value
+          apiKeyRelativeRow.hidden = mode !== 'relative'
+          apiKeyExact.hidden = mode !== 'exact'
+          apiKeyRelativeAmount.required = mode === 'relative'
+          apiKeyExact.required = mode === 'exact'
+        }
+        apiKeyExpiryMode.addEventListener('change', updateExpiryFields)
+        updateExpiryFields()
+        createApiKeyBtn.addEventListener('click', function () {
+          var name = apiKeyName.value.trim()
+          if (!name) {
+            apiKeyError.textContent = 'Name is required'
+            return
+          }
+          var payload = { name: name, expires_at: null }
+          var mode = apiKeyExpiryMode.value
+          if (mode === 'relative') {
+            var amount = Number(apiKeyRelativeAmount.value)
+            if (!isFinite(amount) || amount <= 0 || Math.floor(amount) !== amount) {
+              apiKeyError.textContent = 'Relative expiry must be a positive whole number'
+              return
+            }
+            var unit = apiKeyRelativeUnit.value
+            if ((unit === 'days' && amount > 3650) || (unit === 'hours' && amount > 3650 * 24)) {
+              apiKeyError.textContent = 'Expiry must be at most 3650 days (10 years)'
+              return
+            }
+            var expiresAt = new Date(
+              Date.now() + amount * (unit === 'hours' ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000)
+            )
+            payload.expires_at = expiresAt.toISOString()
+          } else if (mode === 'exact') {
+            var exactValue = apiKeyExact.value.trim()
+            if (!exactValue) {
+              apiKeyError.textContent = 'Choose an exact expiry time'
+              return
+            }
+            var exactDate = new Date(exactValue)
+            if (isNaN(exactDate.getTime())) {
+              apiKeyError.textContent = 'Invalid expiry time'
+              return
+            }
+            payload.expires_at = exactDate.toISOString()
+          }
+          apiKeyError.textContent = ''
+          fetch('/api/admin/api-keys', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          })
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (data) {
+              var created = data.api_key
+              apiKeyName.value = ''
+              apiKeyExpiryMode.value = 'never'
+              apiKeyRelativeAmount.value = '7'
+              apiKeyRelativeUnit.value = 'days'
+              apiKeyExact.value = ''
+              updateExpiryFields()
+              newApiKey.hidden = false
+              newApiKeyLabel.textContent =
+                'New API key for ' + created.name +
+                (created.expires_at ? ' · Expires ' + formatTime(created.expires_at) : ' · Never expires') +
+                ' (copy it now or from the list below):'
+              newApiKeyValue.textContent = created.key
+              newApiKeyCopy.dataset.copy = created.key
+              loadApiKeys()
+            })
+            .catch(function (error) {
+              apiKeyError.textContent = error.message
+            })
+        })
+        apiKeysBody.addEventListener('click', function (event) {
+          var button = event.target.closest('[data-revoke]')
+          if (!button) return
+          var id = button.dataset.revoke
+          var name = button.dataset.revokeName || ''
+          if (!confirm('Revoke API key "' + name + '"? Anyone using it will be signed out.')) return
+          apiKeyError.textContent = ''
+          fetch('/api/admin/api-keys/' + id + '/revoke', { method: 'POST' })
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function () {
+              loadApiKeys()
+            })
+            .catch(function (error) {
+              apiKeyError.textContent = error.message
+            })
+        })
+        loadApiKeys()
+      `
+    : ''
+
+  let dropZoneHtml = `<div id="drop" class="drop">
         <div id="dropHint" class="drop-hint">Drop files, a folder or a .zip</div>
         <div id="dropTarget" class="drop-target" hidden></div>
         <div class="drop-picker">or <label for="file"><u>choose files</u></label> or <label for="folder"><u>choose a folder</u></label></div>
@@ -1286,26 +1727,30 @@ function adminAppHtml(brand: string): string {
           <button id="zipChooserUnpack" type="button">Unpack into a new folder</button>
           <button id="zipChooserCancel" type="button" class="button neutral">Cancel</button>
         </div>
-      </div>
-      <div id="links" class="links"></div>
-      <details id="keyBox" class="key-box">
-        <summary>Admin key</summary>
-        <div class="key-row">
-          <code id="adminKeyValue">••••••••••••••••</code>
-          <button id="revealKey" type="button" class="button neutral">Reveal</button>
-          <button id="copyKey" type="button" class="button">Copy</button>
-        </div>
-        <p class="muted">Master key: anyone with it can manage every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
-      </details>
-      <section id="adminHome">
-        <h2>Create directory</h2>
+      </div>`
+
+  let apiTabHtml = isMaster && !isDirectoryPage
+    ? `<section id="apiTab" class="tab-panel" data-tab-panel="api" hidden>
+        ${masterKeyBoxHtml}
+        ${apiKeysHtml}
+      </section>`
+    : ''
+
+  let tabsHtml = !isDirectoryPage
+    ? `<nav id="adminTabs" class="tabs" role="tablist" aria-label="Admin sections">
+        ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : ''}
+        <button type="button" class="tab" role="tab" data-tab="dirs" aria-selected="false">Directories</button>
+        <button type="button" class="tab active" role="tab" data-tab="files" aria-selected="true">Files</button>
+      </nav>`
+    : ''
+
+  let dirsTabHtml = `<section id="dirsTab" class="tab-panel" data-tab-panel="dirs" hidden>
         <div class="dir-create">
           <label>Name <input id="dirTitle" placeholder="e.g. Team handbook"></label>
           <label>Slug <input id="dirSlug" placeholder="blank = from name"></label>
           <button id="createDir" type="button">Create directory</button>
         </div>
         <p id="dirError" class="error"></p>
-        <h2>Directories</h2>
         <div class="filter-row">
           <input id="dirFilter" type="search" placeholder="Filter by title or slug" autocomplete="off">
           <span id="dirFilterCount" class="muted"></span>
@@ -1327,7 +1772,10 @@ function adminAppHtml(brand: string): string {
           <span id="dirPageInfo" class="muted pager-info" hidden>Page <input id="dirPageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="dirPageTotal">1</span></span>
           <button id="nextDirPage" type="button" class="button neutral">Next</button>
         </div>
-        <h2>Files</h2>
+      </section>`
+
+  let filesTabHtml = `<section id="filesTab" class="tab-panel" data-tab-panel="files">
+        ${isDirectoryPage ? '' : dropZoneHtml}
         <div class="filter-row">
           <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
           <span id="filterCount" class="muted"></span>
@@ -1352,6 +1800,24 @@ function adminAppHtml(brand: string): string {
           <span id="pageInfo" class="muted pager-info" hidden>Page <input id="pageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="pageTotal">1</span></span>
           <button id="nextPage" type="button" class="button neutral">Next</button>
         </div>
+      </section>`
+
+  return adminPage(
+    brand,
+    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerIdentity" class="header-identity" data-role="${admin.role}">${escapeHtml(identity)}</span><span id="headerDirectory" class="header-directory" hidden></span></div>
+      <div class="header-actions">
+        <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
+        <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
+      </div>
+    </header>
+    <main>
+      ${isDirectoryPage ? dropZoneHtml : ''}
+      ${tabsHtml}
+      <div id="links" class="links"></div>
+      <section id="adminHome"${isDirectoryPage ? ' hidden' : ''}>
+        ${apiTabHtml}
+        ${dirsTabHtml}
+        ${filesTabHtml}
       </section>
       <section id="directoryView" hidden>
         <h2 id="directoryHeading"></h2>
@@ -1493,32 +1959,34 @@ function adminAppHtml(brand: string): string {
             keyValue.textContent = '\u2022'.repeat(Math.min(loadedKey.length, 32))
           }
         }
-        keyBox.addEventListener('toggle', function () {
-          if (!keyBox.open || loadedKey) return
-          fetch('/api/admin/key')
-            .then(function (res) {
-              return res.ok ? res.json() : Promise.reject(res.status)
-            })
-            .then(function (data) {
-              loadedKey = data.key
-              paintKey()
-            })
-            .catch(function () {
-              keyValue.textContent = 'Could not load the key'
-            })
-        })
-        revealKey.addEventListener('click', function () {
-          revealed = !revealed
-          revealKey.textContent = revealed ? 'Hide' : 'Reveal'
-          paintKey()
-        })
-        copyKey.addEventListener('click', function () {
-          if (!loadedKey) return
-          navigator.clipboard.writeText(loadedKey).then(function () {
-            copyKey.textContent = 'Copied'
-            setTimeout(function () { copyKey.textContent = 'Copy' }, 1500)
+        if (keyBox) {
+          keyBox.addEventListener('toggle', function () {
+            if (!keyBox.open || loadedKey) return
+            fetch('/api/admin/key')
+              .then(function (res) {
+                return res.ok ? res.json() : Promise.reject(res.status)
+              })
+              .then(function (data) {
+                loadedKey = data.key
+                paintKey()
+              })
+              .catch(function () {
+                keyValue.textContent = 'Could not load the key'
+              })
           })
-        })
+          revealKey.addEventListener('click', function () {
+            revealed = !revealed
+            revealKey.textContent = revealed ? 'Hide' : 'Reveal'
+            paintKey()
+          })
+          copyKey.addEventListener('click', function () {
+            if (!loadedKey) return
+            navigator.clipboard.writeText(loadedKey).then(function () {
+              copyKey.textContent = 'Copied'
+              setTimeout(function () { copyKey.textContent = 'Copy' }, 1500)
+            })
+          })
+        }
         function escapeText(text) {
           return String(text).replace(/[&<>"]/g, function (c) {
             return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]
@@ -3089,6 +3557,50 @@ function adminAppHtml(brand: string): string {
             directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
           }
         }
+        var adminTabs = document.querySelector('#adminTabs')
+        function currentAdminTab() {
+          var tab = location.hash.replace(/^#/, '')
+          var buttons = adminTabs ? adminTabs.querySelectorAll('[data-tab]') : []
+          for (var index = 0; index < buttons.length; index++) {
+            if (buttons[index].getAttribute('data-tab') === tab) return tab
+          }
+          return 'files'
+        }
+        function applyAdminTab(tab) {
+          var panels = document.querySelectorAll('[data-tab-panel]')
+          for (var panelIndex = 0; panelIndex < panels.length; panelIndex++) {
+            panels[panelIndex].hidden =
+              panels[panelIndex].getAttribute('data-tab-panel') !== tab
+          }
+          if (adminTabs) {
+            var buttons = adminTabs.querySelectorAll('[data-tab]')
+            for (var buttonIndex = 0; buttonIndex < buttons.length; buttonIndex++) {
+              var button = buttons[buttonIndex]
+              var active = button.getAttribute('data-tab') === tab
+              button.classList.toggle('active', active)
+              button.setAttribute('aria-selected', active ? 'true' : 'false')
+            }
+          }
+        }
+        function syncAdminTab() {
+          if (!adminTabs) return
+          applyAdminTab(currentAdminTab())
+        }
+        if (adminTabs) {
+          adminTabs.addEventListener('click', function (event) {
+            var button = event.target.closest('[data-tab]')
+            if (!button || !adminTabs.contains(button)) return
+            var tab = button.getAttribute('data-tab')
+            if (location.hash === '#' + tab) {
+              applyAdminTab(tab)
+              return
+            }
+            location.hash = tab
+          })
+          window.addEventListener('hashchange', syncAdminTab)
+          syncAdminTab()
+        }
+        ${apiKeysScript}
         load().catch(showLoadError)
       })()
     </script>`,
@@ -3110,12 +3622,16 @@ function sendHtml(
   response.end(body)
 }
 
-function adminCookie(secrets: ShareSecrets, secure: boolean): string {
+function adminCookie(
+  secrets: ShareSecrets,
+  secure: boolean,
+  key_id?: number,
+): string {
   let maxAge = ADMIN_DAYS * 24 * 60 * 60
-  let value = signValue(
-    { role: 'admin', exp: Date.now() + maxAge * 1000 },
-    secrets.cookieSecret,
-  )
+  let payload: Record<string, unknown> = { role: 'admin' }
+  if (key_id !== undefined) payload.key_id = key_id
+  payload.exp = Date.now() + maxAge * 1000
+  let value = signValue(payload, secrets.cookieSecret)
   return `${ADMIN_COOKIE}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`
 }
 
@@ -3171,7 +3687,7 @@ function directoryKeyKind(
   store: Store,
   directory: DirectoryRow,
 ): KeyKind {
-  if (isAdmin(request, secrets)) return 'admin'
+  if (isAdmin(request, secrets, store)) return 'admin'
 
   let cookies = parseCookies(request.headers.cookie)
   let payload = verifyValue(
@@ -3221,12 +3737,12 @@ function keyKindFor(
   file: FileRow,
 ): KeyKind {
   if (file.directory_id !== null) {
-    if (isAdmin(request, secrets)) return 'admin'
+    if (isAdmin(request, secrets, store)) return 'admin'
     let directory = store.getDirectory(file.directory_id)
     if (!directory || directory.deleted_at) return null
     return directoryKeyKind(request, secrets, store, directory)
   }
-  if (isAdmin(request, secrets)) return 'admin'
+  if (isAdmin(request, secrets, store)) return 'admin'
 
   let cookies = parseCookies(request.headers.cookie)
   let payload = verifyValue(
@@ -3270,7 +3786,7 @@ function isViewer(
   store: Store,
   file_id: number,
 ): boolean {
-  if (isAdmin(request, secrets)) return true
+  if (isAdmin(request, secrets, store)) return true
 
   let file = store.getFile(file_id)
   if (!file) return false
@@ -3456,6 +3972,48 @@ function loadOrCreateSecret(
   return { value, created: true }
 }
 
+function readSecret(file: string): string | null {
+  try {
+    let value = fs.readFileSync(file, 'utf8').trim()
+    return value || null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Load `<data>/master-key`, creating it on first run. A data directory from
+ * before the rename has `admin-key` instead: adopt it by renaming it to
+ * `master-key` so the key value (and every existing link/session) keeps
+ * working. When both files exist, the new `master-key` wins.
+ */
+export function loadOrCreateMasterKey(dataDir: string): {
+  value: string
+  created: boolean
+  legacyRenamed: boolean
+} {
+  let masterKeyFile = path.join(dataDir, 'master-key')
+  let legacyKeyFile = path.join(dataDir, 'admin-key')
+  let existing = readSecret(masterKeyFile)
+  if (existing) {
+    return { value: existing, created: false, legacyRenamed: false }
+  }
+  let legacy = readSecret(legacyKeyFile)
+  if (legacy) {
+    fs.mkdirSync(dataDir, { recursive: true })
+    if (fs.existsSync(masterKeyFile)) fs.rmSync(masterKeyFile, { force: true })
+    fs.renameSync(legacyKeyFile, masterKeyFile)
+    try {
+      fs.chmodSync(masterKeyFile, 0o600)
+    } catch {
+      // best effort: the legacy file keeps its own mode if chmod is denied
+    }
+    return { value: legacy, created: false, legacyRenamed: true }
+  }
+  let secret = loadOrCreateSecret(masterKeyFile, { bytes: 24, prefix: 'a_' })
+  return { value: secret.value, created: secret.created, legacyRenamed: false }
+}
+
 export function createShareServer(
   options: CliOptions,
   secrets: ShareSecrets,
@@ -3547,6 +4105,44 @@ export function createShareServer(
       )
       return none
     }
+  }
+
+  async function adminFileRows(
+    page: ReturnType<Store['listFilesPage']>,
+    owner_id: number | undefined,
+  ) {
+    let directorySlugs = new Map(
+      store
+        .listDirectories({ includeDeleted: true, owner_id })
+        .map(directory => [directory.id, directory.slug]),
+    )
+    return Promise.all(
+      page.files.map(async item => {
+        let { file, version } = item
+        return {
+          id: file.id,
+          slug: file.slug,
+          directory_id: file.directory_id,
+          directory_slug:
+            file.directory_id === null
+              ? null
+              : (directorySlugs.get(file.directory_id) ?? null),
+          owner_id: file.owner_id,
+          title: version?.title ?? '',
+          filename: version?.filename ?? '',
+          mime_type: version?.mime_type ?? '',
+          viewer: version ? resolveViewer(uploadsDir, version) : 'download',
+          size: version?.size ?? 0,
+          version: version?.version ?? 0,
+          total_size: item.total_size ?? 0,
+          version_count: item.version_count ?? 0,
+          updated_at: version?.updated_at ?? file.updated_at,
+          share_expires_at: file.view_expires_at,
+          view_key: file.view_key,
+          edit_key: file.edit_key,
+        }
+      }),
+    )
   }
 
   /**
@@ -3890,21 +4486,26 @@ export function createShareServer(
       }
       let key = new URLSearchParams(body).get('key')?.trim() ?? ''
 
-      // The admin key works here too: it buys a session, not a file cookie, so
-      // the master key never has to travel in a URL.
-      let given = Buffer.from(key)
-      let expected = Buffer.from(secrets.adminKey)
-      if (
-        given.length === expected.length &&
-        timingSafeEqual(given, expected)
-      ) {
+      // An admin key (master or API) works here too: it buys a session, not a
+      // file cookie, so the key never has to travel in a URL.
+      let login = checkAdminKey(store, secrets, key, new Date().toISOString())
+      if (login.ok) {
         clearFailures('view-key', request)
         response.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
-          'Set-Cookie': adminCookie(secrets, isSecure(request)),
+          'Set-Cookie': adminCookie(
+            secrets,
+            isSecure(request),
+            login.key_id ?? undefined,
+          ),
         })
         response.end(JSON.stringify({ ok: true, admin: true }))
+        return
+      }
+      if (login.kind !== 'wrong') {
+        recordFailure('view-key', request)
+        sendJson(response, 401, { error: login.message })
         return
       }
 
@@ -3961,19 +4562,133 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/key' && method === 'GET') {
-      if (!isAdmin(request, secrets)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      if (!requireMaster(request, response, secrets, store)) return
       sendJson(response, 200, { key: secrets.adminKey })
       return
     }
 
-    if (pathname === '/api/admin/files' && method === 'GET') {
-      if (!isAdmin(request, secrets)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+    if (pathname === '/api/admin/api-keys' && method === 'GET') {
+      if (!requireMaster(request, response, secrets, store)) return
+      sendJson(response, 200, {
+        api_keys: store.listApiKeys().map(apiKeyJson),
+      })
+      return
+    }
+
+    if (pathname === '/api/admin/api-keys' && method === 'POST') {
+      if (!requireMaster(request, response, secrets, store)) return
+      let body: string
+      try {
+        body = await readBody(request)
+      } catch {
+        sendJson(response, 413, { error: 'Request too large' })
         return
       }
+      let input: {
+        name?: unknown
+        expires_at?: unknown
+        expires_in_days?: unknown
+      }
+      try {
+        input = JSON.parse(body) as typeof input
+      } catch {
+        sendJson(response, 400, { error: 'Expected a JSON body' })
+        return
+      }
+      let name = String(input?.name ?? '').trim().slice(0, 200)
+      if (!name) {
+        sendJson(response, 400, { error: 'Name is required' })
+        return
+      }
+      let hasExpiresAt =
+        input?.expires_at !== undefined &&
+        input?.expires_at !== null &&
+        input?.expires_at !== ''
+      let hasExpiresInDays =
+        input?.expires_in_days !== undefined &&
+        input?.expires_in_days !== null &&
+        input?.expires_in_days !== ''
+      if (hasExpiresAt && hasExpiresInDays) {
+        sendJson(response, 400, {
+          error: 'Send either expires_at or expires_in_days, not both',
+        })
+        return
+      }
+      let nowDate = new Date()
+      let now = nowDate.toISOString()
+      let expires_at: string | null = null
+      if (hasExpiresAt) {
+        if (typeof input.expires_at !== 'string') {
+          sendJson(response, 400, { error: 'Invalid expires_at' })
+          return
+        }
+        let date = new Date(input.expires_at)
+        if (Number.isNaN(date.getTime())) {
+          sendJson(response, 400, { error: 'Invalid expires_at' })
+          return
+        }
+        expires_at = date.toISOString()
+      } else if (hasExpiresInDays) {
+        let days = input.expires_in_days
+        if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
+          sendJson(response, 400, {
+            error: 'expires_in_days must be a positive number',
+          })
+          return
+        }
+        if (days > 3650) {
+          sendJson(response, 400, {
+            error: 'expires_in_days must be at most 3650 (10 years)',
+          })
+          return
+        }
+        let targetMs = nowDate.getTime() + days * 24 * 60 * 60 * 1000
+        expires_at = new Date(Math.round(targetMs / 1000) * 1000).toISOString()
+      }
+      try {
+        let created = store.createApiKey({
+          name,
+          key: randomKey('a_'),
+          expires_at,
+          now,
+        })
+        sendJson(response, 201, { api_key: apiKeyJson(created) })
+      } catch (error) {
+        let message = (error as Error).message
+        if (/UNIQUE constraint failed/i.test(message)) {
+          sendJson(response, 409, { error: 'Key already in use' })
+          return
+        }
+        sendJson(response, 500, { error: message })
+      }
+      return
+    }
+
+    let revokeApiKeyRoute = /^\/api\/admin\/api-keys\/(\d+)\/revoke$/.exec(
+      pathname,
+    )
+    if (revokeApiKeyRoute) {
+      if (method !== 'POST') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      if (!requireMaster(request, response, secrets, store)) return
+      let updated = store.revokeApiKey(
+        Number(revokeApiKeyRoute[1]),
+        new Date().toISOString(),
+      )
+      if (!updated) {
+        sendJson(response, 404, { error: 'API key not found' })
+        return
+      }
+      sendJson(response, 200, { api_key: apiKeyJson(updated) })
+      return
+    }
+
+    if (pathname === '/api/admin/files' && method === 'GET') {
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
       let directory_id: number | null | undefined
       let filter = url.searchParams.get('directory_id')
       if (filter !== null) {
@@ -4015,52 +4730,22 @@ export function createShareServer(
         }
       }
 
-      let directorySlugs = new Map(
-        store
-          .listDirectories({ includeDeleted: true })
-          .map(directory => [directory.id, directory.slug]),
-      )
       let page = store.listFilesPage({
         directory_id,
+        owner_id,
         query: url.searchParams.get('q') ?? '',
         limit,
         offset,
       })
-      let files = await Promise.all(
-        page.files.map(async item => {
-          let { file, version } = item
-          return {
-            id: file.id,
-            slug: file.slug,
-            directory_id: file.directory_id,
-            directory_slug:
-              file.directory_id === null
-                ? null
-                : (directorySlugs.get(file.directory_id) ?? null),
-            title: version?.title ?? '',
-            filename: version?.filename ?? '',
-            mime_type: version?.mime_type ?? '',
-            viewer: version ? resolveViewer(uploadsDir, version) : 'download',
-            size: version?.size ?? 0,
-            version: version?.version ?? 0,
-            total_size: item.total_size ?? 0,
-            version_count: item.version_count ?? 0,
-            updated_at: version?.updated_at ?? file.updated_at,
-            share_expires_at: file.view_expires_at,
-            view_key: file.view_key,
-            edit_key: file.edit_key,
-          }
-        }),
-      )
+      let files = await adminFileRows(page, owner_id)
       sendJson(response, 200, { files, total: page.total, limit, offset })
       return
     }
 
     if (pathname === '/api/admin/files' && method === 'POST') {
-      if (!isAdmin(request, secrets)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
 
       let suppliedView = decodeHeader(request.headers['x-view-key']).trim()
       let suppliedEdit = decodeHeader(request.headers['x-edit-key']).trim()
@@ -4069,7 +4754,11 @@ export function createShareServer(
       let directory: DirectoryRow | null = null
       if (suppliedDirectory) {
         directory = store.getDirectoryBySlug(suppliedDirectory)
-        if (!directory || directory.deleted_at) {
+        if (
+          !directory ||
+          directory.deleted_at ||
+          (admin.role === 'api_key' && directory.owner_id !== admin.key_id)
+        ) {
           sendJson(response, 404, { error: 'Directory not found' })
           return
         }
@@ -4127,6 +4816,7 @@ export function createShareServer(
             directory_id: directory?.id ?? null,
             view_key: view_key,
             edit_key: edit_key,
+            owner_id: owner_id ?? null,
             now,
           },
           { filename, size, title, mime_type: mime, now },
@@ -4192,9 +4882,21 @@ export function createShareServer(
         sendJson(response, 405, { error: 'Method not allowed' })
         return
       }
+      let auth = resolveAdmin(request, secrets, store)
       if (!canEdit(request, secrets, store, id)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+        if (!auth.ok && hasAdminCookie(request)) {
+          sendJson(response, auth.status, { error: auth.message })
+        } else {
+          sendJson(response, 401, { error: 'Unauthorized' })
+        }
         return
+      }
+      if (auth.ok && auth.admin.role === 'api_key') {
+        let file = store.getFile(id)
+        if (!file || !adminOwnsFile(store, auth.admin, file)) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
       }
       if (!store.restoreVersion(id, version_number, new Date().toISOString())) {
         sendJson(response, 404, { error: 'Version not found or not deleted' })
@@ -4212,6 +4914,8 @@ export function createShareServer(
       let id = Number(adminFile[1])
       let action = adminFile[2]
       let version_number = adminFile[3] ? Number(adminFile[3]) : null
+      let auth = resolveAdmin(request, secrets, store)
+      let admin = auth.ok ? auth.admin : null
       // Writes are for the edit key too; destructive admin ops stay admin-only.
       let byEditKey =
         action === 'rotate-edit' ||
@@ -4226,10 +4930,21 @@ export function createShareServer(
         ? canEdit(request, secrets, store, id)
         : action === 'versions'
           ? isViewer(request, secrets, store, id)
-          : isAdmin(request, secrets)
+          : admin !== null
       if (!allowed) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+        if (!auth.ok && hasAdminCookie(request)) {
+          sendJson(response, auth.status, { error: auth.message })
+        } else {
+          sendJson(response, 401, { error: 'Unauthorized' })
+        }
         return
+      }
+      if (admin?.role === 'api_key') {
+        let file = store.getFile(id)
+        if (!file || !adminOwnsFile(store, admin, file)) {
+          sendJson(response, 404, { error: 'File not found' })
+          return
+        }
       }
       if (method === 'GET' && action === 'keys') {
         let file = store.getFile(id)
@@ -4512,10 +5227,9 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories' && method === 'GET') {
-      if (!isAdmin(request, secrets)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
       let limit = DEFAULT_ADMIN_PAGE_SIZE
       let rawLimit = url.searchParams.get('limit')
       if (rawLimit !== null && rawLimit !== '') {
@@ -4546,6 +5260,7 @@ export function createShareServer(
       }
 
       let page = store.listDirectoriesPage({
+        owner_id,
         query: url.searchParams.get('q') ?? '',
         limit,
         offset,
@@ -4554,6 +5269,7 @@ export function createShareServer(
         id: directory.id,
         slug: directory.slug,
         title: directory.title,
+        owner_id: directory.owner_id,
         url: `/d/${directory.slug}`,
         share_url: `/d/${directory.slug}?key=${encodeURIComponent(directory.view_key)}`,
         view_key: directory.view_key,
@@ -4571,10 +5287,9 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories' && method === 'POST') {
-      if (!isAdmin(request, secrets)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
-        return
-      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
       let body: string
       try {
         body = await readBody(request)
@@ -4650,12 +5365,14 @@ export function createShareServer(
           title,
           view_key,
           edit_key,
+          owner_id: owner_id ?? null,
           now: new Date().toISOString(),
         })
         sendJson(response, 201, {
           id: created.id,
           slug: created.slug,
           title: created.title,
+          owner_id: created.owner_id,
           url: `/d/${created.slug}`,
           share_url: `/d/${created.slug}?key=${encodeURIComponent(created.view_key)}`,
           view_key: created.view_key,
@@ -4674,6 +5391,9 @@ export function createShareServer(
     }
 
     if (pathname === '/api/admin/directories/import' && method === 'POST') {
+      let adminAuth = resolveAdmin(request, secrets, store)
+      let admin = adminAuth.ok ? adminAuth.admin : null
+      let owner_id = admin ? (apiKeyScope(admin) ?? null) : null
       let suppliedDirectory = decodeHeader(request.headers['x-directory']).trim()
       let suppliedName = decodeHeader(request.headers['x-name']).trim()
       if (suppliedDirectory && suppliedName) {
@@ -4691,18 +5411,26 @@ export function createShareServer(
       let existingDirectory: DirectoryRow | null = null
       if (suppliedDirectory) {
         let found = store.getDirectoryBySlug(suppliedDirectory)
-        if (!found || found.deleted_at) {
+        if (
+          !found ||
+          found.deleted_at ||
+          (admin?.role === 'api_key' && !adminOwnsDirectory(admin, found))
+        ) {
           sendJson(response, 404, { error: 'Directory not found' })
           return
         }
         if (!canEditDirectory(request, secrets, store, found.id)) {
-          sendJson(response, 401, { error: 'Unauthorized' })
+          if (!adminAuth.ok && hasAdminCookie(request)) {
+            sendJson(response, adminAuth.status, { error: adminAuth.message })
+          } else {
+            sendJson(response, 401, { error: 'Unauthorized' })
+          }
           return
         }
         existingDirectory = found
       } else {
-        if (!isAdmin(request, secrets)) {
-          sendJson(response, 401, { error: 'Unauthorized' })
+        if (!adminAuth.ok) {
+          sendJson(response, adminAuth.status, { error: adminAuth.message })
           return
         }
         let inferred = inferDirectorySlug(suppliedName)
@@ -4807,6 +5535,7 @@ export function createShareServer(
             title: suppliedName.slice(0, 200),
             view_key: randomKey(VIEW_KEY_PREFIX),
             edit_key: randomKey(EDIT_KEY_PREFIX),
+            owner_id,
             now,
           }
         }
@@ -4840,6 +5569,7 @@ export function createShareServer(
                 directory_id: existingDirectory?.id ?? null,
                 view_key: null,
                 edit_key: null,
+                owner_id,
                 now,
               },
               version: {
@@ -4886,6 +5616,7 @@ export function createShareServer(
             id: directoryRow.id,
             slug: directoryRow.slug,
             title: directoryRow.title,
+            owner_id: directoryRow.owner_id,
             url: `/d/${directoryRow.slug}`,
             share_url: `/d/${directoryRow.slug}?key=${encodeURIComponent(directoryRow.view_key)}`,
             view_key: directoryRow.view_key,
@@ -4907,6 +5638,65 @@ export function createShareServer(
       return
     }
 
+    let adminDirectoryFiles =
+      /^\/api\/admin\/directories\/(\d+)\/files$/.exec(pathname)
+    if (adminDirectoryFiles) {
+      if (method !== 'GET') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let id = Number(adminDirectoryFiles[1])
+      let directory = store.getDirectory(id)
+      if (
+        !directory ||
+        directory.deleted_at ||
+        !adminOwnsDirectory(admin, directory)
+      ) {
+        sendJson(response, 404, { error: 'Directory not found' })
+        return
+      }
+      let limit = DEFAULT_ADMIN_PAGE_SIZE
+      let rawLimit = url.searchParams.get('limit')
+      if (rawLimit !== null && rawLimit !== '') {
+        if (!/^\d+$/.test(rawLimit)) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Number(rawLimit)
+        if (!Number.isSafeInteger(limit) || limit < 1) {
+          sendJson(response, 400, { error: 'Invalid limit' })
+          return
+        }
+        limit = Math.min(limit, MAX_ADMIN_PAGE_SIZE)
+      }
+      let offset = 0
+      let rawOffset = url.searchParams.get('offset')
+      if (rawOffset !== null && rawOffset !== '') {
+        if (!/^\d+$/.test(rawOffset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+        offset = Number(rawOffset)
+        if (!Number.isSafeInteger(offset)) {
+          sendJson(response, 400, { error: 'Invalid offset' })
+          return
+        }
+      }
+      let owner_id = apiKeyScope(admin)
+      let page = store.listFilesPage({
+        directory_id: id,
+        owner_id,
+        query: url.searchParams.get('q') ?? '',
+        limit,
+        offset,
+      })
+      let files = await adminFileRows(page, owner_id)
+      sendJson(response, 200, { files, total: page.total, limit, offset })
+      return
+    }
+
     let adminDirectory =
       /^\/api\/admin\/directories\/(\d+)(?:\/(keys|rotate-view|rotate-edit))?$/.exec(
         pathname,
@@ -4914,9 +5704,21 @@ export function createShareServer(
     if (adminDirectory) {
       let id = Number(adminDirectory[1])
       let action = adminDirectory[2]
+      let auth = resolveAdmin(request, secrets, store)
       if (!canEditDirectory(request, secrets, store, id)) {
-        sendJson(response, 401, { error: 'Unauthorized' })
+        if (!auth.ok && hasAdminCookie(request)) {
+          sendJson(response, auth.status, { error: auth.message })
+        } else {
+          sendJson(response, 401, { error: 'Unauthorized' })
+        }
         return
+      }
+      if (auth.ok && auth.admin.role === 'api_key') {
+        let directory = store.getDirectory(id)
+        if (!directory || !adminOwnsDirectory(auth.admin, directory)) {
+          sendJson(response, 404, { error: 'Directory not found' })
+          return
+        }
       }
       if (method === 'GET' && action === 'keys') {
         let directory = store.getDirectory(id)
@@ -5074,19 +5876,20 @@ export function createShareServer(
         return
       }
       let key = new URLSearchParams(body).get('key') ?? ''
-      let given = Buffer.from(key)
-      let expected = Buffer.from(secrets.adminKey)
-      let allowed =
-        given.length === expected.length && timingSafeEqual(given, expected)
-      if (!allowed) {
+      let login = checkAdminKey(store, secrets, key, new Date().toISOString())
+      if (!login.ok) {
         recordFailure('login', request)
-        sendHtml(response, 401, adminLoginHtml(options.brand, 'Wrong admin key'))
+        sendHtml(response, 401, adminLoginHtml(options.brand, login.message))
         return
       }
       clearFailures('login', request)
       response.writeHead(302, {
         Location: '/admin',
-        'Set-Cookie': adminCookie(secrets, isSecure(request)),
+        'Set-Cookie': adminCookie(
+          secrets,
+          isSecure(request),
+          login.key_id ?? undefined,
+        ),
         'Cache-Control': 'no-store',
       })
       response.end()
@@ -5108,17 +5911,41 @@ export function createShareServer(
         /^\/admin\/directories\/\d+$/.test(pathname)) &&
       method === 'GET'
     ) {
-      if (!isAdmin(request, secrets)) {
+      let auth = resolveAdmin(request, secrets, store)
+      if (!auth.ok) {
         response.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' })
         response.end()
         return
       }
-      sendHtml(response, 200, adminAppHtml(options.brand))
+      let directoryPage = /^\/admin\/directories\/(\d+)$/.exec(pathname)
+      if (directoryPage && auth.admin.role === 'api_key') {
+        let directory = store.getDirectory(Number(directoryPage[1]))
+        if (
+          !directory ||
+          directory.deleted_at ||
+          !adminOwnsDirectory(auth.admin, directory)
+        ) {
+          sendHtml(
+            response,
+            404,
+            adminPage(
+              options.brand,
+              '<main><div class="card"><h1>Directory not found</h1></div></main>',
+            ),
+          )
+          return
+        }
+      }
+      sendHtml(
+        response,
+        200,
+        adminAppHtml(options.brand, auth.admin, Boolean(directoryPage)),
+      )
       return
     }
 
     if (pathname === '/' && method === 'GET') {
-      if (isAdmin(request, secrets)) {
+      if (isAdmin(request, secrets, store)) {
         response.writeHead(302, { Location: '/admin' })
         response.end()
         return
@@ -5783,13 +6610,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
   }
 
   let uploadsDir = path.join(options.dataDir, 'uploads')
-  let adminKeyFile = path.join(options.dataDir, 'admin-key')
+  let masterKeyFile = path.join(options.dataDir, 'master-key')
+  let legacyAdminKeyFile = path.join(options.dataDir, 'admin-key')
   let cookieSecretFile = path.join(options.dataDir, 'cookie-secret')
-  let adminKey = { value: '', created: false }
+  let masterKey = { value: '', created: false, legacyRenamed: false }
   let cookieSecret = { value: '', created: false }
   try {
     fs.mkdirSync(path.join(uploadsDir, '.tmp'), { recursive: true })
-    adminKey = loadOrCreateSecret(adminKeyFile, { bytes: 24, prefix: 'a_' })
+    masterKey = loadOrCreateMasterKey(options.dataDir)
     cookieSecret = loadOrCreateSecret(cookieSecretFile, { bytes: 32 })
   } catch (error) {
     process.stderr.write(
@@ -5814,7 +6642,7 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
 
   let server: http.Server
   let shareSecrets = {
-    adminKey: adminKey.value,
+    adminKey: masterKey.value,
     cookieSecret: cookieSecret.value,
   }
   try {
@@ -5872,9 +6700,14 @@ export async function start(argv = process.argv.slice(2)): Promise<void> {
       version: PACKAGE_VERSION,
     }).join('\n'),
   )
-  if (adminKey.created) {
-    console.log(`admin key: ${adminKey.value}`)
-    console.log(`  (generated ${adminKeyFile}, mode 0600)`)
+  if (masterKey.legacyRenamed) {
+    console.log(
+      `note: renamed legacy ${legacyAdminKeyFile} to ${masterKeyFile}`,
+    )
+  }
+  if (masterKey.created) {
+    console.log(`master key: ${masterKey.value}`)
+    console.log(`  (generated ${masterKeyFile}, mode 0600)`)
   }
 
   let shutdown = () => {

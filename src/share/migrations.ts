@@ -168,6 +168,35 @@ export const MIGRATIONS: Migration[] = [
       `)
     },
   },
+  {
+    version: 5,
+    id: 'add-api-keys',
+    /**
+     * Named admin API keys for team members live in `api_key`; content rows
+     * carry the issuing key's id in `owner_id` so an API-key session only sees
+     * its own files and directories. Existing rows stay NULL (the master
+     * key's content), and the master still sees every row.
+     */
+    up(db) {
+      db.exec(/* sql */ `
+        CREATE TABLE api_key (
+          id           INTEGER PRIMARY KEY AUTOINCREMENT,
+          name         TEXT NOT NULL,
+          key          TEXT NOT NULL UNIQUE,
+          created_at   TEXT NOT NULL,
+          expires_at   TEXT NULL,
+          revoked_at   TEXT NULL,
+          last_used_at TEXT NULL
+        );
+
+        ALTER TABLE file ADD COLUMN owner_id INTEGER REFERENCES api_key(id);
+        ALTER TABLE directory ADD COLUMN owner_id INTEGER REFERENCES api_key(id);
+
+        CREATE INDEX file_owner ON file(owner_id);
+        CREATE INDEX directory_owner ON directory(owner_id);
+      `)
+    },
+  },
 ]
 
 export const LATEST_VERSION =

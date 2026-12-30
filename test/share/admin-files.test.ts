@@ -21,6 +21,7 @@ type AdminFileRow = {
   version_count: number
   updated_at: string
   share_expires_at: string | null
+  owner_id: number | null
   view_key: string | null
   edit_key: string | null
 }
@@ -134,6 +135,7 @@ test('GET /api/admin/files pages, searches and clamps', async () => {
       'filename',
       'id',
       'mime_type',
+      'owner_id',
       'share_expires_at',
       'size',
       'slug',

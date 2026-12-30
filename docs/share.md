@@ -17,18 +17,18 @@ With the published package, run the binary without installing it:
 npx --package md-live-viewer md-share
 ```
 
-The first run creates the data directory and prints the admin key:
+The first run creates the data directory and prints the master key:
 
 ```
 md-share v1.9.0
   url:     http://localhost:8138/
   data:    /home/user/md-share
 server ready.
-admin key: a_x1Y2...
-  (generated /home/user/md-share/admin-key, mode 0600)
+master key: a_x1Y2...
+  (generated /home/user/md-share/master-key, mode 0600)
 ```
 
-`--data-dir` defaults to `<cwd>/data`, and `~` is expanded. Later runs print nothing about the key; it is always the contents of `<data>/admin-key`. Open the printed URL, paste the key into the box, and you land on `/admin`.
+`--data-dir` defaults to `<cwd>/data`, and `~` is expanded. Later runs print nothing about the key; it is always the contents of `<data>/master-key`. Open the printed URL, paste the key into the box, and you land on `/admin`.
 
 `md-share --help` lists every option. Long options accept both `--port 8200` and `--port=8200`; if the default port is busy the server falls back to a free one, while an explicitly requested port that is busy is an error.
 
@@ -86,7 +86,7 @@ curl -s -b jar -H 'Content-Type: application/json' --data '{"title":"Team handbo
 ```
 
 ```
-{"id":1,"slug":"team-handbook","title":"Team handbook","url":"/d/team-handbook","share_url":"/d/team-handbook?key=v_…","view_key":"v_…","edit_key":"e_…"}
+{"id":1,"slug":"team-handbook","title":"Team handbook","owner_id":null,"url":"/d/team-handbook","share_url":"/d/team-handbook?key=v_…","view_key":"v_…","edit_key":"e_…"}
 ```
 
 **Upload files into it.** Add `X-Directory: <dir-slug>` to `POST /api/admin/files`; the body, `X-Filename`, `X-Title` and `X-Slug` work as before, except slugs are unique per directory (the same slug can repeat in another directory or on a loose file) and per-file key headers are rejected with `400` because members share the directory's keys.
@@ -104,10 +104,10 @@ curl -s -b jar -H 'Content-Type: application/zip' -H 'X-Name: Notes' --data-bina
 ```
 
 ```
-{"directory":{"id":2,"slug":"notes","title":"Notes","url":"/d/notes","share_url":"/d/notes?key=v_…","view_key":"v_…","edit_key":"e_…"},"files":[{"slug":"notes-index","filename":"notes/index.md","size":34,"viewer":"markdown"},{"slug":"notes-assets-pic","filename":"notes/assets/pic.png","size":68,"viewer":"image"}],"skipped":[]}
+{"directory":{"id":2,"slug":"notes","title":"Notes","owner_id":null,"url":"/d/notes","share_url":"/d/notes?key=v_…","view_key":"v_…","edit_key":"e_…"},"files":[{"slug":"notes-index","filename":"notes/index.md","size":34,"viewer":"markdown"},{"slug":"notes-assets-pic","filename":"notes/assets/pic.png","size":68,"viewer":"image"}],"skipped":[]}
 ```
 
-`GET /api/admin/files` returns `{ files, total, limit, offset }`, includes `directory_id` and `directory_slug` on every row (null for loose files), and accepts `?directory_id=<id>` to list one directory, `?loose=1` for loose files only, `?q=` for a case-insensitive match on slug, title or filename, and `?limit=`/`?offset=` for paging; member rows report `null` for their own `view_key`/`edit_key`. `GET /api/admin/directories` returns `{ directories, total, limit, offset }` for live directories with links, keys and `file_count`, and accepts `?q=` for a case-insensitive match on title or slug and `?limit=`/`?offset=` with the same default 50, maximum 200 and `400` on invalid paging values as the files endpoint. Directory management is also available under `/api/admin/directories/:id`: `GET .../keys`, `POST .../rotate-view`, `POST .../rotate-edit`, `PATCH` with `{"title":"…"}` and `DELETE` to soft-delete. Like file management, the edit key may read keys, rotate, rename and delete; creating and listing directories require the admin session.
+`GET /api/admin/files` returns `{ files, total, limit, offset }`, includes `directory_id`, `directory_slug` and `owner_id` on every row (null for loose files / master-created rows), and accepts `?directory_id=<id>` to list one directory, `?loose=1` for loose files only, `?q=` for a case-insensitive match on slug, title or filename, and `?limit=`/`?offset=` for paging; member rows report `null` for their own `view_key`/`edit_key`. `GET /api/admin/directories` returns `{ directories, total, limit, offset }` for live directories with links, keys, `owner_id` and `file_count`, and accepts `?q=` for a case-insensitive match on title or slug and `?limit=`/`?offset=` with the same default 50, maximum 200 and `400` on invalid paging values as the files endpoint. `GET /api/admin/directories/:id/files` lists the live members of one directory with the same paging/filter options and file row shape. Directory management is also available under `/api/admin/directories/:id`: `GET .../keys`, `POST .../rotate-view`, `POST .../rotate-edit`, `PATCH` with `{"title":"…"}` and `DELETE` to soft-delete. Like file management, the edit key may read keys, rotate, rename and delete; creating and listing directories require an admin session. An API-key session only lists, opens and manages its own rows — foreign files and directories answer `404`, and uploads/imports with `X-Directory` target a directory the caller owns, setting `owner_id` to the caller; the master sees everything.
 
 The public directory APIs are `GET /api/directories/<dir>` (directory metadata, `files` list and key kind, with the same cookie or bearer authorisation) and `GET /api/directories/<dir>/files/<slug>` (the member's metadata and content, plus `directory_id`/`directory_slug`/`directory_url`). `/d/<dir>/raw/<path>` serves bytes with the same range, ETag, `If-None-Match`, `If-Range`, HEAD and active-content rules as `/raw/<slug>`; `path` resolves the member by slug, by its filename (so `./img.png` works), or by the inferred slug without extension, and rejects dot segments and absolute paths with `404`.
 
@@ -145,30 +145,60 @@ New-version uploads use optimistic locking: send `X-Expected-Version` with the v
 
 | Credential | Format | Where it comes from | What it allows |
 | --- | --- | --- | --- |
-| Admin key | `a_…` | `<data>/admin-key`, printed on first run | Everything: the admin page, uploads, purge, key rotation, and reading any file. |
+| Master key | `a_…` | `<data>/master-key`, printed on first run | Everything: the admin page, uploads, purge, key rotation, reading any file, and managing API keys. |
+| API key | `a_…` | Created from the **API keys** section on `/admin` or `POST /api/admin/api-keys` (master only) | The admin page and admin APIs scoped to the holder's own files and directories only; cannot manage API keys or read the master key. |
 | View key | `v_…` | Generated per loose file at upload or per directory at creation, or issued in the link dialog | Read the file or directory and its files/versions. No writes. |
 | Edit key | `e_…` | Generated per loose file at upload or per directory at creation, or issued in the link dialog | Read, upload a new version, retitle, delete the file, delete and restore versions, and rotate either key; for a directory, also upload/manage members and rotate the directory keys. |
 
-Keys are stored in the database as-is, not hashed, and the link dialog shows them; treat the data directory, and any backup of it, as a secret.
+The master key and API keys are both **admin keys**: either one signs in to `/admin`, and the login form accepts either as `Admin key`. The master key is the root secret and sees everything; an API key is a named, per-person admin key with an optional expiry and sees only its own content. File view/edit keys and API keys are stored in the database as-is, not hashed (the master key is the plain file `<data>/master-key`), and the link dialog and API keys table show them; treat the data directory, and any backup of it, as a secret.
 
 Rotate a file's (or directory's) view or edit key from the link dialog on its page. Rotating a key invalidates the cookies minted from the old one, because the cookie records which key it was redeemed with. An **edit-key** page also shows the editing controls; a view key cannot write. A member file has no key of its own — its dialog shows the directory's keys and rotation changes the directory's key.
 
-The admin key is a login: paste it into the box at `/` and you land on `/admin`. The key box on any share page accepts it too and buys the same session, so the master key never has to travel in a URL.
+An admin key is a login: paste either the master key or an API key into the box at `/` and you land on `/admin` (the master sees every file and directory; an API key lands scoped to its own). The key box on any share page accepts both too and buys the same session, so a key never has to travel in a URL.
 
-### Rotating the admin key
+### API keys
 
-If you have only lost track of it, there is nothing to recover: the key is the file, so `cat <data>/admin-key` prints it, and with an admin session `GET /api/admin/key` returns the same value.
+API keys let the master hand team members their own admin login instead of sharing the master key. Each API key has a name, the `a_…` key itself, an optional expiry time, an optional revocation time and a last-used time. Only the master key can create, list or revoke API keys; an API-key session calling those endpoints or `GET /api/admin/key` gets `403` (`Master key required`).
 
-To issue a new one, move the file aside — `mv <data>/admin-key <data>/admin-key.old` — rather than deleting it, which leaves a way back to the old key, then restart `md-share`. The server reads `<data>/admin-key` once at startup and keeps it in memory, so only a restart picks up a change; with no file to read, it generates one, writes it with mode `0600` and prints it once, exactly as on first run. The same steps recover a key file that is gone, and for the same reason: an existing, non-empty key file is never overwritten on startup, so a missing or empty one is what triggers generation, and moving the file aside is how you get there. The value is opaque: any string you write into the file yourself is accepted too (it is `.trim()`ed and compared byte-for-byte). The rate limiter does not need to be cleared for this.
+`/admin` is split into three tabs, in order **API keys · Directories · Files**, one visible at a time; the state lives in the URL hash (`#api`, `#dirs`, `#files`, default `#files`). The Files tab holds the drop zone and file list, the Directories tab holds the compact Create directory form above the directory list, and the API keys tab holds the master key box and key management. Switching tabs only toggles visibility (no refetch, filters and paging are kept); `/admin/directories/<id>` keeps its own always-visible drop zone without the tab bar. API-key sessions get only the Directories and Files tabs.
 
-The `ms_admin` cookie is signed with `<data>/cookie-secret` and records only `role` and `exp`, not which key it was redeemed with, so rotating the admin key leaves existing admin sessions working: a cookie minted before the rotation still opens `/admin` and still reads the new key at `GET /api/admin/key`. To end them, replace `<data>/cookie-secret` and restart, which invalidates every session, per-file cookies included.
+On the master's **API keys** tab, fill in **Name** and choose an expiry mode: **Never** (the default), **Relative** (a number and unit — hours or days — resolved to an ISO expiry in the browser at submit time), or **Exact time** (the browser's `datetime-local` picker, required and validated inline). Click **Create API key**; the new key is shown once with a **Copy** button and its resolved expiry (local time), and the table below lists every key (including revoked ones) with its name, the key and a **Copy** button, created time, expiry (`Never` or local datetime), last used, state (`active`, `expired` or `revoked`) and a **Revoke** button with a confirmation prompt. Revoking keeps the row so past uploads stay attributed to its name. An API-key session does not see the API keys tab, section or master key box, and its header shows the key's name instead of `Master key`.
+
+The same management is available to the master from a script, with the admin session cookie (the admin API does not accept `Authorization: Bearer`):
+
+```bash
+curl -s -b jar http://localhost:8138/api/admin/api-keys
+curl -s -b jar -H 'Content-Type: application/json' --data '{"name":"alice","expires_at":"2027-12-31T23:59:59.000Z"}' http://localhost:8138/api/admin/api-keys
+curl -s -b jar -H 'Content-Type: application/json' --data '{"name":"bob","expires_in_days":7}' http://localhost:8138/api/admin/api-keys
+curl -s -b jar -X POST http://localhost:8138/api/admin/api-keys/2/revoke
+```
+
+```
+{"api_key":{"id":2,"name":"alice","key":"a_…","created_at":"2026-12-30T00:00:00.000Z","expires_at":"2027-12-31T23:59:59.000Z","revoked_at":null,"last_used_at":null}}
+```
+
+`POST /api/admin/api-keys` requires a non-empty `name` and accepts either `expires_at` (an ISO date-time string, or `null`/omitted for never) or `expires_in_days` (a positive number, resolved server-side to `now + days` rounded to whole seconds, maximum 3650 days / 10 years) — not both at once (`400`). Invalid values answer `400`. The response is `201 { "api_key": … }`; `POST /api/admin/api-keys/:id/revoke` is idempotent, returns `200 { "api_key": … }` with `revoked_at` set once, and answers `404` for an unknown id.
+
+Logging in with an API key works at the same `/admin/login` form and `POST /api/view-key` prompt as the master key. The `ms_admin` cookie for the master is `{ role: 'admin', exp }`; for an API key it also carries `key_id` (`{ role: 'admin', key_id, exp }`). The server re-checks the API key row on every request: if `revoked_at` is set it answers `401` `This API key was revoked`, and when `expires_at <= now` it answers `401` `This API key has expired`. Both are rejected at login with the same message and no cookie, and count as failed login attempts for the rate limiter. A successful authentication updates `last_used_at`.
+
+**What an API-key user sees.** Every admin read and write is scoped to rows owned by that key: a directory is visible when `directory.owner_id` is the key's id, and a file when `file.owner_id` is the key's id or the file is a member of a directory owned by the key. Uploads (`POST /api/admin/files`), directory creation and zip imports set `owner_id` to the calling API key; uploading into an existing directory requires owning it (otherwise `404 Directory not found`), and version uploads leave the owner unchanged. The master sees everything, including rows with `owner_id` `NULL` (all pre-existing content, and content the master uploads or imports) and rows owned by any API key. Foreign files and directories are hidden as `404` / `404 File not found` / `404 Directory not found` rather than leaking their existence. Sharing links (`/f/…`, `/d/…`, `/raw/…`, public file and directory APIs, and view/edit keys in URLs) are unaffected: anyone holding a share link can still read that shared content regardless of which API key uploaded it.
+
+### Rotating the master key
+
+If you have only lost track of it, there is nothing to recover: the key is the file, so `cat <data>/master-key` prints it, and with a master session `GET /api/admin/key` returns the same value. An API-key session gets `403` from `GET /api/admin/key`.
+
+To issue a new one, move the file aside — `mv <data>/master-key <data>/master-key.old` — rather than deleting it, which leaves a way back to the old key, then restart `md-share`. The server reads `<data>/master-key` once at startup and keeps it in memory, so only a restart picks up a change; with no file to read, it generates one, writes it with mode `0600` and prints it once, exactly as on first run. The same steps recover a key file that is gone, and for the same reason: an existing, non-empty key file is never overwritten on startup, so a missing or empty one is what triggers generation, and moving the file aside is how you get there. The value is opaque: any string you write into the file yourself is accepted too (it is `.trim()`ed and compared byte-for-byte). The rate limiter does not need to be cleared for this.
+
+Data directories from before the rename kept the master key in `<data>/admin-key`. On startup, if `<data>/master-key` is missing or empty and a non-empty legacy `<data>/admin-key` exists, the server renames it to `master-key` (same value, so existing sessions and links keep working) and logs a note; if both files exist, `master-key` wins and `admin-key` is left untouched.
+
+The `ms_admin` cookie is signed with `<data>/cookie-secret`; the master cookie records only `role` and `exp`, not which key it was redeemed with, so rotating the master key leaves existing master sessions working: a cookie minted before the rotation still opens `/admin` and still reads the new key at `GET /api/admin/key`. API-key cookies carry `key_id` and are checked against the row on every request, so revoking or expiring a key ends its sessions immediately. To end every session, replace `<data>/cookie-secret` and restart, which invalidates every session, per-file cookies included.
 
 ## Keep it running
 
 ```
 data/
-  db.sqlite3         directory, file, version and migration metadata (WAL mode, 0600)
-  admin-key          the master key, 0600
+  db.sqlite3         directory, file, version, api_key and migration metadata (WAL mode, 0600)
+  master-key         the master key, 0600
   cookie-secret      HMAC secret for session cookies, 0600
   uploads/
     .tmp/            in-progress uploads
@@ -214,18 +244,18 @@ server {
 - **Active content** — HTML, SVG, and XML are served from `/raw/...` as `text/plain` with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`, so they cannot execute in the app's origin. Binaries are attachments too.
 - **Zip import** — at most 65 534 entries (65 535 is the ZIP64 sentinel and is rejected as ZIP64 with `400`), each at most `--max-upload` (50 MB by default), and 200 MiB total uncompressed size; ZIP64, encrypted entries, multi-disk archives and unsupported compression methods answer `400`; `__MACOSX` and `.DS_Store` entries are skipped and reported in `skipped`.
 
-Ten consecutive wrong keys from one client address block that entry point for 3 minutes: `POST /admin/login`, `POST /api/view-key`, `/f/<slug>?key=`, `/d/<dir>?key=` (and the member page form), and `Authorization: Bearer` on `/api/files/...`, `/api/directories/...`, `/raw/...` and `/d/<dir>/raw/...`. The answer is `429` with `Retry-After` set to the seconds actually left; a correct key clears the count, a key that is valid for another file or directory is a permission failure rather than a guess, the window is not extended by later failures, and attempts that arrive while blocked are not counted. The client address is the proxy's word for it when the immediate peer is a local or private address — a public peer is never believed — and IPv6 clients are bucketed by their /64. Counters are in memory and per process.
+Ten consecutive wrong keys from one client address block that entry point for 3 minutes: `POST /admin/login`, `POST /api/view-key`, `/f/<slug>?key=`, `/d/<dir>?key=` (and the member page form), and `Authorization: Bearer` on `/api/files/...`, `/api/directories/...`, `/raw/...` and `/d/<dir>/raw/...`. The answer is `429` with `Retry-After` set to the seconds actually left; a correct key clears the count, an expired or revoked API key at `/admin/login` or `/api/view-key` counts as a failure, a key that is valid for another file or directory is a permission failure rather than a guess, the window is not extended by later failures, and attempts that arrive while blocked are not counted. The client address is the proxy's word for it when the immediate peer is a local or private address — a public peer is never believed — and IPv6 clients are bucketed by their /64. Counters are in memory and per process.
 
 ## Driving it from a script
 
 The commands below assume the instance from "Start it" — `http://localhost:8138` with `--data-dir ~/md-share`. `jar` is a cookie file curl writes once and reads back with `-b`, and `-D-` prints the response headers.
 
-The admin API wants that **session cookie**, not `Authorization: Bearer <admin key>`: a bearer admin key is `401` on `/api/admin/...`, because those routes read only the cookie. A bearer key is for `/api/files/...` and `/raw/...`, and there it has to be a key of that file; the admin cookie works on those routes as well.
+The admin API wants that **session cookie**, not `Authorization: Bearer <admin key>`: a bearer admin key is `401` on `/api/admin/...`, because those routes read only the cookie. A bearer key is for `/api/files/...` and `/raw/...`, and there it has to be a key of that file; the admin cookie works on those routes as well. A master session sees and manages every file, directory and API key; an API-key session is scoped to its own files and directories and gets `403` from API-key management and `GET /api/admin/key`.
 
-**Get an admin session.** A `302` with `Location: /admin` means the key was accepted; `401` is a wrong key, `429` a rate-limited login.
+**Get an admin session.** A `302` with `Location: /admin` means the key was accepted; `401` is a wrong key or an expired/revoked API key (the login page names which), `429` a rate-limited login. The login form accepts either the master key or an API key.
 
 ```bash
-curl -s -c jar -X POST --data-urlencode "key=$(cat ~/md-share/admin-key)" -o /dev/null -D- http://localhost:8138/admin/login
+curl -s -c jar -X POST --data-urlencode "key=$(cat ~/md-share/master-key)" -o /dev/null -D- http://localhost:8138/admin/login
 ```
 
 ```
@@ -258,10 +288,10 @@ curl -s -b jar 'http://localhost:8138/api/admin/files?limit=50&offset=0'
 ```
 
 ```
-{"files":[{"id":1,"slug":"notes","directory_id":null,"directory_slug":null,"title":"Probe notes","filename":"notes.md","mime_type":"text/markdown","viewer":"markdown","size":60,"version":1,"total_size":60,"version_count":1,"updated_at":"2026-12-06T17:44:53.761Z","share_expires_at":null,"view_key":"v_eKGtK32ppVP01mbIcnXe","edit_key":"e_F74SFiT0gqmiSZrT8M_R"}],"total":1,"limit":50,"offset":0}
+{"files":[{"id":1,"slug":"notes","directory_id":null,"directory_slug":null,"owner_id":null,"title":"Probe notes","filename":"notes.md","mime_type":"text/markdown","viewer":"markdown","size":60,"version":1,"total_size":60,"version_count":1,"updated_at":"2026-12-06T17:44:53.761Z","share_expires_at":null,"view_key":"v_eKGtK32ppVP01mbIcnXe","edit_key":"e_F74SFiT0gqmiSZrT8M_R"}],"total":1,"limit":50,"offset":0}
 ```
 
-`files` holds one row per live file on this page, and `total` is the number matching the filters before `limit`/`offset`; `limit` defaults to 50 and is capped at 200, and `offset` defaults to 0. `q` matches slug, title or filename case-insensitively, while `directory_id=<id>` and `loose=1` restrict the scope; invalid `limit`/`offset` values (negative, non-numeric, zero limit) answer `400`. `title`, `filename`, `mime_type`, `size`, `version` and `viewer` describe the live version; `total_size` and `version_count` add up the live versions only, deleted ones excluded; `share_expires_at` is `null` because this server sets no expiry; `view_key` and `edit_key` are the current keys, which makes this list the way to recover a key you lost from the URL.
+`files` holds one row per live file on this page, and `total` is the number matching the filters before `limit`/`offset`; `limit` defaults to 50 and is capped at 200, and `offset` defaults to 0. `q` matches slug, title or filename case-insensitively, while `directory_id=<id>` and `loose=1` restrict the scope; invalid `limit`/`offset` values (negative, non-numeric, zero limit) answer `400`. `owner_id` is the owning API key's id (or `null` for master-created content). `title`, `filename`, `mime_type`, `size`, `version` and `viewer` describe the live version; `total_size` and `version_count` add up the live versions only, deleted ones excluded; `share_expires_at` is `null` because this server sets no expiry; `view_key` and `edit_key` are the current keys, which makes this list the way to recover a key you lost from the URL. For an API-key session every row, count and filter is restricted to its own content (`owner_id` = its key or a member of one of its directories).
 
 **Upload a new version.** `X-Expected-Version` has to equal the live version — omit it and the call is a `400`, send a stale one and it is a `409`. Edit `notes.md` first, then:
 
@@ -322,19 +352,20 @@ Handled `/api/...` errors are JSON — `{"error":"..."}`, `Content-Type: applica
 
 | Status | What causes it here | What to do |
 | --- | --- | --- |
-| `400` | A malformed request rather than a permission problem: `X-Slug` or a directory slug is not 1-64 URL-safe characters, a supplied `X-View-Key` or `X-Edit-Key` is under 8 or over 128 characters or uses characters other than letters, digits, `-` and `_`, per-file key headers are sent with `X-Directory`, the upload is empty, a version upload has no `X-Expected-Version`, a member's `rotate-view`/`rotate-edit` is called directly, a `PATCH` body is not JSON or carries no title, or a zip import body is not a zip, has no usable files, is encrypted/ZIP64/multi-disk, or uses another compression method. | Fix the request; repeating it unchanged repeats the answer. |
-| `401` | No admin cookie on `/api/admin/...`; neither a cookie nor a bearer key on `/api/files/...`, `/raw/...`, `/api/directories/...` or `/d/<dir>/...`; or a key that is valid for a **different** file or directory. | Send the admin cookie for admin routes and the file's or directory's own key for the rest. A key for another file or directory is a permission failure, not a guess, so it does not count toward the rate limit. |
-| `404` | Unknown slug, deleted file, or unknown version, on `/api/files/...`, `/raw/...`, `/api/directories/...` and `/d/<dir>/raw/...`; a deleted version answers `404` unless `?version=N&allow_deleted=1` is passed on `/api/files/<slug>`, `/api/files/<slug>/entries`, `/api/directories/<dir>/files/<slug>` or `/api/directories/<dir>/files/<slug>/entries`; an unknown directory; a path in `/d/<dir>/raw/...` that escapes the directory; an entry name that is not in the zip archive; an entries request for a file that is not a zip; also an unknown key at `/api/view-key`, `/f/<slug>?key=` and `/d/<dir>?key=`. | Stop retrying and list the files or directories to confirm the slug. A deleted file never resolves again; only its bytes remain, until it is purged. |
+| `400` | A malformed request rather than a permission problem: `X-Slug` or a directory slug is not 1-64 URL-safe characters, a supplied `X-View-Key` or `X-Edit-Key` is under 8 or over 128 characters or uses characters other than letters, digits, `-` and `_`, per-file key headers are sent with `X-Directory`, the upload is empty, a version upload has no `X-Expected-Version`, a member's `rotate-view`/`rotate-edit` is called directly, a `PATCH` body is not JSON or carries no title, an API-key create body has no name, sends both `expires_at` and `expires_in_days`, or has an invalid/out-of-range expiry value, or a zip import body is not a zip, has no usable files, is encrypted/ZIP64/multi-disk, or uses another compression method. | Fix the request; repeating it unchanged repeats the answer. |
+| `401` | No admin cookie on `/api/admin/...`; an expired or revoked API-key session (`This API key has expired` / `This API key was revoked`); a wrong admin key at `/admin/login`; neither a cookie nor a bearer key on `/api/files/...`, `/raw/...`, `/api/directories/...` or `/d/<dir>/...`; or a key that is valid for a **different** file or directory. | Send the admin cookie for admin routes and the file's or directory's own key for the rest. A key for another file or directory is a permission failure, not a guess, so it does not count toward the rate limit. |
+| `403` | An API-key session calling a master-only route: `GET /api/admin/key` or any `/api/admin/api-keys` endpoint. The body is `{"error":"Master key required"}`. | Sign in with the master key to manage API keys or read the master key. |
+| `404` | Unknown slug, deleted file, or unknown version, on `/api/files/...`, `/raw/...`, `/api/directories/...` and `/d/<dir>/raw/...`; a deleted version answers `404` unless `?version=N&allow_deleted=1` is passed on `/api/files/<slug>`, `/api/files/<slug>/entries`, `/api/directories/<dir>/files/<slug>` or `/api/directories/<dir>/files/<slug>/entries`; an unknown directory; an API-key session addressing a file or directory it does not own (hidden as `404 File not found` / `404 Directory not found`); a path in `/d/<dir>/raw/...` that escapes the directory; an entry name that is not in the zip archive; an entries request for a file that is not a zip; an unknown API key on revoke; also an unknown key at `/api/view-key`, `/f/<slug>?key=` and `/d/<dir>?key=`. | Stop retrying and list the files or directories to confirm the slug. A deleted file never resolves again; only its bytes remain, until it is purged. |
 | `409` | **Slug or key already taken** — you supplied a value another file or directory already owns: `Slug already in use` or `Key already in use` at upload/creation, or for zip import with `X-Name` when its inferred slug is taken, `View key already in use` at `rotate-view` (a taken key at `rotate-edit` is the `500` below).<br>**Stale `X-Expected-Version`** — `{"error":"Version conflict","current_version":2}`.<br>**Last live version** — deleting it would leave the file with nothing to serve. | Taken: choose another value, or omit the header/field and let the server pick a free slug or a random key.<br>Stale: re-fetch and retry with `current_version` (see "Upload a new version").<br>Last version: delete the file instead of the version. |
 | `413` | The body is over `--max-upload` (50 MB by default), a form or `PATCH` body is over 4 KB, or a zip import has an entry over `--max-upload` or expands to more than 200 MiB. | Send less, or raise both `--max-upload` and the proxy's body limit. |
 | `416` | `Range` starts at or beyond the end of the file. The reply carries `Content-Range: bytes */<size>` and no body. | Read the size from `Content-Range` and retry without `Range`, or with a range inside the file. |
 | `422` | The entries endpoint of a file flagged `archive` could not open the blob: not a zip, truncated, corrupt, zip64, encrypted, multi-disk, an unsupported compression method (only store 0 and deflate 8), an entry over 256 MiB, or an archive over 512 MiB. | The download still works (`Download`); ask for a plain unencrypted zip without zip64 and with store/deflate entries under the size limits. |
-| `429` | Ten consecutive wrong keys from one address against one entry point — `/admin/login`, `/api/view-key`, `/f/<slug>?key=`, or bearer keys on `/api/files/...` and `/raw/...`. `Retry-After` holds the seconds left. | Wait out `Retry-After` and retry. Only the entry point you hammered is blocked, and a key that is valid for another file does not count. |
+| `429` | Ten consecutive wrong keys from one address against one entry point — `/admin/login`, `/api/view-key`, `/f/<slug>?key=`, or bearer keys on `/api/files/...` and `/raw/...`. An expired or revoked API key counts as a failed admin login/view-key attempt. `Retry-After` holds the seconds left. | Wait out `Retry-After` and retry. Only the entry point you hammered is blocked, and a key that is valid for another file does not count. |
 | `500` | Something failed on the server, such as a database or disk error, or a uniqueness collision the route does not map — today `rotate-edit` with another file's `X-Edit-Key`. | Retry once; if it repeats, read the server's stderr line (`METHOD /path 500: message`), because the body deliberately hides it. |
 
 ## Appendix: the HTTP surface
 
-`?key=` is read on `/f/...` and `/d/...`; `/raw/...`, `/d/<dir>/raw/...`, `/api/files/...` and `/api/directories/...` take the per-file or per-directory cookie or `Authorization: Bearer <key>`; `POST /api/view-key` mints either cookie from the key prompt, and `POST /admin/login` mints the admin session. `/api/...` answers `{"error":"…"}` (an uncaught throw is the exception: plain text); `/raw/...` and `/d/<dir>/raw/...` answer plain text (`404 Not found`, `401 Unauthorized`), as does a rate-limited login; the HTML pages answer HTML. A caller should handle `400` (malformed request, header, slug or key), `401` (no session or key for this file or directory), `404` (unknown slug, directory or version, or a deleted version unless `version=N&allow_deleted=1` is sent on a file or member JSON/entries route), `409` (slug or key taken, or a stale `X-Expected-Version`), `413` (over `--max-upload`), `416` (range past the end), `422` (entries requested for an unreadable zip), `429` (rate limited) and `500` (disk or database failure).
+`?key=` is read on `/f/...` and `/d/...`; `/raw/...`, `/d/<dir>/raw/...`, `/api/files/...` and `/api/directories/...` take the per-file or per-directory cookie or `Authorization: Bearer <key>`; `POST /api/view-key` mints either cookie from the key prompt (or an admin session for the master key or an active API key), and `POST /admin/login` mints the admin session from the master key or an active API key. `/api/...` answers `{"error":"…"}` (an uncaught throw is the exception: plain text); `/raw/...` and `/d/<dir>/raw/...` answer plain text (`404 Not found`, `401 Unauthorized`), as does a rate-limited login; the HTML pages answer HTML. A caller should handle `400` (malformed request, header, slug or key), `401` (no session or key for this file or directory, or an expired/revoked API-key session), `403` (an API-key session on a master-only route), `404` (unknown slug, directory or version, a deleted version unless `version=N&allow_deleted=1` is sent on a file or member JSON/entries route, or a foreign file/directory hidden from an API-key session), `409` (slug or key taken, or a stale `X-Expected-Version`), `413` (over `--max-upload`), `416` (range past the end), `422` (entries requested for an unreadable zip), `429` (rate limited) and `500` (disk or database failure).
 
 | URL | What it does |
 | --- | --- |
@@ -352,9 +383,10 @@ Handled `/api/...` errors are JSON — `{"error":"..."}`, `Content-Type: applica
 | `/api/directories/<dir>/files/<slug>[?version=N]` | JSON for a member file: metadata plus `content` for markdown/text and directory fields; a zip reports `viewer: "archive"` without reading the archive. Add `&allow_deleted=1` with `version=N` to read a deleted version; without it a deleted version is `404`. Requires the directory cookie or `Authorization: Bearer`. |
 | `/api/directories/<dir>/files/<slug>/entries[?version=N]` | Entry list for a member zip: same payload, `422` unreadable-zip error and `404` non-zip answer as the loose entries route. Add `&allow_deleted=1` with `version=N` to list a deleted version's entries. Requires the directory cookie or `Authorization: Bearer`. |
 | `/api/config` | `{"mode":"files","brand":"<brand>"}` — no key; the page reads it first. |
-| `/api/view-key` | `POST key=<key>` from the key prompt. A file key sets the per-file cookie and returns `{ ok, slug }`; a directory key sets the directory cookie and returns `{ ok, directory, directory_id, url }`; the admin key sets an admin session. |
-| `/admin` | Admin page: create directories, upload loose files or drop a folder, zip chooser (share or unpack), paged/searchable lists for directories and files, and link handling. Redirects to `/` without a session. |
-| `/admin/directories/<id>` | The admin directory page: upload into that directory, list its files, and show its directory/edit links. Redirects to `/` without a session. |
+| `/api/view-key` | `POST key=<key>` from the key prompt. A file key sets the per-file cookie and returns `{ ok, slug }`; a directory key sets the directory cookie and returns `{ ok, directory, directory_id, url }`; the master key or an active API key sets an admin session (`{ ok: true, admin: true }`); an expired/revoked API key answers `401` with its message. |
+| `/admin/login` | `POST key=<admin key>` (master key or active API key). Sets the `ms_admin` cookie (`role`/`exp` for the master, plus `key_id` for an API key) and redirects `302` to `/admin`; wrong, expired or revoked keys answer `401` (HTML login page with the message), rate-limited attempts `429`. |
+| `/admin` | Admin page with tabs **API keys · Directories · Files** (`#api`, `#dirs`, `#files`; default Files). For the master: create/manage API keys (name, Never / Relative / Exact time expiry, copy/revoke) and the master key box on the API keys tab, compact Create directory form and directory list on Directories, drop zone/zip chooser plus file list on Files; paged/searchable lists and link handling. An API-key session gets only the Directories and Files tabs with its own rows, a header naming the key, and no API keys tab or master key box. Redirects to `/` without a session. |
+| `/admin/directories/<id>` | The admin directory page: upload into that directory, list its files, and show its directory/edit links. Redirects to `/` without a session; an API-key session gets `404` for a directory it does not own. |
 | `/admin/logout` | Clears the admin cookie. |
 
 A bare `/f/<slug>` is served even when the slug does not exist — it is just the shell — which is why knowing a slug does not reveal a title or content.
@@ -369,15 +401,16 @@ Every version has a strong `ETag: "v<version id>"`, which changes when a new ver
 
 ### Admin API
 
-Everything below accepts the admin session cookie, and `GET /api/admin/files/:id/versions` also accepts a view or edit key. Creating a file (`POST /api/admin/files` itself) and purging (`POST /api/admin/files/:id/purge`) require the admin key specifically; everything else on an existing file — version upload, retitle, delete/restore, both key rotations, and reading the keys — also accepts the edit key.
+Everything below accepts the admin session cookie (master or API key), and `GET /api/admin/files/:id/versions` also accepts a view or edit key. An API-key session is confined to its own rows: foreign file and directory ids answer `404`, its listings are filtered by `owner_id`, and uploads/imports/creates stamp `owner_id` with its key id; the master session sees everything including `NULL`-owned rows. Creating a file (`POST /api/admin/files` itself) and purging (`POST /api/admin/files/:id/purge`) require an admin session specifically; everything else on an existing file — version upload, retitle, delete/restore, both key rotations, and reading the keys — also accepts the edit key. The API-key management endpoints and `GET /api/admin/key` are master-only (`403` for an API-key session).
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/admin/files` | List a page of files with their slug, title, filename, size, and version, plus `directory_id`/`directory_slug` (null for loose files), as `{ files, total, limit, offset }`. Accepts `?q=` (case-insensitive slug/title/filename match), `?limit=` (default 50, max 200), `?offset=`, `?directory_id=<id>` and `?loose=1`; invalid paging values answer `400`. |
-| `POST /api/admin/files` | Upload a new file. The body is the raw bytes; `Content-Type` sets the MIME type and `X-Filename` names the stored file (default `upload`), and `X-Title`, `X-Slug`, `X-View-Key`, `X-Edit-Key` override the derived values. Add `X-Directory: <dir-slug>` to upload a member of that directory instead (per-file key headers are rejected). |
-| `GET /api/admin/directories` | List a page of live directories with their slug, title, links, keys and `file_count`, as `{ directories, total, limit, offset }`. Accepts `?q=` (case-insensitive title/slug match), `?limit=` (default 50, max 200) and `?offset=`; invalid paging values answer `400`. |
-| `POST /api/admin/directories` | Create a directory from JSON `{"title":"…","slug":"…","view_key":"…","edit_key":"…"}`; only `title` is required and the slug is derived if omitted. |
-| `POST /api/admin/directories/import` | Import a zip archive (raw `application/zip` body). `X-Directory: <slug>` adds members to an existing directory (admin or directory edit key); `X-Name: <name>` creates a directory (admin only; `409` if the inferred slug is taken). Answers `201` with `{ directory, files, skipped }`. |
+| `GET /api/admin/files` | List a page of files with their slug, title, filename, size, and version, plus `directory_id`/`directory_slug`/`owner_id` (null for loose files / master-created rows), as `{ files, total, limit, offset }`. Accepts `?q=` (case-insensitive slug/title/filename match), `?limit=` (default 50, max 200), `?offset=`, `?directory_id=<id>` and `?loose=1`; invalid paging values answer `400`. An API-key session sees only its own rows. |
+| `POST /api/admin/files` | Upload a new file. The body is the raw bytes; `Content-Type` sets the MIME type and `X-Filename` names the stored file (default `upload`), and `X-Title`, `X-Slug`, `X-View-Key`, `X-Edit-Key` override the derived values. Add `X-Directory: <dir-slug>` to upload a member of that directory instead (per-file key headers are rejected; an API-key session must own the directory). Sets `owner_id` to the calling API key, or `null` for the master. |
+| `GET /api/admin/directories` | List a page of live directories with their slug, title, links, keys, `owner_id` and `file_count`, as `{ directories, total, limit, offset }`. Accepts `?q=` (case-insensitive title/slug match), `?limit=` (default 50, max 200) and `?offset=`; invalid paging values answer `400`. An API-key session sees only its own directories. |
+| `POST /api/admin/directories` | Create a directory from JSON `{"title":"…","slug":"…","view_key":"…","edit_key":"…"}`; only `title` is required and the slug is derived if omitted. Sets `owner_id` to the calling API key, or `null` for the master. |
+| `POST /api/admin/directories/import` | Import a zip archive (raw `application/zip` body). `X-Directory: <slug>` adds members to an existing directory (admin or directory edit key; an API-key session must own the directory); `X-Name: <name>` creates a directory (admin only; `409` if the inferred slug is taken). Sets `owner_id` on the new directory/files to the calling API key, or `null` for the master. Answers `201` with `{ directory, files, skipped }`. |
+| `GET /api/admin/directories/:id/files` | List a page of one directory's live members, same row shape and paging/filter options as `GET /api/admin/files`; `404` for an unknown directory or one an API-key session does not own. |
 | `PATCH /api/admin/directories/:id` | Retitle the directory: `{"title":"…"}`. |
 | `DELETE /api/admin/directories/:id` | Soft-delete the directory. |
 | `GET /api/admin/directories/:id/keys` | The directory's current view/edit keys and share link. |
@@ -393,5 +426,8 @@ Everything below accepts the admin session cookie, and `GET /api/admin/files/:id
 | `POST /api/admin/files/:id/rotate-view` | Issue a new view key (or set one with `X-View-Key`). |
 | `POST /api/admin/files/:id/rotate-edit` | Same for the edit key. |
 | `GET /api/admin/files/:id/keys` | The current view and edit keys; for a directory member, the owning directory's keys plus `directory_id`, `directory_slug` and `url`. |
-| `GET /api/admin/key` | The admin key, for the reveal/copy box on the admin page. |
+| `GET /api/admin/key` | The master key, for the reveal/copy box on the admin page. Master only (`403` for an API-key session). |
+| `GET /api/admin/api-keys` | List every API key (including revoked) as `{ api_keys: [{ id, name, key, created_at, expires_at, revoked_at, last_used_at }] }`. Master only (`403` for an API-key session). |
+| `POST /api/admin/api-keys` | Create an API key from JSON `{"name":"alice","expires_at":"2027-12-31T23:59:59.000Z"}` or `{"name":"bob","expires_in_days":7}`; `name` is required, `expires_at` is an ISO date-time or `null`/omitted for never, `expires_in_days` is a positive number up to 3650 (10 years) resolved to `now + days` rounded to whole seconds; sending both is `400`. Answers `201` with `{ api_key }`, `400` on invalid input, `409` on a key collision. Master only. |
+| `POST /api/admin/api-keys/:id/revoke` | Set `revoked_at` once (idempotent), keeping the row for attribution; answers `200 { api_key }` or `404` for an unknown id. Master only. |
 

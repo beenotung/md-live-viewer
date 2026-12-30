@@ -46,6 +46,7 @@ title text
 view_key text unique
 edit_key text unique
 deleted_at text NULL
+owner_id integer NULL FK >0- api_key.id
 
 
 file
@@ -58,3 +59,14 @@ view_key text NULL
 edit_key text NULL
 current_version integer NULL
 deleted_at text NULL
+owner_id integer NULL FK >0- api_key.id
+
+
+api_key
+-------
+id integer NULL PK
+name text
+key text unique
+expires_at text NULL
+revoked_at text NULL
+last_used_at text NULL
