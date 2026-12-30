@@ -334,6 +334,17 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.deepEqual(apiTabs, ['dirs', 'files'])
     assert.doesNotMatch(apiHtml, /id="apiTab"/)
     assert.match(apiHtml, /id="filesTab"[^>]*>\s*<div id="drop"/)
+
+    assert.ok(harness.store.updateApiKey(alice.id, { name: 'alice-wong' }))
+    let renamedPage = await fetch(`${harness.base}/admin`, {
+      headers: { cookie: apiCookie },
+    })
+    assert.equal(renamedPage.status, 200)
+    let renamedHtml = await renamedPage.text()
+    assert.match(
+      renamedHtml,
+      /id="headerIdentity"[^>]*data-role="api_key"[^>]*>alice-wong</,
+    )
     let apiScript = [
       ...apiHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
     ].find(match => match[1].includes('function uploadBatch'))
