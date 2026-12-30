@@ -215,6 +215,34 @@ export const MIGRATIONS: Migration[] = [
       `)
     },
   },
+  {
+    version: 7,
+    id: 'add-recent-opened',
+    /**
+     * Links opened by an API-key session, one row per key and target so a
+     * reopen bumps `opened_at` instead of duplicating. `directory` is the
+     * directory slug for a member and `''` otherwise, so the UNIQUE key also
+     * covers loose files and directories (SQLite treats NULLs as distinct).
+     */
+    up(db) {
+      db.exec(/* sql */ `
+        CREATE TABLE recent_opened (
+          id         INTEGER PRIMARY KEY AUTOINCREMENT,
+          api_key_id INTEGER NOT NULL REFERENCES api_key(id) ON DELETE CASCADE,
+          kind       TEXT NOT NULL,
+          slug       TEXT NOT NULL,
+          directory  TEXT NOT NULL DEFAULT '',
+          name       TEXT NOT NULL,
+          url        TEXT NOT NULL,
+          opened_at  TEXT NOT NULL,
+          UNIQUE (api_key_id, kind, slug, directory)
+        );
+
+        CREATE INDEX recent_opened_key
+          ON recent_opened(api_key_id, opened_at DESC);
+      `)
+    },
+  },
 ]
 
 export const LATEST_VERSION =

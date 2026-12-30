@@ -74,3 +74,16 @@ key text unique
 expires_at text NULL
 revoked_at text NULL
 last_used_at text NULL
+
+
+recent_opened
+-------------
+id integer NULL PK
+api_key_id integer FK >0- api_key.id
+kind text
+slug text
+directory text
+name text
+url text
+opened_at text
+unique(api_key_id,kind,slug,directory)
