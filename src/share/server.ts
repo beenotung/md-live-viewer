@@ -4500,6 +4500,8 @@ export function createShareServer(
           total_size: item.total_size ?? 0,
           version_count: item.version_count ?? 0,
           updated_at: version?.updated_at ?? file.updated_at,
+          last_viewed_at: file.last_viewed_at,
+          view_count: file.view_count,
           share_expires_at: file.view_expires_at,
           view_key: file.view_key,
           edit_key: file.edit_key,
@@ -5695,6 +5697,8 @@ export function createShareServer(
         view_key: directory.view_key,
         edit_key: directory.edit_key,
         updated_at: directory.updated_at,
+        last_viewed_at: directory.last_viewed_at,
+        view_count: directory.view_count,
         file_count: store.listDirectoryFiles(directory.id).length,
       }))
       sendJson(response, 200, {
@@ -6537,6 +6541,13 @@ export function createShareServer(
           }),
         )
       ).filter(item => item !== null)
+      if (kind === 'view') {
+        try {
+          store.recordDirectoryView(directory.id, new Date().toISOString())
+        } catch {
+          // view tracking must never break serving
+        }
+      }
       sendJson(response, 200, {
         id: directory.id,
         slug: directory.slug,
@@ -6645,6 +6656,13 @@ export function createShareServer(
         admin: kind === 'admin',
         is_current: version.version === currentVersion?.version,
         current_version: currentVersion?.version ?? null,
+      }
+      if (kind === 'view') {
+        try {
+          store.recordFileView(file.id, new Date().toISOString())
+        } catch {
+          // view tracking must never break serving
+        }
       }
       if (viewer === 'markdown' || viewer === 'text') {
         sendJson(response, 200, { ...head, content: readBlob(uploadsDir, version) })

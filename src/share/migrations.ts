@@ -197,6 +197,24 @@ export const MIGRATIONS: Migration[] = [
       `)
     },
   },
+  {
+    version: 6,
+    id: 'add-view-tracking',
+    /**
+     * View tracking counts readers who opened a share with the view key. The
+     * timestamp doubles as the throttle clock: a view only increments when
+     * `last_viewed_at` is null or at least 60 seconds old.
+     */
+    up(db) {
+      db.exec(/* sql */ `
+        ALTER TABLE file ADD COLUMN last_viewed_at TEXT NULL;
+        ALTER TABLE file ADD COLUMN view_count INTEGER NOT NULL DEFAULT 0;
+
+        ALTER TABLE directory ADD COLUMN last_viewed_at TEXT NULL;
+        ALTER TABLE directory ADD COLUMN view_count INTEGER NOT NULL DEFAULT 0;
+      `)
+    },
+  },
 ]
 
 export const LATEST_VERSION =

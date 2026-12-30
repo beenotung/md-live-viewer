@@ -97,6 +97,11 @@ test('a fresh database has the directory shape', async () => {
     assert.ok(columnMap.has('owner_id'))
     assert.equal(columnMap.get('owner_id')?.notnull, 0)
 
+    assert.ok(columnMap.has('last_viewed_at'))
+    assert.equal(columnMap.get('last_viewed_at')?.notnull, 0)
+    assert.ok(columnMap.has('view_count'))
+    assert.equal(columnMap.get('view_count')?.notnull, 1)
+
     let foreignKeys = db
       .prepare('PRAGMA foreign_key_list(file)')
       .all() as unknown as { table: string; from: string; to: string }[]
@@ -148,6 +153,8 @@ test('a fresh database has the directory shape', async () => {
         'updated_at',
         'deleted_at',
         'owner_id',
+        'last_viewed_at',
+        'view_count',
       ],
     )
 
@@ -339,11 +346,83 @@ test('a pending migration writes its row with a fingerprint', async () => {
     assert.equal(rows[1].id, 'denormalise-current-version')
     assert.match(rows[1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(rows[rows.length - 1].seq, MIGRATIONS.length)
-    assert.equal(rows[rows.length - 1].id, 'add-api-keys')
+    assert.equal(rows[rows.length - 1].id, 'add-view-tracking')
     assert.match(rows[rows.length - 1].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(userVersion(db), LATEST_VERSION)
   } finally {
     db.close()
+  }
+})
+
+test('a v5 database upgrades to v6 with zeroed view tracking', async () => {
+  let dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mdv-migrations-'))
+  let file = path.join(dir, 'store.db')
+  try {
+    let db = await newDb(file)
+    for (let migration of MIGRATIONS.slice(0, 5)) {
+      migration.up(db)
+      db.exec(`PRAGMA user_version = ${migration.version}`)
+    }
+    db.exec(/* sql */ `
+      CREATE TABLE schema_migration (
+        seq         INTEGER PRIMARY KEY,
+        id          TEXT NOT NULL UNIQUE,
+        fingerprint TEXT,
+        applied_at  TEXT NOT NULL
+      );
+    `)
+    let appliedAt = '2026-12-01T00:00:00.000Z'
+    let v5Fingerprint = schemaFingerprint(db)
+    let insert = db.prepare(
+      /* sql */ `INSERT INTO schema_migration (seq, id, fingerprint, applied_at)
+         VALUES (?, ?, ?, ?)`,
+    )
+    for (let index = 0; index < 5; index++) {
+      let migration = MIGRATIONS[index]
+      insert.run(
+        migration.version,
+        migration.id,
+        migration.version === 5 ? v5Fingerprint : null,
+        appliedAt,
+      )
+    }
+    db.exec(/* sql */ `
+      INSERT INTO directory (slug, title, view_key, edit_key, created_at, updated_at)
+      VALUES ('docs', 'Docs', 'v_docs', 'e_docs', '2026-12-01', '2026-12-01');
+      INSERT INTO file (
+        slug, directory_id, view_key, edit_key, created_at, updated_at, current_version
+      ) VALUES ('notes', NULL, 'v_notes', 'e_notes', '2026-12-01', '2026-12-01', 1);
+      INSERT INTO file_version (
+        file_id, version, filename, size, title, mime_type, created_at, updated_at
+      ) VALUES (1, 1, 'notes.md', 5, 'Notes', 'text/markdown', '2026-12-01', '2026-12-01');
+    `)
+    db.close()
+
+    db = await newDb(file)
+    migrate(db)
+    let rows = ledger(db)
+    assert.equal(rows.length, MIGRATIONS.length)
+    assert.equal(rows[4].id, 'add-api-keys')
+    assert.equal(rows[4].fingerprint, v5Fingerprint)
+    assert.equal(rows[5].seq, 6)
+    assert.equal(rows[5].id, 'add-view-tracking')
+    assert.equal(rows[5].fingerprint, schemaFingerprint(db))
+    assert.equal(userVersion(db), LATEST_VERSION)
+
+    let storedFile = db
+      .prepare('SELECT last_viewed_at, view_count FROM file WHERE id = 1')
+      .get() as { last_viewed_at: string | null; view_count: number }
+    assert.equal(storedFile.last_viewed_at, null)
+    assert.equal(storedFile.view_count, 0)
+    let storedDirectory = db
+      .prepare('SELECT last_viewed_at, view_count FROM directory WHERE id = 1')
+      .get() as { last_viewed_at: string | null; view_count: number }
+    assert.equal(storedDirectory.last_viewed_at, null)
+    assert.equal(storedDirectory.view_count, 0)
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+    db.close()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -401,7 +480,7 @@ test('a v4 database upgrades to v5 with existing rows owned by the master', asyn
     assert.equal(rows[4].id, 'add-api-keys')
     assert.match(rows[4].fingerprint ?? '', /^[0-9a-f]{64}$/)
     assert.equal(userVersion(db), LATEST_VERSION)
-    assert.equal(rows[4].fingerprint, schemaFingerprint(db))
+    assert.equal(rows[rows.length - 1].fingerprint, schemaFingerprint(db))
 
     let directory = db
       .prepare('SELECT owner_id FROM directory WHERE id = 1')

@@ -20,6 +20,8 @@ export type FileRow = {
   current_version: number | null
   /** Owning API key; NULL for master-created content. */
   owner_id: number | null
+  last_viewed_at: string | null
+  view_count: number
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -33,6 +35,8 @@ export type DirectoryRow = {
   edit_key: string
   /** Owning API key; NULL for master-created content. */
   owner_id: number | null
+  last_viewed_at: string | null
+  view_count: number
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -141,6 +145,27 @@ export type ImportResult = {
   /** The newly created directory, or null when importing into an existing one. */
   directory: DirectoryRow | null
   files: FileWithVersion[]
+}
+
+export type StoreStats = {
+  files: number
+  directories: number
+  versions: number
+  storage_bytes: number
+}
+
+export type RecentEntry = {
+  kind: 'file' | 'directory'
+  id: number
+  slug: string
+  directory_id: number | null
+  directory_slug: string | null
+  owner_id: number | null
+  title: string
+  filename: string
+  size: number
+  version: number
+  updated_at: string
 }
 
 export type FileListOptions = {
@@ -270,6 +295,11 @@ export type Store = {
   softDeleteFile(id: number, now: string): boolean
   /** Removes the file + versions and returns every blob to delete. */
   purgeFile(id: number): VersionBlob[]
+  /** Counts one view when the last one is at least 60 seconds old. */
+  recordFileView(file_id: number, now: string): boolean
+  recordDirectoryView(directory_id: number, now: string): boolean
+  stats(options?: { owner_id?: number }): StoreStats
+  recent(options: { limit: number; owner_id?: number }): RecentEntry[]
 }
 
 export type StoreOptions = {
@@ -302,6 +332,8 @@ function fileFromRow(row: Row): FileRow {
         ? null
         : Number(row.current_version),
     owner_id: numberOrNull(row.owner_id),
+    last_viewed_at: text(row.last_viewed_at),
+    view_count: Number(row.view_count ?? 0),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     deleted_at: text(row.deleted_at),
@@ -316,6 +348,8 @@ function directoryFromRow(row: Row): DirectoryRow {
     view_key: String(row.view_key),
     edit_key: String(row.edit_key),
     owner_id: numberOrNull(row.owner_id),
+    last_viewed_at: text(row.last_viewed_at),
+    view_count: Number(row.view_count ?? 0),
     created_at: String(row.created_at),
     updated_at: String(row.updated_at),
     deleted_at: text(row.deleted_at),
@@ -770,6 +804,141 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     return blobs
   }
 
+  function recordFileView(file_id: number, now: string): boolean {
+    let cutoff = new Date(new Date(now).getTime() - 60_000).toISOString()
+    let result = db
+      .prepare(
+        /* sql */ `UPDATE file
+         SET view_count = view_count + 1, last_viewed_at = ?
+         WHERE id = ? AND (last_viewed_at IS NULL OR last_viewed_at <= ?)`,
+      )
+      .run(now, file_id, cutoff)
+    return Number(result.changes) > 0
+  }
+
+  function recordDirectoryView(directory_id: number, now: string): boolean {
+    let cutoff = new Date(new Date(now).getTime() - 60_000).toISOString()
+    let result = db
+      .prepare(
+        /* sql */ `UPDATE directory
+         SET view_count = view_count + 1, last_viewed_at = ?
+         WHERE id = ? AND (last_viewed_at IS NULL OR last_viewed_at <= ?)`,
+      )
+      .run(now, directory_id, cutoff)
+    return Number(result.changes) > 0
+  }
+
+  function stats(options: { owner_id?: number } = {}): StoreStats {
+    let owner_id = options.owner_id
+    let fileScope =
+      owner_id === undefined ? '' : 'AND (f.owner_id = ? OR d.owner_id = ?)'
+    let fileParams = owner_id === undefined ? [] : [owner_id, owner_id]
+    let directoryScope = owner_id === undefined ? '' : 'AND owner_id = ?'
+    let directoryParams = owner_id === undefined ? [] : [owner_id]
+
+    let filesRow = db
+      .prepare(
+        /* sql */ `SELECT COUNT(*) AS count FROM file f
+         LEFT JOIN directory d ON d.id = f.directory_id
+         WHERE f.deleted_at IS NULL ${fileScope}`,
+      )
+      .get(...fileParams) as { count: number } | undefined
+    let directoriesRow = db
+      .prepare(
+        /* sql */ `SELECT COUNT(*) AS count FROM directory
+         WHERE deleted_at IS NULL ${directoryScope}`,
+      )
+      .get(...directoryParams) as { count: number } | undefined
+    let versionsRow = db
+      .prepare(
+        /* sql */ `SELECT COUNT(*) AS count FROM file_version v
+         JOIN file f ON f.id = v.file_id
+         LEFT JOIN directory d ON d.id = f.directory_id
+         WHERE v.deleted_at IS NULL AND f.deleted_at IS NULL ${fileScope}`,
+      )
+      .get(...fileParams) as { count: number } | undefined
+    let storageRow = db
+      .prepare(
+        /* sql */ `SELECT COALESCE(SUM(v.size), 0) AS total FROM file_version v
+         JOIN file f ON f.id = v.file_id AND f.current_version = v.version
+         LEFT JOIN directory d ON d.id = f.directory_id
+         WHERE v.deleted_at IS NULL AND f.deleted_at IS NULL ${fileScope}`,
+      )
+      .get(...fileParams) as { total: number } | undefined
+
+    return {
+      files: Number(filesRow?.count ?? 0),
+      directories: Number(directoriesRow?.count ?? 0),
+      versions: Number(versionsRow?.count ?? 0),
+      storage_bytes: Number(storageRow?.total ?? 0),
+    }
+  }
+
+  function recent(options: {
+    limit: number
+    owner_id?: number
+  }): RecentEntry[] {
+    let owner_id = options.owner_id
+    let fileScope =
+      owner_id === undefined ? '' : 'AND (f.owner_id = ? OR d.owner_id = ?)'
+    let directoryScope = owner_id === undefined ? '' : 'AND d.owner_id = ?'
+    let params =
+      owner_id === undefined ? [] : [owner_id, owner_id, owner_id]
+    let rows = db
+      .prepare(
+        /* sql */ `SELECT
+           'file' AS kind,
+           f.id AS id,
+           f.slug AS slug,
+           f.directory_id AS directory_id,
+           d.slug AS directory_slug,
+           f.owner_id AS owner_id,
+           COALESCE(v.title, '') AS title,
+           COALESCE(v.filename, '') AS filename,
+           COALESCE(v.size, 0) AS size,
+           COALESCE(v.version, 0) AS version,
+           COALESCE(v.updated_at, f.updated_at) AS updated_at
+         FROM file f
+         LEFT JOIN file_version v
+           ON v.file_id = f.id
+           AND v.version = f.current_version
+           AND v.deleted_at IS NULL
+         LEFT JOIN directory d ON d.id = f.directory_id
+         WHERE f.deleted_at IS NULL ${fileScope}
+         UNION ALL
+         SELECT
+           'directory' AS kind,
+           d.id AS id,
+           d.slug AS slug,
+           NULL AS directory_id,
+           NULL AS directory_slug,
+           d.owner_id AS owner_id,
+           d.title AS title,
+           '' AS filename,
+           0 AS size,
+           0 AS version,
+           d.updated_at AS updated_at
+         FROM directory d
+         WHERE d.deleted_at IS NULL ${directoryScope}
+         ORDER BY updated_at DESC, kind ASC, id DESC
+         LIMIT ?`,
+      )
+      .all(...params, options.limit) as Row[]
+    return rows.map(row => ({
+      kind: row.kind === 'directory' ? 'directory' : 'file',
+      id: Number(row.id),
+      slug: String(row.slug),
+      directory_id: numberOrNull(row.directory_id),
+      directory_slug: text(row.directory_slug),
+      owner_id: numberOrNull(row.owner_id),
+      title: String(row.title ?? ''),
+      filename: String(row.filename ?? ''),
+      size: Number(row.size ?? 0),
+      version: Number(row.version ?? 0),
+      updated_at: String(row.updated_at),
+    }))
+  }
+
   function listFilesPage(listOptions: FileListOptions = {}): FilePage {
     let clauses: string[] = []
     let params: (number | string | null)[] = []
@@ -1161,5 +1330,9 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     updateCurrentTitle,
     softDeleteFile,
     purgeFile,
+    recordFileView,
+    recordDirectoryView,
+    stats,
+    recent,
   }
 }
