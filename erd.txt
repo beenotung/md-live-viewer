@@ -47,6 +47,8 @@ view_key text unique
 edit_key text unique
 deleted_at text NULL
 owner_id integer NULL FK >0- api_key.id
+last_viewed_at text NULL
+view_count integer
 
 
 file
@@ -60,6 +62,8 @@ edit_key text NULL
 current_version integer NULL
 deleted_at text NULL
 owner_id integer NULL FK >0- api_key.id
+last_viewed_at text NULL
+view_count integer
 
 
 api_key
