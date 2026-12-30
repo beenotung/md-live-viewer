@@ -821,11 +821,9 @@ function rewriteRelativeUrls() {
     if (!resolved) continue
     let withoutAnchor = resolved.split('#')[0]
     if (isMarkdownPath(withoutAnchor)) {
-      anchor.setAttribute('href', '#')
-      anchor.onclick = event => {
-        event.preventDefault()
-        if (withoutAnchor) loadFile(withoutAnchor)
-      }
+      // A real hash href, so middle-click / Ctrl+click open that file in a new
+      // tab; a plain click changes the hash and followUrl loads it in place.
+      anchor.setAttribute('href', `#file=${encodePathForHash(withoutAnchor)}`)
       continue
     }
     anchor.setAttribute('href', `/raw/${resolved}`)
