@@ -94,6 +94,8 @@ test('share server serves the admin shell and file page', async () => {
     assert.match(appHtml, /function chooseFile/)
     assert.match(appHtml, /function uploadPending/)
     // The files table pages and filters through the API, not the DOM.
+    assert.match(appHtml, /<th>Viewed<\/th>/)
+    assert.match(appHtml, /function formatViewed/)
     assert.match(appHtml, /id="filePager"/)
     assert.match(appHtml, /id="prevPage"/)
     assert.match(appHtml, /id="nextPage"/)

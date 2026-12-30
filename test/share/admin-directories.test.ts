@@ -16,6 +16,8 @@ type AdminDirectoryRow = {
   edit_key: string
   owner_id: number | null
   updated_at: string
+  last_viewed_at: string | null
+  view_count: number
   file_count: number
 }
 
@@ -125,12 +127,14 @@ test('GET /api/admin/directories pages, searches and clamps', async () => {
         'edit_key',
         'file_count',
         'id',
+        'last_viewed_at',
         'owner_id',
         'share_url',
         'slug',
         'title',
         'updated_at',
         'url',
+        'view_count',
         'view_key',
       ],
     )

@@ -266,7 +266,26 @@ test('admin page shows key management to the master and the key name to an API-k
     let masterTabs = [
       ...masterHtml.matchAll(/data-tab="([^"]+)"/g),
     ].map(match => match[1])
-    assert.deepEqual(masterTabs, ['api', 'dirs', 'files'])
+    assert.deepEqual(masterTabs, ['overview', 'api', 'dirs', 'files'])
+    assert.match(
+      masterHtml,
+      /id="overviewTab" class="tab-panel" data-tab-panel="overview"/,
+    )
+    assert.doesNotMatch(masterHtml, /id="overviewTab"[^>]*hidden/)
+    assert.match(
+      masterHtml,
+      /class="tab active"[^>]*data-tab="overview"[^>]*aria-selected="true"/,
+    )
+    assert.match(masterHtml, /id="apiKeysSection"/)
+    assert.match(masterHtml, /id="statsCards"/)
+    assert.match(masterHtml, /id="recentList"/)
+    assert.match(masterHtml, /id="recentViewedList"/)
+    assert.ok(
+      masterHtml.indexOf('id="adminTabs"') < masterHtml.indexOf('id="overviewTab"'),
+    )
+    assert.ok(
+      masterHtml.indexOf('id="overviewTab"') < masterHtml.indexOf('id="apiTab"'),
+    )
     assert.ok(masterHtml.indexOf('id="apiTab"') < masterHtml.indexOf('id="dirsTab"'))
     assert.ok(
       masterHtml.indexOf('id="dirsTab"') < masterHtml.indexOf('id="filesTab"'),
@@ -293,7 +312,7 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.doesNotMatch(dirsTabHtml, /<h2>Create directory<\/h2>/)
     assert.match(
       masterHtml,
-      /id="filesTab" class="tab-panel" data-tab-panel="files"/,
+      /id="filesTab" class="tab-panel" data-tab-panel="files" hidden/,
     )
     assert.doesNotMatch(
       masterHtml.slice(
@@ -332,11 +351,13 @@ test('admin page shows key management to the master and the key name to an API-k
     let apiTabs = [...apiHtml.matchAll(/data-tab="([^"]+)"/g)].map(
       match => match[1],
     )
-    assert.deepEqual(apiTabs, ['dirs', 'files'])
+    assert.deepEqual(apiTabs, ['overview', 'dirs', 'files'])
     assert.doesNotMatch(apiHtml, /id="apiTab"/)
+    assert.match(apiHtml, /id="overviewTab"/)
+    assert.match(apiHtml, /<th>Viewed<\/th>/)
     assert.match(apiHtml, /<main>\s*<div id="drop"/)
     assert.ok(apiHtml.indexOf('id="drop"') < apiHtml.indexOf('id="adminTabs"'))
-    assert.match(apiHtml, /id="filesTab"[^>]*>\s*<div class="filter-row"/)
+    assert.match(apiHtml, /id="filesTab"[^>]*hidden[^>]*>\s*<div class="filter-row"/)
 
     assert.ok(harness.store.updateApiKey(alice.id, { name: 'alice-wong' }))
     let renamedPage = await fetch(`${harness.base}/admin`, {

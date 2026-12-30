@@ -1490,7 +1490,27 @@ function adminPage(brand: string, body: string): string {
   .dir-actions { display: inline-flex; align-items: center; gap: .4rem; flex: 0 0 auto; white-space: nowrap; }
   .dir-list .dir-title { font-weight: 500; }
   .dir-list .dir-slug { color: var(--muted); font-size: .8rem; }
+  .dir-list .dir-viewed { color: var(--muted); font-size: .8rem; white-space: nowrap; }
   .dir-links { margin: .5rem 0; font-size: .9rem; word-break: break-all; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .6rem; }
+  .stat-card { padding: .7rem .8rem; border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); min-width: 0; }
+  .stat-label { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .03em; }
+  .stat-value { font-size: 1.35rem; font-weight: 600; margin-top: .2rem; overflow-wrap: anywhere; }
+  .stat-detail { color: var(--muted); font-size: .78rem; margin-top: .15rem; overflow-wrap: anywhere; }
+  .overview-lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.1rem; }
+  .overview-card { border: 1px solid var(--border); border-radius: .5rem; background: var(--panel); padding: .8rem .9rem; min-width: 0; }
+  .overview-card h2 { margin: 0 0 .5rem; font-size: 1rem; }
+  .overview-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .45rem; }
+  .overview-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .5rem; min-width: 0; }
+  .overview-list a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+  .overview-list a:hover { text-decoration: underline; }
+  .overview-badge { flex: none; font-size: .68rem; padding: .05rem .35rem; border: 1px solid var(--border); border-radius: 999px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  .overview-meta { color: var(--muted); font-size: .8rem; }
+  .overview-empty { color: var(--muted); font-size: .85rem; }
+  @media (max-width: 32rem) {
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .overview-lists { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>${body}
@@ -2093,6 +2113,21 @@ function adminAppHtml(
         </div>
       </div>`
 
+  let overviewTabHtml = `<section id="overviewTab" class="tab-panel" data-tab-panel="overview">
+        <div id="statsCards" class="stats-grid"></div>
+        <p id="statsError" class="error"></p>
+        <div class="overview-lists">
+          <div class="overview-card">
+            <h2>Recent</h2>
+            <ul id="recentList" class="overview-list"></ul>
+          </div>
+          <div class="overview-card">
+            <h2>Recently viewed</h2>
+            <ul id="recentViewedList" class="overview-list"></ul>
+          </div>
+        </div>
+      </section>`
+
   let apiTabHtml = isMaster && !isDirectoryPage
     ? `<section id="apiTab" class="tab-panel" data-tab-panel="api" hidden>
         ${masterKeyBoxHtml}
@@ -2102,9 +2137,10 @@ function adminAppHtml(
 
   let tabsHtml = !isDirectoryPage
     ? `<nav id="adminTabs" class="tabs" role="tablist" aria-label="Admin sections">
+        <button type="button" class="tab active" role="tab" data-tab="overview" aria-selected="true">Overview</button>
         ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : ''}
         <button type="button" class="tab" role="tab" data-tab="dirs" aria-selected="false">Directories</button>
-        <button type="button" class="tab active" role="tab" data-tab="files" aria-selected="true">Files</button>
+        <button type="button" class="tab" role="tab" data-tab="files" aria-selected="false">Files</button>
       </nav>`
     : ''
 
@@ -2138,7 +2174,7 @@ function adminAppHtml(
         </div>
       </section>`
 
-  let filesTabHtml = `<section id="filesTab" class="tab-panel" data-tab-panel="files">
+  let filesTabHtml = `<section id="filesTab" class="tab-panel" data-tab-panel="files" hidden>
         <div class="filter-row">
           <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
           <span id="filterCount" class="muted"></span>
@@ -2154,7 +2190,7 @@ function adminAppHtml(
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Actions</th></tr></thead>
+            <thead><tr><th>File</th><th>Size</th><th>Version</th><th>Updated</th><th>Viewed</th><th>Actions</th></tr></thead>
             <tbody id="files"></tbody>
           </table>
         </div>
@@ -2178,6 +2214,7 @@ function adminAppHtml(
       ${tabsHtml}
       <div id="links" class="links"></div>
       <section id="adminHome"${isDirectoryPage ? ' hidden' : ''}>
+        ${overviewTabHtml}
         ${apiTabHtml}
         ${dirsTabHtml}
         ${filesTabHtml}
@@ -2390,9 +2427,13 @@ function adminAppHtml(
             .replace(/^-+|-+$/g, '')
             .slice(0, 64)
         }
+        function formatViewed(item) {
+          if (!item.last_viewed_at || !item.view_count) return '-'
+          return item.view_count + '\\u00d7 \\u00b7 ' + formatTime(item.last_viewed_at)
+        }
         function render(list) {
           if (!list.length) {
-            tbody.innerHTML = '<tr><td colspan="5">' +
+            tbody.innerHTML = '<tr><td colspan="6">' +
               (fileQuery ? 'No files match this filter.' : 'No files yet.') +
               '</td></tr>'
             return
@@ -2420,6 +2461,8 @@ function adminAppHtml(
                 '<td>' + item.version + '</td>' +
                 '<td title="' + escapeText(item.updated_at) + '">' +
                   escapeText(formatTime(item.updated_at)) + '</td>' +
+                '<td title="' + escapeText(item.last_viewed_at || '') + '">' +
+                  escapeText(formatViewed(item)) + '</td>' +
                 '<td class="actions"><a class="button neutral" href="' + href + '?key=' + encodeURIComponent(item.view_key || '') + '" title="Open with the view key (read-only)">View</a> ' +
                 '<a class="button" href="' + href + '?key=' + encodeURIComponent(item.edit_key || '') + '" title="Open with the edit key (write access)">Edit</a> ' +
                 '<button class="button danger" data-delete="' + item.id + '">Delete</button></td>' +
@@ -2606,7 +2649,9 @@ function adminAppHtml(
               '<span class="grow"><a href="' + pageUrl + '">' +
                 '<span class="dir-title">' + escapeText(item.title) + '</span></a> ' +
                 '<span class="dir-slug">/' + escapeText(item.slug) + ' \u00b7 ' +
-                item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span></span>' +
+                item.file_count + ' file' + (item.file_count === 1 ? '' : 's') + '</span>' +
+                '<span class="dir-viewed" title="' + escapeText(item.last_viewed_at || '') + '"> \u00b7 Viewed: ' +
+                escapeText(formatViewed(item)) + '</span></span>' +
               '<span class="dir-actions">' +
               '<a class="button neutral" href="' + escapeText(viewUrl) + '" target="_blank" rel="noreferrer" title="Open with the view key (read-only)">View</a>' +
               '<a class="button" href="' + escapeText(editUrl) + '" target="_blank" rel="noreferrer" title="Open with the edit key (write access)">Edit</a>' +
@@ -2711,6 +2756,12 @@ function adminAppHtml(
             return
           }
           renderHeaderDirectory(current)
+          recordRecentViewed({
+            kind: 'directory',
+            slug: current.slug,
+            name: current.title || current.slug,
+            url: '/admin/directories/' + current.id,
+          })
           var headingTitle = (current.title || '').trim()
           directoryHeading.replaceChildren()
           if (headingTitle) {
@@ -2930,9 +2981,13 @@ function adminAppHtml(
               return loadDirectoryFiles()
             })
           }
-          return loadDirectories(dirOffset).then(function () {
-            return loadFiles(fileOffset)
-          })
+          return loadDirectories(dirOffset)
+            .then(function () {
+              return loadFiles(fileOffset)
+            })
+            .then(function () {
+              return loadStats()
+            })
         }
         dirTitle.addEventListener('input', function () {
           if (!dirSlugTouched) dirSlug.value = slugifySlug(dirTitle.value)
@@ -3915,10 +3970,156 @@ function adminAppHtml(
         })
         function showLoadError(error) {
           var message = escapeText(error.message)
-          tbody.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
+          tbody.innerHTML = '<tr><td colspan="6">' + message + '</td></tr>'
           if (directoryPageId) {
             directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
           }
+        }
+        var statsCards = document.querySelector('#statsCards')
+        var statsError = document.querySelector('#statsError')
+        var recentList = document.querySelector('#recentList')
+        var recentViewedList = document.querySelector('#recentViewedList')
+        var RECENT_VIEWED_KEY = 'md-live-viewer:recent-viewed'
+        var MAX_RECENT_VIEWED = 20
+        function addStatCard(label, value, detail) {
+          var card = document.createElement('div')
+          card.className = 'stat-card'
+          var labelEl = document.createElement('div')
+          labelEl.className = 'stat-label'
+          labelEl.textContent = label
+          var valueEl = document.createElement('div')
+          valueEl.className = 'stat-value'
+          valueEl.textContent = value
+          card.append(labelEl, valueEl)
+          if (detail) {
+            var detailEl = document.createElement('div')
+            detailEl.className = 'stat-detail'
+            detailEl.textContent = detail
+            card.append(detailEl)
+          }
+          statsCards.append(card)
+        }
+        function renderStatsCards(data) {
+          statsCards.replaceChildren()
+          addStatCard('Files', data.files.toLocaleString())
+          addStatCard('Directories', data.directories.toLocaleString())
+          addStatCard('Versions', data.versions.toLocaleString())
+          addStatCard('Storage', formatSize(data.storage_bytes))
+          ${isMaster ? `if (data.api_keys) {
+            addStatCard(
+              'API keys',
+              data.api_keys.active.toLocaleString() + ' active',
+              'total ' + data.api_keys.total.toLocaleString() +
+                ' · revoked ' + data.api_keys.revoked.toLocaleString() +
+                ' · expired ' + data.api_keys.expired.toLocaleString(),
+            )
+          }` : ''}
+        }
+        function renderOverviewList(listEl, items, emptyText) {
+          listEl.replaceChildren()
+          if (!items.length) {
+            var empty = document.createElement('li')
+            empty.className = 'overview-empty'
+            empty.textContent = emptyText
+            listEl.append(empty)
+            return
+          }
+          for (var index = 0; index < items.length; index++) {
+            var item = items[index]
+            var row = document.createElement('li')
+            var badge = document.createElement('span')
+            badge.className = 'overview-badge'
+            badge.textContent = item.kind === 'directory' ? 'DIR' : 'FILE'
+            var link = document.createElement('a')
+            link.href = item.url
+            link.textContent = item.name
+            var meta = document.createElement('span')
+            meta.className = 'overview-meta'
+            meta.textContent = item.meta
+            row.append(badge, link, meta)
+            listEl.append(row)
+          }
+        }
+        function renderOverviewRecent(list) {
+          renderOverviewList(
+            recentList,
+            list.map(function (item) {
+              return {
+                kind: item.kind,
+                name: item.name,
+                url: item.url,
+                meta: item.meta + ' · ' + formatTime(item.updated_at),
+              }
+            }),
+            'Nothing uploaded yet.',
+          )
+        }
+        function readRecentViewed() {
+          try {
+            var raw = localStorage.getItem(RECENT_VIEWED_KEY)
+            if (!raw) return []
+            var parsed = JSON.parse(raw)
+            if (!Array.isArray(parsed)) return []
+            return parsed.filter(function (item) {
+              return item && typeof item === 'object' &&
+                typeof item.name === 'string' && typeof item.url === 'string'
+            })
+          } catch (error) {
+            return []
+          }
+        }
+        function recordRecentViewed(item) {
+          try {
+            var list = readRecentViewed()
+            list = list.filter(function (entry) {
+              return !(entry.kind === item.kind && entry.slug === item.slug) &&
+                entry.url !== item.url
+            })
+            list.unshift({
+              kind: item.kind,
+              slug: item.slug,
+              name: item.name,
+              url: item.url,
+              at: new Date().toISOString(),
+            })
+            localStorage.setItem(
+              RECENT_VIEWED_KEY,
+              JSON.stringify(list.slice(0, MAX_RECENT_VIEWED)),
+            )
+          } catch (error) {}
+        }
+        function renderRecentViewed() {
+          if (!recentViewedList) return
+          renderOverviewList(
+            recentViewedList,
+            readRecentViewed().slice(0, 5).map(function (item) {
+              return {
+                kind: item.kind,
+                name: item.name,
+                url: item.url,
+                meta: formatTime(item.at),
+              }
+            }),
+            'Nothing opened yet',
+          )
+        }
+        function loadStats() {
+          if (!statsCards) return Promise.resolve()
+          return fetch('/api/admin/stats')
+            .then(function (response) {
+              return response.json().then(function (data) {
+                if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                return data
+              })
+            })
+            .then(function (data) {
+              statsError.textContent = ''
+              renderStatsCards(data)
+              renderOverviewRecent(data.recent || [])
+            })
+            .catch(function (error) {
+              statsError.textContent = 'Could not load overview: ' + error.message
+            })
         }
         var adminTabs = document.querySelector('#adminTabs')
         function currentAdminTab() {
@@ -3927,7 +4128,7 @@ function adminAppHtml(
           for (var index = 0; index < buttons.length; index++) {
             if (buttons[index].getAttribute('data-tab') === tab) return tab
           }
-          return 'files'
+          return 'overview'
         }
         function applyAdminTab(tab) {
           var panels = document.querySelectorAll('[data-tab-panel]')
@@ -3944,6 +4145,7 @@ function adminAppHtml(
               button.setAttribute('aria-selected', active ? 'true' : 'false')
             }
           }
+          if (tab === 'overview') renderRecentViewed()
         }
         function syncAdminTab() {
           if (!adminTabs) return
@@ -4500,6 +4702,8 @@ export function createShareServer(
           total_size: item.total_size ?? 0,
           version_count: item.version_count ?? 0,
           updated_at: version?.updated_at ?? file.updated_at,
+          last_viewed_at: file.last_viewed_at,
+          view_count: file.view_count,
           share_expires_at: file.view_expires_at,
           view_key: file.view_key,
           edit_key: file.edit_key,
@@ -5105,6 +5309,57 @@ export function createShareServer(
       return
     }
 
+    if (pathname === '/api/admin/stats' && method === 'GET') {
+      let admin = requireAdmin(request, response, secrets, store)
+      if (!admin) return
+      let owner_id = apiKeyScope(admin)
+      let summary = store.stats({ owner_id })
+      let now = new Date().toISOString()
+      let api_keys: {
+        total: number
+        active: number
+        revoked: number
+        expired: number
+      } | null = null
+      if (admin.role === 'master') {
+        let keys = store.listApiKeys()
+        api_keys = { total: keys.length, active: 0, revoked: 0, expired: 0 }
+        for (let key of keys) {
+          if (key.revoked_at) api_keys.revoked++
+          else if (key.expires_at && key.expires_at <= now) api_keys.expired++
+          else api_keys.active++
+        }
+      }
+      let recent = store.recent({ limit: 5, owner_id: owner_id }).map(entry => {
+        if (entry.kind === 'directory') {
+          let count = store.listDirectoryFiles(entry.id).length
+          return {
+            kind: 'directory' as const,
+            name: entry.title || entry.slug,
+            meta: `${count} file${count === 1 ? '' : 's'}`,
+            updated_at: entry.updated_at,
+            url: `/admin/directories/${entry.id}`,
+          }
+        }
+        let url = entry.directory_slug
+          ? `/d/${encodeURIComponent(entry.directory_slug)}/${encodeURIComponent(entry.slug)}`
+          : `/f/${encodeURIComponent(entry.slug)}`
+        return {
+          kind: 'file' as const,
+          name: entry.title || entry.filename || entry.slug,
+          meta: `${formatBytes(entry.size)} · v${entry.version}`,
+          updated_at: entry.updated_at,
+          url,
+        }
+      })
+      sendJson(response, 200, {
+        ...summary,
+        api_keys,
+        recent,
+      })
+      return
+    }
+
     if (pathname === '/api/admin/files' && method === 'GET') {
       let admin = requireAdmin(request, response, secrets, store)
       if (!admin) return
@@ -5695,6 +5950,8 @@ export function createShareServer(
         view_key: directory.view_key,
         edit_key: directory.edit_key,
         updated_at: directory.updated_at,
+        last_viewed_at: directory.last_viewed_at,
+        view_count: directory.view_count,
         file_count: store.listDirectoryFiles(directory.id).length,
       }))
       sendJson(response, 200, {
@@ -6537,6 +6794,13 @@ export function createShareServer(
           }),
         )
       ).filter(item => item !== null)
+      if (kind === 'view') {
+        try {
+          store.recordDirectoryView(directory.id, new Date().toISOString())
+        } catch {
+          // view tracking must never break serving
+        }
+      }
       sendJson(response, 200, {
         id: directory.id,
         slug: directory.slug,
@@ -6645,6 +6909,13 @@ export function createShareServer(
         admin: kind === 'admin',
         is_current: version.version === currentVersion?.version,
         current_version: currentVersion?.version ?? null,
+      }
+      if (kind === 'view') {
+        try {
+          store.recordFileView(file.id, new Date().toISOString())
+        } catch {
+          // view tracking must never break serving
+        }
       }
       if (viewer === 'markdown' || viewer === 'text') {
         sendJson(response, 200, { ...head, content: readBlob(uploadsDir, version) })
