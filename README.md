@@ -11,17 +11,24 @@ npx md-live-viewer
 It serves the **current directory**, opens a browser tab, and re-renders the open file whenever it is written by anything — another editor, a script, or an **AI coding agent** editing files in the background.
 
 The package ships two binaries: this page documents **`md-view`**, the viewer;
-**`md-share`** is a key-gated file host for documents you hand out as links:
+**`md-share`** is a key-gated file host for sharing files and documents as links.
 
 ```bash
 npx --package md-live-viewer md-share
 ```
 
-Shared directory pages have a **List / Grid** toggle (remembered per browser), and shared pages do not live-refresh — reload to see a new upload. See [docs/share.md](./docs/share.md) for the operator guide and the HTTP API.
+Loose files at `/f/<slug>` and directories at `/d/<dir>`, each with a view key and an edit key:
+
+- the same markdown renderer as the viewer, plus images, audio, video, PDF, CSV/TSV tables and a zip archive viewer (per-entry preview and download);
+- version history with a line diff;
+- upload files, a folder or a `.zip` by drag and drop;
+- an admin overview and named API keys scoped to their own files.
+
+Shared pages do not live-refresh — reload to see a new upload. See [docs/share.md](./docs/share.md) for the operator guide and the HTTP API.
 
 ## Installation
 
-Runs on Node.js 18+ for `md-view` and 22.13+ for `md-share`.
+Requires Node.js 22.13 or newer (23.4+ also fine).
 
 Run it directly with `npx` (no install):
 
@@ -69,7 +76,9 @@ Cursor's markdown preview does not always pick up changes written by an external
 
 - **Images, audio, video and PDF** open with a built-in viewer; clicking a downscaled image enlarges it.
 - **Text and code** are shown verbatim (never parsed as Markdown) and highlighted by extension, with a **Wrap** toggle.
-- **Binaries** (pptx/docx/xlsx/zip/…) show a card with the size and an **Open** action, instead of garbled text.
+- **CSV and TSV** render as a table with a **Table / Raw** toggle and a "first row is header" option.
+- **Zip archives** open as a listing (folder paths, sizes) with a **Preview** dialog for text, markdown, images, PDF, audio and video entries, and a per-entry **Download**.
+- **Other binaries** (pptx/docx/xlsx/…) show a card with the size and a **Download** action, instead of garbled text.
 
 **Finding and opening files**
 
@@ -154,7 +163,9 @@ The served folder is fixed when you launch the server. To view a different folde
 
 - The Node server (`src/viewer/`) lists files, serves them, and watches the root with `fs.watch({ recursive: true })` **plus** a periodic mtime scan as a safety net (which also catches atomic saves — temp file + rename — that `fs.watch` alone can miss). Change events are debounced and broadcast over SSE at `/api/events`.
 - The browser client (`src/client/`) fetches the file, renders it, and re-fetches only the currently open file when its path changes.
-- Edits are **view-only by design** — the viewer never writes to your files, so it is safe to leave open next to an agent that is editing the same folder. Safe concurrent *editing* was considered and deliberately left out: a WYSIWYG preview re-serializes the whole file on save (the converter normalizes tables/spacing), so a 1-word edit becomes a whole-file diff and cannot be auto-merged with the agent's whole-file writes without conflicts. Editing in Cursor and keeping this as a live viewer avoids that entirely.
+- Edits are **view-only by design** — the viewer never writes to your files, so it is safe to leave open next to an agent that is editing the same folder.
+  - Safe concurrent *editing* was considered and deliberately left out: a WYSIWYG preview re-serializes the whole file on save (the converter normalizes tables/spacing), so a 1-word edit becomes a whole-file diff and cannot be auto-merged with the agent's whole-file writes without conflicts.
+  - Editing in Cursor and keeping this as a live viewer avoids that entirely.
 
 ## HTTP API
 
