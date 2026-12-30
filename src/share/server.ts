@@ -5352,10 +5352,37 @@ export function createShareServer(
           url,
         }
       })
+      let viewed_recent = store
+        .viewedRecent({ limit: 5, owner_id: owner_id })
+        .map(entry => {
+          if (entry.kind === 'directory') {
+            let count = store.listDirectoryFiles(entry.id).length
+            return {
+              kind: 'directory' as const,
+              name: entry.title || entry.slug,
+              meta: `${count} file${count === 1 ? '' : 's'}`,
+              view_count: entry.view_count,
+              last_viewed_at: entry.last_viewed_at,
+              url: `/admin/directories/${entry.id}`,
+            }
+          }
+          let url = entry.directory_slug
+            ? `/d/${encodeURIComponent(entry.directory_slug)}/${encodeURIComponent(entry.slug)}`
+            : `/f/${encodeURIComponent(entry.slug)}`
+          return {
+            kind: 'file' as const,
+            name: entry.title || entry.filename || entry.slug,
+            meta: `${formatBytes(entry.size)} · v${entry.version}`,
+            view_count: entry.view_count,
+            last_viewed_at: entry.last_viewed_at,
+            url,
+          }
+        })
       sendJson(response, 200, {
         ...summary,
         api_keys,
         recent,
+        viewed_recent,
       })
       return
     }
