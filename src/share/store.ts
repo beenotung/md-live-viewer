@@ -67,6 +67,7 @@ export type NewApiKey = {
 
 export type ApiKeyUpdate = {
   name?: string
+  expires_at?: string | null
 }
 
 export type FileVersionRow = {
@@ -924,10 +925,11 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     let existing = getApiKey(id)
     if (!existing) return null
     let name = update.name ?? existing.name
-    db.prepare(/* sql */ `UPDATE api_key SET name = ? WHERE id = ?`).run(
-      name,
-      id,
-    )
+    let expires_at =
+      update.expires_at !== undefined ? update.expires_at : existing.expires_at
+    db.prepare(
+      /* sql */ `UPDATE api_key SET name = ?, expires_at = ? WHERE id = ?`,
+    ).run(name, expires_at, id)
     return getApiKey(id)
   }
 

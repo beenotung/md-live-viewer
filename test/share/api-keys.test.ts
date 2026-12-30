@@ -568,6 +568,154 @@ test('master renames API keys and rename is master-only', async () => {
   }
 })
 
+test('master changes and clears API key expiry and validates update fields', async () => {
+  let harness = await startHarness()
+  try {
+    let created = await createKey(harness.base, harness.masterCookie, {
+      name: 'alice',
+    })
+    assert.equal(created.status, 201)
+    let alice = created.body.api_key as ApiKeyRow
+    let aliceCookie = await harness.loginCookie(alice.key)
+    let patch = (body: unknown) =>
+      fetch(`${harness.base}/api/admin/api-keys/${alice.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie: harness.masterCookie,
+        },
+        body: JSON.stringify(body),
+      })
+
+    let extended = await patch({ expires_at: '2099-01-01T00:00:00.000Z' })
+    assert.equal(extended.status, 200)
+    assert.equal(
+      ((await extended.json()) as { api_key: ApiKeyRow }).api_key.expires_at,
+      '2099-01-01T00:00:00.000Z',
+    )
+
+    let shortened = await patch({ expires_at: '2027-06-01T00:00:00.000Z' })
+    assert.equal(shortened.status, 200)
+    assert.equal(
+      ((await shortened.json()) as { api_key: ApiKeyRow }).api_key.expires_at,
+      '2027-06-01T00:00:00.000Z',
+    )
+
+    let past = await patch({ expires_at: '2020-01-01T00:00:00.000Z' })
+    assert.equal(past.status, 200)
+    assert.equal(
+      ((await past.json()) as { api_key: ApiKeyRow }).api_key.expires_at,
+      '2020-01-01T00:00:00.000Z',
+    )
+    let expiredLogin = await fetch(`${harness.base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(alice.key)}`,
+      redirect: 'manual',
+    })
+    assert.equal(expiredLogin.status, 401)
+    assert.match(await expiredLogin.text(), /This API key has expired/)
+
+    let cleared = await patch({ expires_at: null })
+    assert.equal(cleared.status, 200)
+    assert.equal(
+      ((await cleared.json()) as { api_key: ApiKeyRow }).api_key.expires_at,
+      null,
+    )
+
+    let before = Date.now()
+    let relative = await patch({ expires_in_days: 7 })
+    assert.equal(relative.status, 200)
+    let relativeKey = (await relative.json()) as { api_key: ApiKeyRow }
+    let actual = Date.parse(relativeKey.api_key.expires_at ?? '')
+    assert.ok(
+      Math.abs(actual - (before + 7 * 24 * 60 * 60 * 1000)) < 5000,
+      'expires_in_days resolves to now + 7 days',
+    )
+    assert.equal(actual % 1000, 0, 'expiry is rounded to whole seconds')
+
+    let both = await patch({
+      expires_at: '2030-01-01T00:00:00.000Z',
+      expires_in_days: 7,
+    })
+    assert.equal(both.status, 400)
+    assert.deepEqual(await both.json(), {
+      error: 'Send either expires_at or expires_in_days, not both',
+    })
+
+    for (let value of ['not-a-date', 123, true]) {
+      let invalid = await patch({ expires_at: value })
+      assert.equal(invalid.status, 400, `expires_at=${String(value)}`)
+      assert.deepEqual(await invalid.json(), { error: 'Invalid expires_at' })
+    }
+
+    for (let value of [0, -1, 3651, '7', true]) {
+      let invalid = await patch({ expires_in_days: value })
+      assert.equal(invalid.status, 400, `expires_in_days=${String(value)}`)
+      assert.equal(
+        ((await invalid.json()) as { error: string }).error,
+        typeof value === 'number' && value > 3650
+          ? 'expires_in_days must be at most 3650 (10 years)'
+          : 'expires_in_days must be a positive number',
+      )
+    }
+
+    let combined = await patch({
+      name: '  alice-wong  ',
+      expires_at: '2030-01-01T00:00:00.000Z',
+    })
+    assert.equal(combined.status, 200)
+    let combinedKey = ((await combined.json()) as { api_key: ApiKeyRow })
+      .api_key
+    assert.equal(combinedKey.name, 'alice-wong')
+    assert.equal(combinedKey.expires_at, '2030-01-01T00:00:00.000Z')
+
+    let rejectedCombined = await patch({
+      name: '',
+      expires_at: '2031-01-01T00:00:00.000Z',
+    })
+    assert.equal(rejectedCombined.status, 400)
+    assert.deepEqual(await rejectedCombined.json(), {
+      error: 'Name is required',
+    })
+    let unchanged = harness.store.getApiKey(alice.id)
+    assert.equal(unchanged?.name, 'alice-wong')
+    assert.equal(unchanged?.expires_at, '2030-01-01T00:00:00.000Z')
+
+    let apiUserPatch = await fetch(
+      `${harness.base}/api/admin/api-keys/${alice.id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie: aliceCookie,
+        },
+        body: JSON.stringify({ expires_at: null }),
+      },
+    )
+    assert.equal(apiUserPatch.status, 403)
+    assert.deepEqual(await apiUserPatch.json(), {
+      error: 'Master key required',
+    })
+
+    let unknown = await fetch(
+      `${harness.base}/api/admin/api-keys/9999`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie: harness.masterCookie,
+        },
+        body: JSON.stringify({ expires_at: null }),
+      },
+    )
+    assert.equal(unknown.status, 404)
+    assert.deepEqual(await unknown.json(), { error: 'API key not found' })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('API key creation accepts expires_in_days and rejects conflicting or invalid expiry', async () => {
   let harness = await startHarness()
   try {

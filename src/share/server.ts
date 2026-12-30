@@ -1475,6 +1475,11 @@ function adminPage(brand: string, body: string): string {
   .api-key-rename button { margin-top: 0; }
   .api-key-edit-error { margin-top: .2rem; }
   .api-key-actions { display: inline-flex; align-items: center; gap: .35rem; }
+  .api-key-expiry button { margin-top: 0; }
+  .api-key-expiry-edit { align-items: center; gap: .3rem; }
+  .api-key-expiry-edit select { width: auto; }
+  .api-key-expiry-edit .api-key-relative input { width: 4.5rem; }
+  .api-key-expiry-edit .api-key-expiry-exact { width: auto; }
   .upload-target { display: flex; align-items: center; gap: .5rem; margin-top: .6rem; font-size: .85rem; }
   .upload-target[hidden] { display: none; }
   .upload-target label { margin-bottom: 0; white-space: nowrap; }
@@ -1669,6 +1674,12 @@ function adminAppHtml(
             row.append(stateCell)
             var actionsCell = document.createElement('td')
             actionsCell.className = 'actions api-key-actions'
+            var expiryBtn = document.createElement('button')
+            expiryBtn.type = 'button'
+            expiryBtn.className = 'button neutral'
+            expiryBtn.dataset.expiry = String(item.id)
+            expiryBtn.textContent = 'Expiry'
+            actionsCell.append(expiryBtn)
             var renameBtn = document.createElement('button')
             renameBtn.type = 'button'
             renameBtn.className = 'button neutral'
@@ -1783,6 +1794,123 @@ function adminAppHtml(
           }
           return { expires_at: exactDate.toISOString() }
         }
+        function pad2(value) {
+          return (value < 10 ? '0' : '') + value
+        }
+        function formatLocalDateTimeInput(iso) {
+          var date = new Date(iso)
+          if (isNaN(date.getTime())) return ''
+          return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) +
+            'T' + pad2(date.getHours()) + ':' + pad2(date.getMinutes())
+        }
+        function startApiKeyExpiry(row, item) {
+          var expiresCell = row.querySelector('.api-key-expires')
+          if (!expiresCell) return
+          expiresCell.replaceChildren()
+          var form = document.createElement('div')
+          form.className = 'api-key-expiry api-key-expiry-edit'
+          var modeSelect = document.createElement('select')
+          modeSelect.setAttribute('aria-label', 'Expiry mode for ' + item.name)
+          var modeOptions = [
+            ['never', 'Never'],
+            ['relative', 'Relative'],
+            ['exact', 'Exact time'],
+          ]
+          for (var optionIndex = 0; optionIndex < modeOptions.length; optionIndex++) {
+            var option = document.createElement('option')
+            option.value = modeOptions[optionIndex][0]
+            option.textContent = modeOptions[optionIndex][1]
+            modeSelect.append(option)
+          }
+          var relativeRow = document.createElement('span')
+          relativeRow.className = 'api-key-relative'
+          var amountInput = document.createElement('input')
+          amountInput.type = 'number'
+          amountInput.min = '1'
+          amountInput.step = '1'
+          amountInput.value = '7'
+          amountInput.setAttribute('aria-label', 'Expiry amount')
+          var unitSelect = document.createElement('select')
+          unitSelect.setAttribute('aria-label', 'Expiry unit')
+          var daysOption = document.createElement('option')
+          daysOption.value = 'days'
+          daysOption.textContent = 'days'
+          var hoursOption = document.createElement('option')
+          hoursOption.value = 'hours'
+          hoursOption.textContent = 'hours'
+          unitSelect.append(daysOption, hoursOption)
+          relativeRow.append(amountInput, unitSelect)
+          var exactInput = document.createElement('input')
+          exactInput.type = 'datetime-local'
+          exactInput.className = 'api-key-expiry-exact'
+          exactInput.setAttribute('aria-label', 'Exact expiry time')
+          var saveBtn = document.createElement('button')
+          saveBtn.type = 'button'
+          saveBtn.className = 'button'
+          saveBtn.textContent = 'Save'
+          var cancelBtn = document.createElement('button')
+          cancelBtn.type = 'button'
+          cancelBtn.className = 'button neutral'
+          cancelBtn.textContent = 'Cancel'
+          var errorEl = document.createElement('div')
+          errorEl.className = 'error api-key-edit-error'
+          if (item.expires_at) {
+            modeSelect.value = 'exact'
+            exactInput.value = formatLocalDateTimeInput(item.expires_at)
+          } else {
+            modeSelect.value = 'never'
+          }
+          var syncFields = function () {
+            relativeRow.hidden = modeSelect.value !== 'relative'
+            exactInput.hidden = modeSelect.value !== 'exact'
+            amountInput.required = modeSelect.value === 'relative'
+            exactInput.required = modeSelect.value === 'exact'
+          }
+          modeSelect.addEventListener('change', syncFields)
+          syncFields()
+          form.append(modeSelect, relativeRow, exactInput, saveBtn, cancelBtn)
+          expiresCell.append(form, errorEl)
+          cancelBtn.addEventListener('click', function () {
+            renderApiKeys(apiKeyList)
+          })
+          saveBtn.addEventListener('click', function () {
+            var payload = apiKeyExpiryPayload(
+              modeSelect.value,
+              amountInput.value,
+              unitSelect.value,
+              exactInput.value
+            )
+            if (payload.error) {
+              errorEl.textContent = payload.error
+              return
+            }
+            errorEl.textContent = ''
+            fetch('/api/admin/api-keys/' + item.id, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            })
+              .then(function (response) {
+                return response.json().then(function (data) {
+                  if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                  return data
+                })
+              })
+              .then(function (data) {
+                var updated = data.api_key
+                for (var index = 0; index < apiKeyList.length; index++) {
+                  if (apiKeyList[index].id === updated.id) {
+                    apiKeyList[index] = updated
+                    break
+                  }
+                }
+                renderApiKeys(apiKeyList)
+              })
+              .catch(function (error) {
+                errorEl.textContent = error.message
+              })
+          })
+        }
         function loadApiKeys() {
           return fetch('/api/admin/api-keys')
             .then(function (response) {
@@ -1854,6 +1982,20 @@ function adminAppHtml(
             })
         })
         apiKeysBody.addEventListener('click', function (event) {
+          var expiryButton = event.target.closest('[data-expiry]')
+          if (expiryButton) {
+            var expiryId = Number(expiryButton.dataset.expiry)
+            var expiryItem = null
+            for (var expiryIndex = 0; expiryIndex < apiKeyList.length; expiryIndex++) {
+              if (apiKeyList[expiryIndex].id === expiryId) {
+                expiryItem = apiKeyList[expiryIndex]
+                break
+              }
+            }
+            var expiryRow = expiryButton.closest('tr')
+            if (expiryRow && expiryItem) startApiKeyExpiry(expiryRow, expiryItem)
+            return
+          }
           var renameButton = event.target.closest('[data-rename]')
           if (renameButton) {
             var renameId = Number(renameButton.dataset.rename)
@@ -4837,24 +4979,59 @@ export function createShareServer(
         sendJson(response, 413, { error: 'Request too large' })
         return
       }
-      let input: { name?: unknown }
+      let input: {
+        name?: unknown
+        expires_at?: unknown
+        expires_in_days?: unknown
+      }
       try {
         input = JSON.parse(body) as typeof input
       } catch {
         sendJson(response, 400, { error: 'Expected a JSON body' })
         return
       }
-      if (input?.name === undefined) {
+      let hasName = input?.name !== undefined
+      let clearsExpiresAt = input?.expires_at === null
+      let hasExpiresAtField =
+        input?.expires_at !== undefined &&
+        input?.expires_at !== null &&
+        input?.expires_at !== ''
+      let hasExpiresInDaysField =
+        input?.expires_in_days !== undefined &&
+        input?.expires_in_days !== null &&
+        input?.expires_in_days !== ''
+      if (
+        !hasName &&
+        !hasExpiresAtField &&
+        !clearsExpiresAt &&
+        !hasExpiresInDaysField
+      ) {
         sendJson(response, 400, { error: 'Nothing to update' })
         return
       }
-      let checkedName = parseApiKeyName(input.name, { allowEmpty: false })
-      if (!checkedName.ok) {
-        sendJson(response, 400, { error: checkedName.error })
-        return
+      let name: string | undefined
+      if (hasName) {
+        let checkedName = parseApiKeyName(input.name, { allowEmpty: false })
+        if (!checkedName.ok) {
+          sendJson(response, 400, { error: checkedName.error })
+          return
+        }
+        name = checkedName.name
+      }
+      let updateExpiresAt: string | null | undefined
+      if (hasExpiresAtField || hasExpiresInDaysField) {
+        let expiry = parseApiKeyExpiry(input, new Date())
+        if (!expiry.ok) {
+          sendJson(response, 400, { error: expiry.error })
+          return
+        }
+        updateExpiresAt = expiry.expires_at
+      } else if (clearsExpiresAt) {
+        updateExpiresAt = null
       }
       let updated = store.updateApiKey(Number(apiKeyRoute[1]), {
-        name: checkedName.name,
+        name,
+        expires_at: updateExpiresAt,
       })
       if (!updated) {
         sendJson(response, 404, { error: 'API key not found' })
