@@ -1691,7 +1691,6 @@ function adminAppHtml(
               revokeBtn.type = 'button'
               revokeBtn.className = 'button danger'
               revokeBtn.dataset.revoke = String(item.id)
-              revokeBtn.dataset.revokeName = item.name
               revokeBtn.textContent = 'Revoke'
               actionsCell.append(revokeBtn)
             } else {
@@ -2039,11 +2038,10 @@ function adminAppHtml(
           }
           var button = event.target.closest('[data-revoke]')
           if (!button) return
-          var id = button.dataset.revoke
-          var name = button.dataset.revokeName || ''
-          if (!confirm('Revoke API key "' + name + '"? Anyone using it will be signed out.')) return
           apiKeyError.textContent = ''
-          fetch('/api/admin/api-keys/' + id + '/revoke', { method: 'POST' })
+          fetch('/api/admin/api-keys/' + button.dataset.revoke + '/revoke', {
+            method: 'POST',
+          })
             .then(function (response) {
               return response.json().then(function (data) {
                 if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
