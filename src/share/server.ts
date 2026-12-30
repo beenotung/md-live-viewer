@@ -1344,9 +1344,36 @@ function adminPage(brand: string, body: string): string {
   .dir-create label { margin-bottom: 0; }
   .dir-create button { margin-top: 0; }
   .header-identity { font-size: .8rem; color: var(--muted); margin-left: .5rem; padding: .1rem .45rem; border: 1px solid var(--border); border-radius: 999px; white-space: nowrap; }
-  .api-key-create { display: grid; grid-template-columns: 1fr 1fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .35rem; margin: 0 0 .9rem; border-bottom: 1px solid var(--border); }
+  .tab { margin: 0; padding: .45rem .8rem; border: 1px solid transparent; border-bottom: none; border-radius: .45rem .45rem 0 0; background: transparent; color: var(--muted); font: inherit; font-size: .9rem; font-weight: 500; cursor: pointer; }
+  .tab:hover { color: var(--fg); background: var(--accent-soft); }
+  .tab.active { color: var(--accent); border-color: var(--border); border-bottom-color: var(--panel); background: var(--panel); }
+  .tab-panel[hidden] { display: none; }
+  .links:empty { display: none; }
+  .api-key-create { display: grid; grid-template-columns: 1fr 1.5fr auto; gap: .5rem; align-items: end; margin-top: .5rem; }
   .api-key-create label { margin-bottom: 0; }
   .api-key-create button { margin-top: 0; }
+  .api-key-expiry { display: flex; flex-wrap: wrap; gap: .4rem; align-items: end; }
+  .api-key-expiry > label { flex: 1 1 7rem; min-width: 0; }
+  .api-key-expiry select, .api-key-expiry input {
+    padding: .5rem;
+    border: 1px solid var(--input-border);
+    border-radius: .4rem;
+    background: var(--panel);
+    color: var(--fg);
+    font: inherit;
+  }
+  .api-key-expiry select { width: 100%; }
+  .api-key-expiry > label select { width: 100%; }
+  .api-key-relative { display: inline-flex; flex-wrap: wrap; gap: .3rem; align-items: center; min-width: 0; }
+  .api-key-relative input { width: 5rem; }
+  .api-key-relative select { width: auto; }
+  #apiKeyExact { flex: 1 1 12rem; min-width: 0; width: auto; }
+  .api-key-expiry [hidden] { display: none; }
+  .dir-create input, .api-key-create input { min-width: 0; }
+  @media (max-width: 32rem) {
+    .dir-create, .api-key-create { grid-template-columns: 1fr; }
+  }
   .api-key-code { word-break: break-all; }
   .api-key-code code { font-size: .82rem; }
   .api-key-state { font-size: .85rem; }
@@ -1411,10 +1438,14 @@ function adminLoginHtml(brand: string, error?: string): string {
   )
 }
 
-function adminAppHtml(brand: string, admin: AdminIdentity): string {
+function adminAppHtml(
+  brand: string,
+  admin: AdminIdentity,
+  isDirectoryPage = false,
+): string {
   let isMaster = admin.role === 'master'
   let identity = admin.role === 'master' ? 'Master key' : admin.name
-  let masterKeyBoxHtml = isMaster
+  let masterKeyBoxHtml = isMaster && !isDirectoryPage
     ? `<details id="keyBox" class="key-box">
         <summary>Master key</summary>
         <div class="key-row">
@@ -1425,13 +1456,29 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
         <p class="muted">Master key: anyone with it can manage every API key and every file. Use it to sign in on another device, and share it only over a trusted channel.</p>
       </details>`
     : ''
-  let apiKeysHtml = isMaster
+  let apiKeysHtml = isMaster && !isDirectoryPage
     ? `<section id="apiKeysSection">
         <h2>API keys</h2>
         <p class="muted api-keys-muted">API keys are admin keys scoped to the holder's own files and directories; they cannot manage API keys.</p>
         <div class="api-key-create">
           <label>Name <input id="apiKeyName" placeholder="e.g. alice" autocomplete="off"></label>
-          <label>Expires at (optional) <input id="apiKeyExpires" type="datetime-local"></label>
+          <div class="api-key-expiry">
+            <label>Expires
+              <select id="apiKeyExpiryMode">
+                <option value="never" selected>Never</option>
+                <option value="relative">Relative</option>
+                <option value="exact">Exact time</option>
+              </select>
+            </label>
+            <span id="apiKeyRelativeRow" class="api-key-relative" hidden>
+              <input id="apiKeyRelativeAmount" type="number" min="1" step="1" value="7" aria-label="Expiry amount">
+              <select id="apiKeyRelativeUnit" aria-label="Expiry unit">
+                <option value="days" selected>days</option>
+                <option value="hours">hours</option>
+              </select>
+            </span>
+            <input id="apiKeyExact" type="datetime-local" hidden aria-label="Exact expiry time">
+          </div>
           <button id="createApiKey" type="button">Create API key</button>
         </div>
         <p id="apiKeyError" class="error"></p>
@@ -1450,10 +1497,14 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
         </div>
       </section>`
     : ''
-  let apiKeysScript = isMaster
+  let apiKeysScript = isMaster && !isDirectoryPage
     ? `
         var apiKeyName = document.querySelector('#apiKeyName')
-        var apiKeyExpires = document.querySelector('#apiKeyExpires')
+        var apiKeyExpiryMode = document.querySelector('#apiKeyExpiryMode')
+        var apiKeyRelativeRow = document.querySelector('#apiKeyRelativeRow')
+        var apiKeyRelativeAmount = document.querySelector('#apiKeyRelativeAmount')
+        var apiKeyRelativeUnit = document.querySelector('#apiKeyRelativeUnit')
+        var apiKeyExact = document.querySelector('#apiKeyExact')
         var createApiKeyBtn = document.querySelector('#createApiKey')
         var apiKeyError = document.querySelector('#apiKeyError')
         var newApiKey = document.querySelector('#newApiKey')
@@ -1542,21 +1593,50 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
               apiKeyError.textContent = 'Could not load API keys: ' + error.message
             })
         }
+        function updateExpiryFields() {
+          var mode = apiKeyExpiryMode.value
+          apiKeyRelativeRow.hidden = mode !== 'relative'
+          apiKeyExact.hidden = mode !== 'exact'
+          apiKeyRelativeAmount.required = mode === 'relative'
+          apiKeyExact.required = mode === 'exact'
+        }
+        apiKeyExpiryMode.addEventListener('change', updateExpiryFields)
+        updateExpiryFields()
         createApiKeyBtn.addEventListener('click', function () {
           var name = apiKeyName.value.trim()
           if (!name) {
             apiKeyError.textContent = 'Name is required'
             return
           }
-          var payload = { name: name }
-          var expiresValue = apiKeyExpires.value.trim()
-          if (expiresValue) {
-            var expiresDate = new Date(expiresValue)
-            if (isNaN(expiresDate.getTime())) {
+          var payload = { name: name, expires_at: null }
+          var mode = apiKeyExpiryMode.value
+          if (mode === 'relative') {
+            var amount = Number(apiKeyRelativeAmount.value)
+            if (!isFinite(amount) || amount <= 0 || Math.floor(amount) !== amount) {
+              apiKeyError.textContent = 'Relative expiry must be a positive whole number'
+              return
+            }
+            var unit = apiKeyRelativeUnit.value
+            if ((unit === 'days' && amount > 3650) || (unit === 'hours' && amount > 3650 * 24)) {
+              apiKeyError.textContent = 'Expiry must be at most 3650 days (10 years)'
+              return
+            }
+            var expiresAt = new Date(
+              Date.now() + amount * (unit === 'hours' ? 60 * 60 * 1000 : 24 * 60 * 60 * 1000)
+            )
+            payload.expires_at = expiresAt.toISOString()
+          } else if (mode === 'exact') {
+            var exactValue = apiKeyExact.value.trim()
+            if (!exactValue) {
+              apiKeyError.textContent = 'Choose an exact expiry time'
+              return
+            }
+            var exactDate = new Date(exactValue)
+            if (isNaN(exactDate.getTime())) {
               apiKeyError.textContent = 'Invalid expiry time'
               return
             }
-            payload.expires_at = expiresDate.toISOString()
+            payload.expires_at = exactDate.toISOString()
           }
           apiKeyError.textContent = ''
           fetch('/api/admin/api-keys', {
@@ -1573,10 +1653,16 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
             .then(function (data) {
               var created = data.api_key
               apiKeyName.value = ''
-              apiKeyExpires.value = ''
+              apiKeyExpiryMode.value = 'never'
+              apiKeyRelativeAmount.value = '7'
+              apiKeyRelativeUnit.value = 'days'
+              apiKeyExact.value = ''
+              updateExpiryFields()
               newApiKey.hidden = false
               newApiKeyLabel.textContent =
-                'New API key for ' + created.name + ' (copy it now or from the list below):'
+                'New API key for ' + created.name +
+                (created.expires_at ? ' · Expires ' + formatTime(created.expires_at) : ' · Never expires') +
+                ' (copy it now or from the list below):'
               newApiKeyValue.textContent = created.key
               newApiKeyCopy.dataset.copy = created.key
               loadApiKeys()
@@ -1609,16 +1695,8 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
         loadApiKeys()
       `
     : ''
-  return adminPage(
-    brand,
-    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerIdentity" class="header-identity" data-role="${admin.role}">${escapeHtml(identity)}</span><span id="headerDirectory" class="header-directory" hidden></span></div>
-      <div class="header-actions">
-        <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
-        <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
-      </div>
-    </header>
-    <main>
-      <div id="drop" class="drop">
+
+  let dropZoneHtml = `<div id="drop" class="drop">
         <div id="dropHint" class="drop-hint">Drop files, a folder or a .zip</div>
         <div id="dropTarget" class="drop-target" hidden></div>
         <div class="drop-picker">or <label for="file"><u>choose files</u></label> or <label for="folder"><u>choose a folder</u></label></div>
@@ -1649,19 +1727,30 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
           <button id="zipChooserUnpack" type="button">Unpack into a new folder</button>
           <button id="zipChooserCancel" type="button" class="button neutral">Cancel</button>
         </div>
-      </div>
-      <div id="links" class="links"></div>
-      ${masterKeyBoxHtml}
-      ${apiKeysHtml}
-      <section id="adminHome">
-        <h2>Create directory</h2>
+      </div>`
+
+  let apiTabHtml = isMaster && !isDirectoryPage
+    ? `<section id="apiTab" class="tab-panel" data-tab-panel="api" hidden>
+        ${masterKeyBoxHtml}
+        ${apiKeysHtml}
+      </section>`
+    : ''
+
+  let tabsHtml = !isDirectoryPage
+    ? `<nav id="adminTabs" class="tabs" role="tablist" aria-label="Admin sections">
+        ${isMaster ? '<button type="button" class="tab" role="tab" data-tab="api" aria-selected="false">API keys</button>' : ''}
+        <button type="button" class="tab" role="tab" data-tab="dirs" aria-selected="false">Directories</button>
+        <button type="button" class="tab active" role="tab" data-tab="files" aria-selected="true">Files</button>
+      </nav>`
+    : ''
+
+  let dirsTabHtml = `<section id="dirsTab" class="tab-panel" data-tab-panel="dirs" hidden>
         <div class="dir-create">
           <label>Name <input id="dirTitle" placeholder="e.g. Team handbook"></label>
           <label>Slug <input id="dirSlug" placeholder="blank = from name"></label>
           <button id="createDir" type="button">Create directory</button>
         </div>
         <p id="dirError" class="error"></p>
-        <h2>Directories</h2>
         <div class="filter-row">
           <input id="dirFilter" type="search" placeholder="Filter by title or slug" autocomplete="off">
           <span id="dirFilterCount" class="muted"></span>
@@ -1683,7 +1772,10 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
           <span id="dirPageInfo" class="muted pager-info" hidden>Page <input id="dirPageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="dirPageTotal">1</span></span>
           <button id="nextDirPage" type="button" class="button neutral">Next</button>
         </div>
-        <h2>Files</h2>
+      </section>`
+
+  let filesTabHtml = `<section id="filesTab" class="tab-panel" data-tab-panel="files">
+        ${isDirectoryPage ? '' : dropZoneHtml}
         <div class="filter-row">
           <input id="filter" type="search" placeholder="Filter by name, title or slug" autocomplete="off">
           <span id="filterCount" class="muted"></span>
@@ -1708,6 +1800,24 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
           <span id="pageInfo" class="muted pager-info" hidden>Page <input id="pageInput" type="number" min="1" max="1" inputmode="numeric" aria-label="Page" value="1" disabled> of <span id="pageTotal">1</span></span>
           <button id="nextPage" type="button" class="button neutral">Next</button>
         </div>
+      </section>`
+
+  return adminPage(
+    brand,
+    `<header><div class="brand-group"><a class="brand" href="/admin" title="Admin home">${escapeHtml(brand)} admin</a><span id="headerIdentity" class="header-identity" data-role="${admin.role}">${escapeHtml(identity)}</span><span id="headerDirectory" class="header-directory" hidden></span></div>
+      <div class="header-actions">
+        <button id="themeBtn" type="button" title="Theme: system / light / dark"></button>
+        <form method="post" action="/admin/logout"><button class="dark" type="submit">Log out</button></form>
+      </div>
+    </header>
+    <main>
+      ${isDirectoryPage ? dropZoneHtml : ''}
+      ${tabsHtml}
+      <div id="links" class="links"></div>
+      <section id="adminHome"${isDirectoryPage ? ' hidden' : ''}>
+        ${apiTabHtml}
+        ${dirsTabHtml}
+        ${filesTabHtml}
       </section>
       <section id="directoryView" hidden>
         <h2 id="directoryHeading"></h2>
@@ -3447,6 +3557,49 @@ function adminAppHtml(brand: string, admin: AdminIdentity): string {
             directoryFiles.innerHTML = '<tr><td colspan="5">' + message + '</td></tr>'
           }
         }
+        var adminTabs = document.querySelector('#adminTabs')
+        function currentAdminTab() {
+          var tab = location.hash.replace(/^#/, '')
+          var buttons = adminTabs ? adminTabs.querySelectorAll('[data-tab]') : []
+          for (var index = 0; index < buttons.length; index++) {
+            if (buttons[index].getAttribute('data-tab') === tab) return tab
+          }
+          return 'files'
+        }
+        function applyAdminTab(tab) {
+          var panels = document.querySelectorAll('[data-tab-panel]')
+          for (var panelIndex = 0; panelIndex < panels.length; panelIndex++) {
+            panels[panelIndex].hidden =
+              panels[panelIndex].getAttribute('data-tab-panel') !== tab
+          }
+          if (adminTabs) {
+            var buttons = adminTabs.querySelectorAll('[data-tab]')
+            for (var buttonIndex = 0; buttonIndex < buttons.length; buttonIndex++) {
+              var button = buttons[buttonIndex]
+              var active = button.getAttribute('data-tab') === tab
+              button.classList.toggle('active', active)
+              button.setAttribute('aria-selected', active ? 'true' : 'false')
+            }
+          }
+        }
+        function syncAdminTab() {
+          if (!adminTabs) return
+          applyAdminTab(currentAdminTab())
+        }
+        if (adminTabs) {
+          adminTabs.addEventListener('click', function (event) {
+            var button = event.target.closest('[data-tab]')
+            if (!button || !adminTabs.contains(button)) return
+            var tab = button.getAttribute('data-tab')
+            if (location.hash === '#' + tab) {
+              applyAdminTab(tab)
+              return
+            }
+            location.hash = tab
+          })
+          window.addEventListener('hashchange', syncAdminTab)
+          syncAdminTab()
+        }
         ${apiKeysScript}
         load().catch(showLoadError)
       })()
@@ -4431,7 +4584,11 @@ export function createShareServer(
         sendJson(response, 413, { error: 'Request too large' })
         return
       }
-      let input: { name?: unknown; expires_at?: unknown }
+      let input: {
+        name?: unknown
+        expires_at?: unknown
+        expires_in_days?: unknown
+      }
       try {
         input = JSON.parse(body) as typeof input
       } catch {
@@ -4443,12 +4600,24 @@ export function createShareServer(
         sendJson(response, 400, { error: 'Name is required' })
         return
       }
-      let expires_at: string | null = null
-      if (
+      let hasExpiresAt =
         input?.expires_at !== undefined &&
         input?.expires_at !== null &&
         input?.expires_at !== ''
-      ) {
+      let hasExpiresInDays =
+        input?.expires_in_days !== undefined &&
+        input?.expires_in_days !== null &&
+        input?.expires_in_days !== ''
+      if (hasExpiresAt && hasExpiresInDays) {
+        sendJson(response, 400, {
+          error: 'Send either expires_at or expires_in_days, not both',
+        })
+        return
+      }
+      let nowDate = new Date()
+      let now = nowDate.toISOString()
+      let expires_at: string | null = null
+      if (hasExpiresAt) {
         if (typeof input.expires_at !== 'string') {
           sendJson(response, 400, { error: 'Invalid expires_at' })
           return
@@ -4459,13 +4628,29 @@ export function createShareServer(
           return
         }
         expires_at = date.toISOString()
+      } else if (hasExpiresInDays) {
+        let days = input.expires_in_days
+        if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) {
+          sendJson(response, 400, {
+            error: 'expires_in_days must be a positive number',
+          })
+          return
+        }
+        if (days > 3650) {
+          sendJson(response, 400, {
+            error: 'expires_in_days must be at most 3650 (10 years)',
+          })
+          return
+        }
+        let targetMs = nowDate.getTime() + days * 24 * 60 * 60 * 1000
+        expires_at = new Date(Math.round(targetMs / 1000) * 1000).toISOString()
       }
       try {
         let created = store.createApiKey({
           name,
           key: randomKey('a_'),
           expires_at,
-          now: new Date().toISOString(),
+          now,
         })
         sendJson(response, 201, { api_key: apiKeyJson(created) })
       } catch (error) {
@@ -5751,7 +5936,11 @@ export function createShareServer(
           return
         }
       }
-      sendHtml(response, 200, adminAppHtml(options.brand, auth.admin))
+      sendHtml(
+        response,
+        200,
+        adminAppHtml(options.brand, auth.admin, Boolean(directoryPage)),
+      )
       return
     }
 

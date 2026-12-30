@@ -331,6 +331,86 @@ test('master manages API keys and API-key sessions get 403 on key endpoints', as
   }
 })
 
+test('API key creation accepts expires_in_days and rejects conflicting or invalid expiry', async () => {
+  let harness = await startHarness()
+  try {
+    let before = Date.now()
+    let relative = await createKey(harness.base, harness.masterCookie, {
+      name: 'week',
+      expires_in_days: 7,
+    })
+    assert.equal(relative.status, 201)
+    let week = relative.body.api_key as ApiKeyRow
+    let expected = before + 7 * 24 * 60 * 60 * 1000
+    let actual = Date.parse(week.expires_at ?? '')
+    assert.ok(Number.isFinite(actual))
+    assert.ok(
+      Math.abs(actual - expected) < 5000,
+      `expected ~now+7d (${expected}), got ${actual}`,
+    )
+    assert.equal(actual % 1000, 0, 'expiry is rounded to whole seconds')
+
+    let both = await createKey(harness.base, harness.masterCookie, {
+      name: 'both',
+      expires_at: '2030-01-01T00:00:00.000Z',
+      expires_in_days: 7,
+    })
+    assert.equal(both.status, 400)
+    assert.deepEqual(both.body, {
+      error: 'Send either expires_at or expires_in_days, not both',
+    })
+
+    for (let value of [0, -1, 3651, '7', true]) {
+      let invalid = await createKey(harness.base, harness.masterCookie, {
+        name: 'invalid',
+        expires_in_days: value,
+      })
+      assert.equal(invalid.status, 400, `expires_in_days=${String(value)}`)
+      assert.equal(
+        invalid.body.error,
+        typeof value === 'number' && value > 3650
+          ? 'expires_in_days must be at most 3650 (10 years)'
+          : 'expires_in_days must be a positive number',
+      )
+    }
+
+    let exact = await createKey(harness.base, harness.masterCookie, {
+      name: 'exact',
+      expires_at: '2030-01-01T00:00:00.000Z',
+    })
+    assert.equal(exact.status, 201)
+    assert.equal(
+      (exact.body.api_key as ApiKeyRow).expires_at,
+      '2030-01-01T00:00:00.000Z',
+    )
+
+    let never = await createKey(harness.base, harness.masterCookie, {
+      name: 'never',
+      expires_at: null,
+    })
+    assert.equal(never.status, 201)
+    assert.equal((never.body.api_key as ApiKeyRow).expires_at, null)
+
+    let past = await createKey(harness.base, harness.masterCookie, {
+      name: 'past',
+      expires_at: '2020-01-01T00:00:00.000Z',
+    })
+    assert.equal(past.status, 201)
+    let pastKey = past.body.api_key as ApiKeyRow
+    let login = await fetch(`${harness.base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(pastKey.key)}`,
+      redirect: 'manual',
+    })
+    assert.equal(login.status, 401)
+    assert.equal(login.headers.get('set-cookie'), null)
+    assert.match(await login.text(), /This API key has expired/)
+  } finally {
+    await harness.close()
+  }
+})
+
 test('API-key users only see and manage their own files, directories and imports', async () => {
   let harness = await startHarness()
   try {

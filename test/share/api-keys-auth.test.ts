@@ -263,6 +263,52 @@ test('admin page shows key management to the master and the key name to an API-k
       /id="headerIdentity"[^>]*data-role="master"[^>]*>Master key</,
     )
     assert.match(masterHtml, /Create API key/)
+    let masterTabs = [
+      ...masterHtml.matchAll(/data-tab="([^"]+)"/g),
+    ].map(match => match[1])
+    assert.deepEqual(masterTabs, ['api', 'dirs', 'files'])
+    assert.ok(masterHtml.indexOf('id="apiTab"') < masterHtml.indexOf('id="dirsTab"'))
+    assert.ok(
+      masterHtml.indexOf('id="dirsTab"') < masterHtml.indexOf('id="filesTab"'),
+    )
+    let apiTabHtml = masterHtml.slice(
+      masterHtml.indexOf('id="apiTab"'),
+      masterHtml.indexOf('id="dirsTab"'),
+    )
+    assert.match(apiTabHtml, /id="keyBox"/)
+    assert.match(apiTabHtml, /id="apiKeysSection"/)
+    assert.doesNotMatch(apiTabHtml, /id="drop"/)
+    let filesTabHtml = masterHtml.slice(
+      masterHtml.indexOf('id="filesTab"'),
+      masterHtml.indexOf('id="directoryView"'),
+    )
+    assert.match(filesTabHtml, /id="drop"/)
+    assert.match(filesTabHtml, /id="files"/)
+    let dirsTabHtml = masterHtml.slice(
+      masterHtml.indexOf('id="dirsTab"'),
+      masterHtml.indexOf('id="filesTab"'),
+    )
+    assert.match(dirsTabHtml, /id="dirTitle"/)
+    assert.doesNotMatch(dirsTabHtml, /<h2>Create directory<\/h2>/)
+    assert.match(
+      masterHtml,
+      /id="filesTab" class="tab-panel" data-tab-panel="files"/,
+    )
+    assert.doesNotMatch(
+      masterHtml.slice(
+        masterHtml.indexOf('id="apiTab"'),
+        masterHtml.indexOf('id="dirsTab"'),
+      ),
+      /data-tab-panel="api" [^>]*hidden[^>]*>\s*$/,
+    )
+    assert.match(
+      masterHtml,
+      /id="apiTab" class="tab-panel" data-tab-panel="api" hidden/,
+    )
+    assert.match(
+      masterHtml,
+      /id="dirsTab" class="tab-panel" data-tab-panel="dirs" hidden/,
+    )
     let masterScript = [
       ...masterHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
     ].find(match => match[1].includes('function renderApiKeys'))
@@ -282,11 +328,35 @@ test('admin page shows key management to the master and the key name to an API-k
       apiHtml,
       /id="headerIdentity"[^>]*data-role="api_key"[^>]*>alice</,
     )
+    let apiTabs = [...apiHtml.matchAll(/data-tab="([^"]+)"/g)].map(
+      match => match[1],
+    )
+    assert.deepEqual(apiTabs, ['dirs', 'files'])
+    assert.doesNotMatch(apiHtml, /id="apiTab"/)
+    assert.match(apiHtml, /id="filesTab"[^>]*>\s*<div id="drop"/)
     let apiScript = [
       ...apiHtml.matchAll(/<script>([\s\S]*?)<\/script>/g),
     ].find(match => match[1].includes('function uploadBatch'))
     assert.ok(apiScript)
     assert.doesNotThrow(() => new vm.Script(apiScript[1]))
+
+    // The directory page keeps an always-visible drop zone and no tab bar.
+    let dir = harness.store.createDirectory({
+      slug: 'page-dir',
+      title: 'Page Dir',
+      view_key: 'v_page_dir',
+      edit_key: 'e_page_dir',
+      now: '2026-12-30T00:00:00.000Z',
+    })
+    let directoryPage = await fetch(
+      `${harness.base}/admin/directories/${dir.id}`,
+      { headers: { cookie: masterCookie } },
+    )
+    assert.equal(directoryPage.status, 200)
+    let directoryHtml = await directoryPage.text()
+    assert.doesNotMatch(directoryHtml, /id="adminTabs"/)
+    assert.match(directoryHtml, /<main>\s*<div id="drop"/)
+    assert.match(directoryHtml, /id="adminHome" hidden/)
   } finally {
     await harness.close()
   }
