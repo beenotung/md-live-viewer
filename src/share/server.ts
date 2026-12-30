@@ -2122,8 +2122,8 @@ function adminAppHtml(
             <ul id="recentList" class="overview-list"></ul>
           </div>
           <div class="overview-card">
-            <h2>Recently viewed by you</h2>
-            <ul id="recentViewedList" class="overview-list"></ul>
+            <h2>Recently viewed by others</h2>
+            <ul id="viewedRecentList" class="overview-list"></ul>
           </div>
         </div>
       </section>`
@@ -2756,12 +2756,6 @@ function adminAppHtml(
             return
           }
           renderHeaderDirectory(current)
-          recordRecentViewed({
-            kind: 'directory',
-            slug: current.slug,
-            name: current.title || current.slug,
-            url: '/admin/directories/' + current.id,
-          })
           var headingTitle = (current.title || '').trim()
           directoryHeading.replaceChildren()
           if (headingTitle) {
@@ -3978,9 +3972,7 @@ function adminAppHtml(
         var statsCards = document.querySelector('#statsCards')
         var statsError = document.querySelector('#statsError')
         var recentList = document.querySelector('#recentList')
-        var recentViewedList = document.querySelector('#recentViewedList')
-        var RECENT_VIEWED_KEY = 'md-live-viewer:recent-viewed'
-        var MAX_RECENT_VIEWED = 20
+        var viewedRecentList = document.querySelector('#viewedRecentList')
         function addStatCard(label, value, detail) {
           var card = document.createElement('div')
           card.className = 'stat-card'
@@ -4006,13 +3998,7 @@ function adminAppHtml(
           addStatCard('Versions', data.versions.toLocaleString())
           addStatCard('Storage', formatSize(data.storage_bytes))
           ${isMaster ? `if (data.api_keys) {
-            addStatCard(
-              'API keys',
-              data.api_keys.active.toLocaleString() + ' active',
-              'total ' + data.api_keys.total.toLocaleString() +
-                ' · revoked ' + data.api_keys.revoked.toLocaleString() +
-                ' · expired ' + data.api_keys.expired.toLocaleString(),
-            )
+            addStatCard('API keys', data.api_keys.active.toLocaleString() + ' active')
           }` : ''}
         }
         function renderOverviewList(listEl, items, emptyText) {
@@ -4054,53 +4040,19 @@ function adminAppHtml(
             'Nothing uploaded yet.',
           )
         }
-        function readRecentViewed() {
-          try {
-            var raw = localStorage.getItem(RECENT_VIEWED_KEY)
-            if (!raw) return []
-            var parsed = JSON.parse(raw)
-            if (!Array.isArray(parsed)) return []
-            return parsed.filter(function (item) {
-              return item && typeof item === 'object' &&
-                typeof item.name === 'string' && typeof item.url === 'string'
-            })
-          } catch (error) {
-            return []
-          }
-        }
-        function recordRecentViewed(item) {
-          try {
-            var list = readRecentViewed()
-            list = list.filter(function (entry) {
-              return !(entry.kind === item.kind && entry.slug === item.slug) &&
-                entry.url !== item.url
-            })
-            list.unshift({
-              kind: item.kind,
-              slug: item.slug,
-              name: item.name,
-              url: item.url,
-              at: new Date().toISOString(),
-            })
-            localStorage.setItem(
-              RECENT_VIEWED_KEY,
-              JSON.stringify(list.slice(0, MAX_RECENT_VIEWED)),
-            )
-          } catch (error) {}
-        }
-        function renderRecentViewed() {
-          if (!recentViewedList) return
+        function renderOverviewViewed(list) {
+          if (!viewedRecentList) return
           renderOverviewList(
-            recentViewedList,
-            readRecentViewed().slice(0, 5).map(function (item) {
+            viewedRecentList,
+            list.map(function (item) {
               return {
                 kind: item.kind,
                 name: item.name,
                 url: item.url,
-                meta: formatTime(item.at),
+                meta: item.view_count + '\\u00d7 \\u00b7 ' + formatTime(item.last_viewed_at),
               }
             }),
-            'Nothing opened yet',
+            'No views yet.',
           )
         }
         function loadStats() {
@@ -4116,6 +4068,7 @@ function adminAppHtml(
               statsError.textContent = ''
               renderStatsCards(data)
               renderOverviewRecent(data.recent || [])
+              renderOverviewViewed(data.viewed_recent || [])
             })
             .catch(function (error) {
               statsError.textContent = 'Could not load overview: ' + error.message
@@ -4145,7 +4098,7 @@ function adminAppHtml(
               button.setAttribute('aria-selected', active ? 'true' : 'false')
             }
           }
-          if (tab === 'overview') renderRecentViewed()
+          if (tab === 'overview') loadStats()
         }
         function syncAdminTab() {
           if (!adminTabs) return
@@ -5352,10 +5305,37 @@ export function createShareServer(
           url,
         }
       })
+      let viewed_recent = store
+        .viewedRecent({ limit: 5, owner_id: owner_id })
+        .map(entry => {
+          if (entry.kind === 'directory') {
+            let count = store.listDirectoryFiles(entry.id).length
+            return {
+              kind: 'directory' as const,
+              name: entry.title || entry.slug,
+              meta: `${count} file${count === 1 ? '' : 's'}`,
+              view_count: entry.view_count,
+              last_viewed_at: entry.last_viewed_at,
+              url: `/admin/directories/${entry.id}`,
+            }
+          }
+          let url = entry.directory_slug
+            ? `/d/${encodeURIComponent(entry.directory_slug)}/${encodeURIComponent(entry.slug)}`
+            : `/f/${encodeURIComponent(entry.slug)}`
+          return {
+            kind: 'file' as const,
+            name: entry.title || entry.filename || entry.slug,
+            meta: `${formatBytes(entry.size)} · v${entry.version}`,
+            view_count: entry.view_count,
+            last_viewed_at: entry.last_viewed_at,
+            url,
+          }
+        })
       sendJson(response, 200, {
         ...summary,
         api_keys,
         recent,
+        viewed_recent,
       })
       return
     }

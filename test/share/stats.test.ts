@@ -24,6 +24,14 @@ type StatsResponse = {
     updated_at: string
     url: string
   }[]
+  viewed_recent: {
+    kind: 'file' | 'directory'
+    name: string
+    meta: string
+    view_count: number
+    last_viewed_at: string
+    url: string
+  }[]
 }
 
 async function login(base: string, key: string): Promise<string> {
@@ -94,6 +102,7 @@ test('GET /api/admin/stats sums scoped content and reports recent items', async 
       storage_bytes: 0,
       api_keys: { total: 3, active: 1, revoked: 1, expired: 1 },
       recent: [],
+      viewed_recent: [],
     })
 
     let masterDoc = store.createFileWithVersion(
@@ -279,6 +288,239 @@ test('GET /api/admin/stats sums scoped content and reports recent items', async 
         ['file', 'Alice Doc', '/f/alice-doc'],
       ],
     )
+    assert.deepEqual(masterStats.viewed_recent, [])
+    assert.deepEqual(aliceStats.viewed_recent, [])
+  } finally {
+    store.close()
+    await new Promise<void>(resolve => {
+      server.close(() => resolve())
+      server.closeAllConnections()
+    })
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('GET /api/admin/stats lists recently viewed items by last view with scoping and limit', async () => {
+  let dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-share-stats-views-'))
+  let args = parseShareArgs(['--data-dir', dataDir, '--brand', 'Stats Views Test'])
+  let secrets = {
+    adminKey: 'a_stats_views_test_key_1234567890',
+    cookieSecret: 'test-cookie-secret',
+  }
+  let store = await openStore({ dbFile: path.join(dataDir, 'db.sqlite3') })
+  let server = createShareServer(args, secrets, store)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => resolve())
+  })
+  let address = server.address()
+  if (!address || typeof address !== 'object') {
+    throw new Error('server did not report a port')
+  }
+  let base = `http://127.0.0.1:${address.port}`
+
+  function addFile(options: {
+    slug: string
+    title: string
+    owner_id?: number
+    directory_id?: number | null
+  }) {
+    return store.createFileWithVersion(
+      {
+        slug: options.slug,
+        directory_id: options.directory_id,
+        owner_id: options.owner_id,
+        view_key: null,
+        edit_key: null,
+        now: '2026-12-30T09:00:00.000Z',
+      },
+      {
+        filename: `${options.slug}.md`,
+        size: 100,
+        title: options.title,
+        mime_type: 'text/markdown',
+        now: '2026-12-30T09:00:00.000Z',
+      },
+    ).file
+  }
+
+  try {
+    let master = await login(base, secrets.adminKey)
+    let alice = store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_views_key_1234567890',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let aliceCookie = await login(base, alice.key)
+
+    let masterDocs = store.createDirectory({
+      slug: 'master-docs',
+      title: 'Master Docs',
+      view_key: 'v_master_docs',
+      edit_key: 'e_master_docs',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let masterFiles = [
+      addFile({ slug: 'm1', title: 'Master One' }),
+      addFile({ slug: 'm2', title: 'Master Two' }),
+      addFile({ slug: 'm3', title: 'Master Three', directory_id: masterDocs.id }),
+      addFile({ slug: 'm4', title: 'Master Four' }),
+      addFile({ slug: 'm5', title: 'Master Five' }),
+    ]
+    let unviewed = addFile({ slug: 'never', title: 'Never Viewed' })
+    let deleted = addFile({ slug: 'deleted', title: 'Deleted After View' })
+
+    store.recordFileView(masterFiles[0].id, '2026-12-30T10:01:00.000Z')
+    store.recordDirectoryView(masterDocs.id, '2026-12-30T10:02:00.000Z')
+    store.recordFileView(masterFiles[1].id, '2026-12-30T10:03:00.000Z')
+    store.recordFileView(masterFiles[2].id, '2026-12-30T10:04:00.000Z')
+    store.recordFileView(masterFiles[3].id, '2026-12-30T10:05:00.000Z')
+    store.recordFileView(masterFiles[4].id, '2026-12-30T10:06:00.000Z')
+    store.recordFileView(deleted.id, '2026-12-30T10:07:00.000Z')
+    store.softDeleteFile(deleted.id, '2026-12-30T10:08:00.000Z')
+    assert.equal(store.recordFileView(masterFiles[4].id, '2026-12-30T10:07:01.000Z'), true)
+
+    let aliceDir = store.createDirectory({
+      slug: 'alice-folder',
+      title: 'Alice Folder',
+      view_key: 'v_alice_folder',
+      edit_key: 'e_alice_folder',
+      owner_id: alice.id,
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let aliceLoose = addFile({
+      slug: 'alice-loose',
+      title: 'Alice Loose',
+      owner_id: alice.id,
+    })
+    let aliceMember = addFile({
+      slug: 'alice-member',
+      title: 'Alice Member',
+      directory_id: aliceDir.id,
+    })
+    store.recordFileView(aliceLoose.id, '2026-12-30T11:00:00.000Z')
+    store.recordDirectoryView(aliceDir.id, '2026-12-30T11:05:00.000Z')
+    store.recordFileView(aliceMember.id, '2026-12-30T11:03:00.000Z')
+
+    let masterResponse = await fetch(`${base}/api/admin/stats`, {
+      headers: { cookie: master },
+    })
+    assert.equal(masterResponse.status, 200)
+    let masterStats = (await masterResponse.json()) as StatsResponse
+    // Newest five by last_viewed_at: aliceDir, aliceMember, aliceLoose,
+    // master five (count 2), master four. Unviewed, deleted and older items drop.
+    assert.deepEqual(
+      masterStats.viewed_recent.map(item => [
+        item.kind,
+        item.name,
+        item.meta,
+        item.view_count,
+        item.last_viewed_at,
+        item.url,
+      ]),
+      [
+        [
+          'directory',
+          'Alice Folder',
+          '1 file',
+          1,
+          '2026-12-30T11:05:00.000Z',
+          `/admin/directories/${aliceDir.id}`,
+        ],
+        [
+          'file',
+          'Alice Member',
+          '100 B · v1',
+          1,
+          '2026-12-30T11:03:00.000Z',
+          '/d/alice-folder/alice-member',
+        ],
+        [
+          'file',
+          'Alice Loose',
+          '100 B · v1',
+          1,
+          '2026-12-30T11:00:00.000Z',
+          '/f/alice-loose',
+        ],
+        [
+          'file',
+          'Master Five',
+          '100 B · v1',
+          2,
+          '2026-12-30T10:07:01.000Z',
+          '/f/m5',
+        ],
+        [
+          'file',
+          'Master Four',
+          '100 B · v1',
+          1,
+          '2026-12-30T10:05:00.000Z',
+          '/f/m4',
+        ],
+      ],
+    )
+    assert.equal(
+      masterStats.viewed_recent.some(
+        item => item.name === 'Never Viewed' || item.name === 'Deleted After View',
+      ),
+      false,
+    )
+
+    let aliceResponse = await fetch(`${base}/api/admin/stats`, {
+      headers: { cookie: aliceCookie },
+    })
+    assert.equal(aliceResponse.status, 200)
+    let aliceStats = (await aliceResponse.json()) as StatsResponse
+    assert.equal(aliceStats.api_keys, null)
+    assert.deepEqual(
+      aliceStats.viewed_recent.map(item => [
+        item.kind,
+        item.name,
+        item.view_count,
+        item.last_viewed_at,
+        item.url,
+      ]),
+      [
+        [
+          'directory',
+          'Alice Folder',
+          1,
+          '2026-12-30T11:05:00.000Z',
+          `/admin/directories/${aliceDir.id}`,
+        ],
+        [
+          'file',
+          'Alice Member',
+          1,
+          '2026-12-30T11:03:00.000Z',
+          '/d/alice-folder/alice-member',
+        ],
+        [
+          'file',
+          'Alice Loose',
+          1,
+          '2026-12-30T11:00:00.000Z',
+          '/f/alice-loose',
+        ],
+      ],
+    )
+
+    // An API-key session with no views of its own sees an empty list.
+    let bob = store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_views_key_1234567890',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let bobCookie = await login(base, bob.key)
+    let bobResponse = await fetch(`${base}/api/admin/stats`, {
+      headers: { cookie: bobCookie },
+    })
+    assert.equal(bobResponse.status, 200)
+    let bobStats = (await bobResponse.json()) as StatsResponse
+    assert.deepEqual(bobStats.viewed_recent, [])
+    assert.equal(unviewed.view_count, 0)
   } finally {
     store.close()
     await new Promise<void>(resolve => {

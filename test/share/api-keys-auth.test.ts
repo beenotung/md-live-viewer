@@ -279,7 +279,8 @@ test('admin page shows key management to the master and the key name to an API-k
     assert.match(masterHtml, /id="apiKeysSection"/)
     assert.match(masterHtml, /id="statsCards"/)
     assert.match(masterHtml, /id="recentList"/)
-    assert.match(masterHtml, /id="recentViewedList"/)
+    assert.match(masterHtml, /id="viewedRecentList"/)
+    assert.match(masterHtml, /Recently viewed by others/)
     assert.ok(
       masterHtml.indexOf('id="adminTabs"') < masterHtml.indexOf('id="overviewTab"'),
     )
