@@ -716,6 +716,141 @@ test('master changes and clears API key expiry and validates update fields', asy
   }
 })
 
+test('master restores a revoked API key and restore is master-only', async () => {
+  let harness = await startHarness()
+  try {
+    let created = await createKey(harness.base, harness.masterCookie, {
+      name: 'alice',
+      expires_at: '2099-01-01T00:00:00.000Z',
+    })
+    assert.equal(created.status, 201)
+    let alice = created.body.api_key as ApiKeyRow
+    let aliceCookie = await harness.loginCookie(alice.key)
+
+    let revoked = await fetch(
+      `${harness.base}/api/admin/api-keys/${alice.id}/revoke`,
+      { method: 'POST', headers: { cookie: harness.masterCookie } },
+    )
+    assert.equal(revoked.status, 200)
+    let beforeRestore = harness.store.getApiKey(alice.id)
+    assert.ok(beforeRestore?.revoked_at)
+
+    let revokedLogin = await fetch(`${harness.base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(alice.key)}`,
+      redirect: 'manual',
+    })
+    assert.equal(revokedLogin.status, 401)
+    assert.match(await revokedLogin.text(), /This API key was revoked/)
+
+    let restored = await fetch(
+      `${harness.base}/api/admin/api-keys/${alice.id}/restore`,
+      { method: 'POST', headers: { cookie: harness.masterCookie } },
+    )
+    assert.equal(restored.status, 200)
+    let restoredKey = ((await restored.json()) as { api_key: ApiKeyRow })
+      .api_key
+    assert.equal(restoredKey.revoked_at, null)
+    assert.equal(restoredKey.key, alice.key)
+    assert.equal(restoredKey.created_at, alice.created_at)
+    assert.equal(restoredKey.expires_at, '2099-01-01T00:00:00.000Z')
+    assert.equal(restoredKey.last_used_at, beforeRestore.last_used_at)
+
+    let loginAgain = await fetch(`${harness.base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(alice.key)}`,
+      redirect: 'manual',
+    })
+    assert.equal(loginAgain.status, 302)
+
+    let restoreActive = await fetch(
+      `${harness.base}/api/admin/api-keys/${alice.id}/restore`,
+      { method: 'POST', headers: { cookie: harness.masterCookie } },
+    )
+    assert.equal(restoreActive.status, 200)
+    assert.equal(
+      ((await restoreActive.json()) as { api_key: ApiKeyRow }).api_key
+        .revoked_at,
+      null,
+    )
+
+    let unknown = await fetch(
+      `${harness.base}/api/admin/api-keys/9999/restore`,
+      { method: 'POST', headers: { cookie: harness.masterCookie } },
+    )
+    assert.equal(unknown.status, 404)
+    assert.deepEqual(await unknown.json(), { error: 'API key not found' })
+
+    let unauthenticated = await fetch(
+      `${harness.base}/api/admin/api-keys/${alice.id}/restore`,
+      { method: 'POST' },
+    )
+    assert.equal(unauthenticated.status, 401)
+    assert.deepEqual(await unauthenticated.json(), { error: 'Unauthorized' })
+
+    let forbidden = await fetch(
+      `${harness.base}/api/admin/api-keys/${alice.id}/restore`,
+      { method: 'POST', headers: { cookie: aliceCookie } },
+    )
+    assert.equal(forbidden.status, 403)
+    assert.deepEqual(await forbidden.json(), {
+      error: 'Master key required',
+    })
+
+    let expired = await createKey(harness.base, harness.masterCookie, {
+      name: 'stale',
+      expires_at: '2020-01-01T00:00:00.000Z',
+    })
+    assert.equal(expired.status, 201)
+    let stale = expired.body.api_key as ApiKeyRow
+    await fetch(`${harness.base}/api/admin/api-keys/${stale.id}/revoke`, {
+      method: 'POST',
+      headers: { cookie: harness.masterCookie },
+    })
+    let restoredExpired = await fetch(
+      `${harness.base}/api/admin/api-keys/${stale.id}/restore`,
+      { method: 'POST', headers: { cookie: harness.masterCookie } },
+    )
+    assert.equal(restoredExpired.status, 200)
+    let restoredStale = ((await restoredExpired.json()) as {
+      api_key: ApiKeyRow
+    }).api_key
+    assert.equal(restoredStale.revoked_at, null)
+    assert.equal(restoredStale.expires_at, '2020-01-01T00:00:00.000Z')
+    let staleLogin = await fetch(`${harness.base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(stale.key)}`,
+      redirect: 'manual',
+    })
+    assert.equal(staleLogin.status, 401)
+    assert.match(await staleLogin.text(), /This API key has expired/)
+    let cleared = await fetch(
+      `${harness.base}/api/admin/api-keys/${stale.id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          cookie: harness.masterCookie,
+        },
+        body: JSON.stringify({ expires_at: null }),
+      },
+    )
+    assert.equal(cleared.status, 200)
+    let staleLoginAfterClear = await fetch(`${harness.base}/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: `key=${encodeURIComponent(stale.key)}`,
+      redirect: 'manual',
+    })
+    assert.equal(staleLoginAfterClear.status, 302)
+  } finally {
+    await harness.close()
+  }
+})
+
 test('API key creation accepts expires_in_days and rejects conflicting or invalid expiry', async () => {
   let harness = await startHarness()
   try {

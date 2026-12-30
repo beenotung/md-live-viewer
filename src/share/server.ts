@@ -1694,6 +1694,13 @@ function adminAppHtml(
               revokeBtn.dataset.revokeName = item.name
               revokeBtn.textContent = 'Revoke'
               actionsCell.append(revokeBtn)
+            } else {
+              var restoreBtn = document.createElement('button')
+              restoreBtn.type = 'button'
+              restoreBtn.className = 'button'
+              restoreBtn.dataset.restore = String(item.id)
+              restoreBtn.textContent = 'Restore'
+              actionsCell.append(restoreBtn)
             }
             row.append(actionsCell)
             apiKeysBody.append(row)
@@ -2008,6 +2015,26 @@ function adminAppHtml(
             }
             var renameRow = renameButton.closest('tr')
             if (renameRow && renameItem) startApiKeyRename(renameRow, renameItem)
+            return
+          }
+          var restoreButton = event.target.closest('[data-restore]')
+          if (restoreButton) {
+            apiKeyError.textContent = ''
+            fetch('/api/admin/api-keys/' + restoreButton.dataset.restore + '/restore', {
+              method: 'POST',
+            })
+              .then(function (response) {
+                return response.json().then(function (data) {
+                  if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status))
+                  return data
+                })
+              })
+              .then(function () {
+                loadApiKeys()
+              })
+              .catch(function (error) {
+                apiKeyError.textContent = error.message
+              })
             return
           }
           var button = event.target.closest('[data-revoke]')
@@ -5038,6 +5065,24 @@ export function createShareServer(
         return
       }
       sendJson(response, 200, { api_key: apiKeyJson(updated) })
+      return
+    }
+
+    let restoreApiKeyRoute = /^\/api\/admin\/api-keys\/(\d+)\/restore$/.exec(
+      pathname,
+    )
+    if (restoreApiKeyRoute) {
+      if (method !== 'POST') {
+        sendJson(response, 405, { error: 'Method not allowed' })
+        return
+      }
+      if (!requireMaster(request, response, secrets, store)) return
+      let restored = store.restoreApiKey(Number(restoreApiKeyRoute[1]))
+      if (!restored) {
+        sendJson(response, 404, { error: 'API key not found' })
+        return
+      }
+      sendJson(response, 200, { api_key: apiKeyJson(restored) })
       return
     }
 

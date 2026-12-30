@@ -215,6 +215,7 @@ export type Store = {
   listApiKeys(): ApiKeyRow[]
   /** Sets revoked_at once; an already-revoked row keeps its original time. */
   revokeApiKey(id: number, now: string): ApiKeyRow | null
+  restoreApiKey(id: number): ApiKeyRow | null
   updateApiKey(id: number, update: ApiKeyUpdate): ApiKeyRow | null
   touchApiKeyLastUsed(id: number, now: string): void
   createDirectory(directory: NewDirectory): DirectoryRow
@@ -921,6 +922,13 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     return getApiKey(id)
   }
 
+  function restoreApiKey(id: number): ApiKeyRow | null {
+    db.prepare(/* sql */ `UPDATE api_key SET revoked_at = NULL WHERE id = ?`).run(
+      id,
+    )
+    return getApiKey(id)
+  }
+
   function updateApiKey(id: number, update: ApiKeyUpdate): ApiKeyRow | null {
     let existing = getApiKey(id)
     if (!existing) return null
@@ -1130,6 +1138,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     findApiKeyByKey,
     listApiKeys,
     revokeApiKey,
+    restoreApiKey,
     updateApiKey,
     touchApiKeyLastUsed,
     createDirectory,
