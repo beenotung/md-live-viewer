@@ -94,7 +94,7 @@ function addLooseFile(
   return created
 }
 
-test('API-key sessions record opened share links with upsert, dedupe and a per-key cap; master and view-key opens record nothing', async () => {
+test('API-key sessions record opened share links with upsert and dedupe, keeping every distinct target; master and view-key opens record nothing', async () => {
   let harness = await startServer()
   try {
     let alice = harness.store.createApiKey({
@@ -266,7 +266,7 @@ test('API-key sessions record opened share links with upsert, dedupe and a per-k
       [],
     )
 
-    // Each key keeps only its own newest 20 targets.
+    // Every opened target is kept — there is no per-key cap.
     for (let index = 0; index < 25; index++) {
       let slug = `cap-${String(index).padStart(2, '0')}`
       addLooseFile(harness, {
@@ -279,14 +279,22 @@ test('API-key sessions record opened share links with upsert, dedupe and a per-k
       })
       assert.equal(response.status, 200, slug)
     }
-    let capped = harness.store.openedRecent({
+    let kept = harness.store.openedRecent({
       api_key_id: alice.id,
       limit: 100,
     })
-    assert.equal(capped.length, 20)
-    assert.equal(capped[0].slug, 'cap-24')
-    assert.equal(capped[19].slug, 'cap-05')
-    assert.ok(capped.every(row => row.slug.startsWith('cap-')))
+    assert.equal(kept.length, 28)
+    assert.deepEqual(
+      kept.slice(0, 25).map(row => row.slug),
+      Array.from({ length: 25 }, (_, index) => `cap-${String(24 - index).padStart(2, '0')}`),
+    )
+    assert.deepEqual(
+      kept
+        .slice(25)
+        .map(row => row.slug)
+        .sort(),
+      ['alice-dir', 'guide', 'loose'],
+    )
     assert.deepEqual(
       harness.store.openedRecent({ api_key_id: bob.id, limit: 10 }),
       [],

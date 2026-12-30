@@ -607,7 +607,7 @@ test('file and directory listings scope to one api key owner', async () => {
   }
 })
 
-test('recent opened upserts per key and target and caps at 20 per key', async () => {
+test('recent opened upserts per key and target and keeps every distinct target', async () => {
   let store = await openStore({ dbFile: ':memory:' })
   try {
     let alice = store.createApiKey({
@@ -695,11 +695,90 @@ test('recent opened upserts per key and target and caps at 20 per key', async ()
       })
     }
     let kept = store.openedRecent({ api_key_id: alice.id, limit: 100 })
-    assert.equal(kept.length, 20)
+    assert.equal(kept.length, 28)
     assert.equal(kept[0].slug, 'bulk-24')
-    assert.equal(kept[19].slug, 'bulk-5')
-    assert.ok(kept.every(row => row.slug.startsWith('bulk-')))
+    assert.equal(kept[24].slug, 'bulk-0')
+    assert.deepEqual(
+      kept.slice(25).map(row => [row.kind, row.slug]),
+      [
+        ['member', 'notes'],
+        ['file', 'notes'],
+        ['directory', 'docs'],
+      ],
+    )
     assert.equal(store.openedRecent({ api_key_id: bob.id, limit: 100 }).length, 1)
+  } finally {
+    store.close()
+  }
+})
+
+test('recent opened rows can be deleted by owner id or cleared per key', async () => {
+  let store = await openStore({ dbFile: ':memory:' })
+  try {
+    let alice = store.createApiKey({
+      name: 'alice',
+      key: 'a_alice_delete_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    let bob = store.createApiKey({
+      name: 'bob',
+      key: 'a_bob_delete_opened_key',
+      now: '2026-12-30T09:00:00.000Z',
+    })
+    for (let [key_id, slug] of [
+      [alice.id, 'alice-a'],
+      [alice.id, 'alice-b'],
+      [bob.id, 'bob-a'],
+    ] as const) {
+      store.recordOpened({
+        api_key_id: key_id,
+        kind: 'file',
+        slug,
+        name: slug,
+        url: `/f/${slug}`,
+        now: '2026-12-30T10:00:00.000Z',
+      })
+    }
+    let aliceRows = store.openedRecent({ api_key_id: alice.id, limit: 10 })
+    assert.equal(aliceRows.length, 2)
+    let bobRows = store.openedRecent({ api_key_id: bob.id, limit: 10 })
+    assert.equal(bobRows.length, 1)
+
+    // Another key cannot delete Alice's row by id.
+    assert.equal(store.deleteOpened(bob.id, aliceRows[0].id), false)
+    assert.equal(store.openedRecent({ api_key_id: alice.id, limit: 10 }).length, 2)
+
+    // Unknown id reports false.
+    assert.equal(store.deleteOpened(alice.id, 999999), false)
+
+    // Owner deletes one row; other key's rows are untouched.
+    assert.equal(store.deleteOpened(alice.id, aliceRows[0].id), true)
+    assert.equal(store.deleteOpened(alice.id, aliceRows[0].id), false)
+    assert.deepEqual(
+      store.openedRecent({ api_key_id: alice.id, limit: 10 }).map(row => row.slug),
+      ['alice-a'],
+    )
+    assert.deepEqual(
+      store.openedRecent({ api_key_id: bob.id, limit: 10 }).map(row => row.slug),
+      ['bob-a'],
+    )
+
+    // Clear removes every row of that key only.
+    store.recordOpened({
+      api_key_id: alice.id,
+      kind: 'directory',
+      slug: 'alice-dir',
+      name: 'Alice Dir',
+      url: '/d/alice-dir',
+      now: '2026-12-30T10:01:00.000Z',
+    })
+    assert.equal(store.clearOpened(alice.id), 2)
+    assert.deepEqual(store.openedRecent({ api_key_id: alice.id, limit: 10 }), [])
+    assert.equal(store.clearOpened(alice.id), 0)
+    assert.deepEqual(
+      store.openedRecent({ api_key_id: bob.id, limit: 10 }).map(row => row.slug),
+      ['bob-a'],
+    )
   } finally {
     store.close()
   }

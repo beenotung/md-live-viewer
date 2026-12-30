@@ -324,6 +324,8 @@ export type Store = {
     api_key_id: number
     limit: number
   }): OpenedRecentEntry[]
+  deleteOpened(api_key_id: number, id: number): boolean
+  clearOpened(api_key_id: number): number
 }
 
 export type OpenedRecentKind = 'file' | 'directory' | 'member'
@@ -1059,44 +1061,39 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     }))
   }
 
-  const MAX_RECENT_OPENED = 20
-
   function recordOpened(input: RecordOpenedInput): void {
     let directory = input.directory ?? ''
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      db.prepare(
-        /* sql */ `INSERT INTO recent_opened (
-           api_key_id, kind, slug, directory, name, url, opened_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (api_key_id, kind, slug, directory) DO UPDATE SET
-           name = excluded.name,
-           url = excluded.url,
-           opened_at = excluded.opened_at`,
-      ).run(
-        input.api_key_id,
-        input.kind,
-        input.slug,
-        directory,
-        input.name,
-        input.url,
-        input.now,
-      )
-      db.prepare(
-        /* sql */ `DELETE FROM recent_opened
-         WHERE api_key_id = ?
-           AND id NOT IN (
-             SELECT id FROM recent_opened
-             WHERE api_key_id = ?
-             ORDER BY opened_at DESC, id DESC
-             LIMIT ?
-           )`,
-      ).run(input.api_key_id, input.api_key_id, MAX_RECENT_OPENED)
-      db.exec('COMMIT')
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
-    }
+    db.prepare(
+      /* sql */ `INSERT INTO recent_opened (
+         api_key_id, kind, slug, directory, name, url, opened_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (api_key_id, kind, slug, directory) DO UPDATE SET
+         name = excluded.name,
+         url = excluded.url,
+         opened_at = excluded.opened_at`,
+    ).run(
+      input.api_key_id,
+      input.kind,
+      input.slug,
+      directory,
+      input.name,
+      input.url,
+      input.now,
+    )
+  }
+
+  function deleteOpened(api_key_id: number, id: number): boolean {
+    let result = db
+      .prepare('DELETE FROM recent_opened WHERE id = ? AND api_key_id = ?')
+      .run(id, api_key_id)
+    return Number(result.changes) > 0
+  }
+
+  function clearOpened(api_key_id: number): number {
+    let result = db
+      .prepare('DELETE FROM recent_opened WHERE api_key_id = ?')
+      .run(api_key_id)
+    return Number(result.changes)
   }
 
   function openedRecent(options: {
@@ -1526,5 +1523,7 @@ export async function openStore(options: StoreOptions): Promise<Store> {
     viewedRecent,
     recordOpened,
     openedRecent,
+    deleteOpened,
+    clearOpened,
   }
 }
