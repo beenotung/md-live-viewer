@@ -77,7 +77,7 @@ Cursor's markdown preview does not always pick up changes written by an external
 
 - **Images, audio, video and PDF** open with a built-in viewer; clicking a downscaled image enlarges it.
 - **Text and code** are shown verbatim (never parsed as Markdown) and highlighted by extension, with a **Wrap** toggle.
-- **CSV, TSV and HTML** use the same **Preview | Source** toggle (Preview default, remembered per format): CSV/TSV Preview renders the table with a "first row is header" option, and HTML Preview is a sandboxed iframe.
+- **CSV, TSV and HTML** use the same **Preview | Source** toggle (Preview default, remembered per format): CSV/TSV Preview renders the table with a "first row is header" option, and HTML Preview is a sandboxed iframe with an **Open page ↗** link that opens the rendered page in a new tab.
 - **Zip archives** open as a listing (folder paths, sizes) with a **Preview** dialog for text, markdown, images, PDF, audio and video entries, and a per-entry **Download**.
 - **Other binaries** (pptx/docx/xlsx/…) show a card with the size and a **Download** action, instead of garbled text.
 

@@ -733,6 +733,13 @@ function isActiveContent(mime: string, filename: string): boolean {
   return /\.(x?html?|svg|xht)$/i.test(filename)
 }
 
+/** HTML/HTM payloads that `?preview=1` renders under CSP sandbox. */
+function isHtmlVersion(version: FileVersionRow): boolean {
+  let ext = fileExtensionOf(version.filename)
+  if (ext === 'html' || ext === 'htm') return true
+  return version.mime_type.toLowerCase().includes('html')
+}
+
 /** Read the beginning of a file without loading the whole payload. */
 function readHead(file: string, maxBytes = 64 * 1024): Buffer {
   let fd = fs.openSync(file, 'r')
@@ -5369,6 +5376,45 @@ export function createShareServer(
     }
   }
 
+  /**
+   * Rendered HTML preview for the "Open page ↗" tab. The response keeps a
+   * bare `sandbox` CSP so scripts cannot run and the page has an opaque
+   * origin; plain `/raw` still serves HTML as a text/plain attachment.
+   */
+  async function serveHtmlPreview(
+    request: http.IncomingMessage,
+    response: http.ServerResponse,
+    version: FileVersionRow,
+    method: string,
+  ): Promise<void> {
+    let blob = blobPath(uploadsDir, version.id, version.filename)
+    let stream = fs.createReadStream(blob)
+    try {
+      await once(stream, 'open')
+    } catch (error) {
+      stream.destroy()
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      response.end('Not found')
+      return
+    }
+    stream.on('error', () => response.destroy())
+    response.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': version.size,
+      'Content-Disposition': 'inline',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-cache',
+      'Content-Security-Policy': 'sandbox',
+    })
+    if (method === 'HEAD') {
+      stream.destroy()
+      response.end()
+      return
+    }
+    stream.pipe(response)
+  }
+
   async function serveRawVersion(
     request: http.IncomingMessage,
     response: http.ServerResponse,
@@ -7538,6 +7584,10 @@ export function createShareServer(
         await serveZipEntry(request, response, version, entryPath, method)
         return
       }
+      if (url.searchParams.get('preview') === '1' && isHtmlVersion(version)) {
+        await serveHtmlPreview(request, response, version, method)
+        return
+      }
       await serveRawVersion(request, response, version, method)
       return
     }
@@ -7591,6 +7641,10 @@ export function createShareServer(
       let entryPath = url.searchParams.get('entry')
       if (entryPath !== null) {
         await serveZipEntry(request, response, version, entryPath, method)
+        return
+      }
+      if (url.searchParams.get('preview') === '1' && isHtmlVersion(version)) {
+        await serveHtmlPreview(request, response, version, method)
         return
       }
       await serveRawVersion(request, response, version, method)

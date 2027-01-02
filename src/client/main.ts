@@ -91,6 +91,8 @@ let currentFilePath: string | null = null
 let currentDirectorySlug: string | null = null
 /** The current member's filename inside that directory (nested paths included). */
 let currentDirectoryFilename: string | null = null
+/** Slug of the currently open shared file (files mode only). */
+let currentSharedSlug: string | null = null
 /** Index scope when the page shows the document index; null = not index mode. */
 let currentIndex: string | null = null
 let currentRaw = ''
@@ -1256,6 +1258,26 @@ function rawUrl(relativePath: string): string {
   return '/raw/' + relativePath.split('/').map(encodeURIComponent).join('/')
 }
 
+/**
+ * URL for the HTML "Open page ↗" action. In files mode the HTML is rendered
+ * through `?preview=1` (CSP sandbox) because plain `/raw` stays a text/plain
+ * download; in the folder viewer `/raw` already serves text/html.
+ */
+function fileOpenPageUrl(filePath: string): string {
+  if (pageMode === 'files') {
+    if (currentDirectorySlug) {
+      return directoryRawUrl(
+        currentDirectorySlug,
+        currentDirectoryFilename ?? filePath,
+        '?preview=1',
+      )
+    }
+    let slug = currentSharedSlug ?? filePath
+    return `/raw/${encodeURIComponent(slug)}?preview=1`
+  }
+  return rawUrl(filePath)
+}
+
 /** Lower-case extension without the dot, or '' when there is none. */
 function fileExtension(filePath: string): string {
   let slash = filePath.lastIndexOf('/')
@@ -1524,6 +1546,14 @@ function renderHtmlViewInto(
 
   let body = document.createElement('div')
   body.className = 'html-view-body'
+
+  let openPageLink = document.createElement('a')
+  openPageLink.className = 'file-open-page'
+  openPageLink.textContent = 'Open page ↗'
+  openPageLink.href = fileOpenPageUrl(filePath)
+  openPageLink.target = '_blank'
+  openPageLink.rel = 'noreferrer'
+  toggle.toolbar.append(openPageLink)
 
   view.append(toggle.toolbar, body)
   container.replaceChildren(view)
@@ -5027,6 +5057,7 @@ async function bootFiles(config: ServerConfig) {
 
   currentDirectorySlug = null
   currentDirectoryFilename = null
+  currentSharedSlug = null
   let locationInfo = shareLocationFromPath()
   // A keyed page is served directly, then the URL is swapped to the clean
   // share route once the cookie is in place. The key is kept in memory so
@@ -5133,6 +5164,7 @@ async function bootFiles(config: ServerConfig) {
   let file = (await response.json()) as SharedFile
   if (file.directory_slug) currentDirectorySlug = file.directory_slug
   currentDirectoryFilename = file.directory_slug ? file.filename : null
+  currentSharedSlug = file.slug
 
   currentFilePath = null
   currentIndex = null
