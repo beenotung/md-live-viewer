@@ -96,6 +96,7 @@ let currentIndex: string | null = null
 let currentRaw = ''
 let serverRoot = ''
 let renderToken = 0
+let markdownPreviewBody: HTMLElement | null = null
 let toastTimeout: number | undefined
 let paletteSearchToken = 0
 /** Which shell `boot()` chose; files mode wires none of the folder UI. */
@@ -334,7 +335,11 @@ async function renderMermaid(container: HTMLElement) {
 function changeUnits(): { el: HTMLElement; key: string }[] {
   let units: { el: HTMLElement; key: string }[] = []
   let add = (el: HTMLElement) => units.push({ el, key: blockKey(el) })
-  for (let el of Array.from(content.children) as HTMLElement[]) {
+  let root =
+    content.querySelector('.markdown-view') && markdownPreviewBody
+      ? markdownPreviewBody
+      : content
+  for (let el of Array.from(root.children) as HTMLElement[]) {
     let tag = el.tagName.toLowerCase()
     if (tag === 'ul' || tag === 'ol') {
       for (let item of Array.from(el.children) as HTMLElement[]) add(item)
@@ -441,12 +446,53 @@ async function renderMarkdownInto(container: HTMLElement, markdownText: string) 
   await renderMermaid(container)
 }
 
-/** Render raw markdown into the content pane. */
+/** Render raw markdown into the content pane with a Preview | Source toggle. */
 async function renderMarkdown(markdownText: string, options: { trackChanges?: boolean } = {}) {
   let token = ++renderToken
-  await renderMarkdownInto(content, markdownText)
+  let view = document.createElement('div')
+  view.className = 'markdown-view'
+  let previewBody = document.createElement('div')
+  previewBody.className = 'markdown-preview-body'
+  let sourceBody = document.createElement('div')
+  sourceBody.className = 'markdown-source-body'
+  let sourceRendered = false
+  markdownPreviewBody = previewBody
+
+  let viewMode: FileViewMode = 'preview'
+  let syncMode = () => {
+    if (viewMode === 'preview') {
+      sourceBody.remove()
+      if (!previewBody.isConnected) view.append(previewBody)
+      return
+    }
+    if (!sourceRendered) {
+      renderPlainTextInto(sourceBody, 'markdown.md', markdownText)
+      sourceRendered = true
+    }
+    previewBody.remove()
+    view.append(sourceBody)
+  }
+  let toggle = createFileViewToggle({
+    format: 'md',
+    ariaLabel: 'Markdown view mode',
+    onChange: mode => {
+      viewMode = mode
+      syncMode()
+    },
+  })
+  viewMode = toggle.getMode()
+
+  view.append(toggle.toolbar)
+  content.replaceChildren(view)
+  if (viewMode === 'preview') {
+    view.append(previewBody)
+  } else {
+    syncMode()
+  }
+
+  await renderMarkdownInto(previewBody, markdownText)
   if (token !== renderToken) return
-  rewriteRelativeUrls()
+  rewriteRelativeUrls(previewBody)
   updateChangeHighlights(options.trackChanges === true)
 }
 
@@ -788,16 +834,16 @@ const DIRECTORY_ESCAPE_TITLE =
  * would escape it are rejected. Never route either through `/api/file` or
  * `/raw/`: those would answer 404 and the failed load would replace the page.
  */
-function rewriteRelativeUrls() {
+function rewriteRelativeUrls(root: HTMLElement = content) {
   if (pageMode === 'files' && currentDirectorySlug) {
-    rewriteDirectoryRelativeUrls(currentDirectorySlug, currentDirectoryFilename)
+    rewriteDirectoryRelativeUrls(currentDirectorySlug, currentDirectoryFilename, root)
     return
   }
   let baseDir = currentFilePath
     ? currentFilePath.slice(0, currentFilePath.lastIndexOf('/') + 1)
     : ''
 
-  for (let image of content.querySelectorAll<HTMLImageElement>('img[src]')) {
+  for (let image of root.querySelectorAll<HTMLImageElement>('img[src]')) {
     let value = image.getAttribute('src')
     if (!value || isAbsoluteUrl(value)) continue
     if (pageMode === 'files') {
@@ -808,7 +854,7 @@ function rewriteRelativeUrls() {
     if (resolved) image.setAttribute('src', `/raw/${resolved}`)
   }
 
-  for (let anchor of content.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+  for (let anchor of root.querySelectorAll<HTMLAnchorElement>('a[href]')) {
     let value = anchor.getAttribute('href')
     if (!value || value.startsWith('#')) continue
     if (isAbsoluteUrl(value)) {
@@ -841,10 +887,11 @@ function rewriteRelativeUrls() {
 function rewriteDirectoryRelativeUrls(
   directorySlug: string,
   memberFilename: string | null = null,
+  root: HTMLElement = content,
 ) {
   let slash = memberFilename ? memberFilename.lastIndexOf('/') : -1
   let baseDirectory = slash === -1 ? '' : memberFilename!.slice(0, slash)
-  for (let image of content.querySelectorAll<HTMLImageElement>('img[src]')) {
+  for (let image of root.querySelectorAll<HTMLImageElement>('img[src]')) {
     let value = image.getAttribute('src')
     if (!value || isAbsoluteUrl(value)) continue
     let resolved = resolveDirectoryPath(value, baseDirectory)
@@ -859,7 +906,7 @@ function rewriteDirectoryRelativeUrls(
     )
   }
 
-  for (let anchor of content.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+  for (let anchor of root.querySelectorAll<HTMLAnchorElement>('a[href]')) {
     let value = anchor.getAttribute('href')
     if (!value || value.startsWith('#')) continue
     if (isAbsoluteUrl(value)) {
@@ -1227,6 +1274,7 @@ const CODE_LANGUAGES: Record<string, string> = {
   go: 'go', rs: 'rust',
   css: 'css',
   html: 'markup', htm: 'markup', xml: 'markup',
+  md: 'markdown', markdown: 'markdown', mdx: 'markdown', mdown: 'markdown', mkd: 'markdown',
   sql: 'sql',
 }
 
@@ -1245,6 +1293,77 @@ function renderPlainTextInto(container: HTMLElement, filePath: string, text: str
   container.replaceChildren(pre)
   if (language) highlightCodeBlocks(container)
   addCodeCopyButtons(container)
+}
+
+type FileViewMode = 'preview' | 'source'
+type FileViewFormat = 'md' | 'html' | 'csv'
+
+const FILE_VIEW_KEYS: Record<FileViewFormat, string> = {
+  md: 'md-live-viewer:file-view-md',
+  html: 'md-live-viewer:file-view-html',
+  csv: 'md-live-viewer:file-view-csv',
+}
+
+function readFileViewMode(format: FileViewFormat): FileViewMode {
+  try {
+    let value = localStorage.getItem(FILE_VIEW_KEYS[format])
+    return value === 'source' ? 'source' : 'preview'
+  } catch {
+    return 'preview'
+  }
+}
+
+function saveFileViewMode(format: FileViewFormat, mode: FileViewMode) {
+  try {
+    localStorage.setItem(FILE_VIEW_KEYS[format], mode)
+  } catch {
+    // private mode / disabled storage: the toggle still works for this page
+  }
+}
+
+/** Shared `Preview | Source` segmented control for markdown, HTML and CSV. */
+function createFileViewToggle(options: {
+  format: FileViewFormat
+  ariaLabel: string
+  onChange: (mode: FileViewMode) => void
+}): {
+  toolbar: HTMLElement
+  getMode: () => FileViewMode
+  setMode: (mode: FileViewMode) => void
+} {
+  let toolbar = document.createElement('div')
+  toolbar.className = 'file-toolbar'
+  let modeToggle = document.createElement('div')
+  modeToggle.className = 'file-mode-toggle'
+  modeToggle.setAttribute('role', 'group')
+  modeToggle.setAttribute('aria-label', options.ariaLabel)
+  let previewBtn = document.createElement('button')
+  previewBtn.type = 'button'
+  previewBtn.className = 'file-mode-btn'
+  previewBtn.textContent = 'Preview'
+  let sourceBtn = document.createElement('button')
+  sourceBtn.type = 'button'
+  sourceBtn.className = 'file-mode-btn'
+  sourceBtn.textContent = 'Source'
+  modeToggle.append(previewBtn, sourceBtn)
+  toolbar.append(modeToggle)
+
+  let mode = readFileViewMode(options.format)
+  let syncButtons = () => {
+    previewBtn.setAttribute('aria-pressed', String(mode === 'preview'))
+    sourceBtn.setAttribute('aria-pressed', String(mode === 'source'))
+  }
+  let setMode = (next: FileViewMode) => {
+    if (mode === next) return
+    mode = next
+    saveFileViewMode(options.format, mode)
+    syncButtons()
+    options.onChange(mode)
+  }
+  previewBtn.addEventListener('click', () => setMode('preview'))
+  sourceBtn.addEventListener('click', () => setMode('source'))
+  syncButtons()
+  return { toolbar, getMode: () => mode, setMode }
 }
 
 const CSV_NUMBER_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
@@ -1291,22 +1410,17 @@ function renderCsvViewInto(
   let view = document.createElement('div')
   view.className = 'csv-view'
 
-  let toolbar = document.createElement('div')
-  toolbar.className = 'csv-toolbar'
-
-  let modeToggle = document.createElement('div')
-  modeToggle.className = 'csv-mode-toggle'
-  modeToggle.setAttribute('role', 'group')
-  modeToggle.setAttribute('aria-label', 'CSV view mode')
-
-  let tableBtn = document.createElement('button')
-  tableBtn.type = 'button'
-  tableBtn.className = 'csv-mode-btn'
-  tableBtn.textContent = 'Table'
-  let rawBtn = document.createElement('button')
-  rawBtn.type = 'button'
-  rawBtn.className = 'csv-mode-btn'
-  rawBtn.textContent = 'Raw'
+  let viewMode: FileViewMode = 'preview'
+  let toggle = createFileViewToggle({
+    format: 'csv',
+    ariaLabel: 'CSV view mode',
+    onChange: mode => {
+      viewMode = mode
+      renderView()
+    },
+  })
+  viewMode = toggle.getMode()
+  let toolbar = toggle.toolbar
 
   let headerLabel = document.createElement('label')
   headerLabel.className = 'csv-header-toggle'
@@ -1322,18 +1436,11 @@ function renderCsvViewInto(
   let viewport = document.createElement('div')
   viewport.className = 'csv-view-body'
 
-  modeToggle.append(tableBtn, rawBtn)
-  toolbar.append(modeToggle, headerLabel)
+  toolbar.append(headerLabel)
   view.append(toolbar, note, viewport)
   container.replaceChildren(view)
 
-  let showTable = true
   let hasHeader = true
-
-  let syncModeButtons = () => {
-    tableBtn.setAttribute('aria-pressed', String(showTable))
-    rawBtn.setAttribute('aria-pressed', String(!showTable))
-  }
 
   let renderTableView = () => {
     let table = buildCsvTable(rawRows, { hasHeader })
@@ -1373,9 +1480,9 @@ function renderCsvViewInto(
   }
 
   let renderView = () => {
-    syncModeButtons()
-    headerLabel.hidden = !showTable
-    if (showTable) {
+    let showPreview = viewMode === 'preview'
+    headerLabel.hidden = !showPreview
+    if (showPreview) {
       renderTableView()
     } else {
       note.hidden = true
@@ -1383,17 +1490,9 @@ function renderCsvViewInto(
     }
   }
 
-  let setTableMode = (next: boolean) => {
-    if (showTable === next) return
-    showTable = next
-    renderView()
-  }
-
-  tableBtn.addEventListener('click', () => setTableMode(true))
-  rawBtn.addEventListener('click', () => setTableMode(false))
   headerCheckbox.addEventListener('change', () => {
     hasHeader = headerCheckbox.checked
-    if (showTable) renderTableView()
+    if (viewMode === 'preview') renderTableView()
   })
 
   renderView()
@@ -1412,42 +1511,27 @@ function renderHtmlViewInto(
   let view = document.createElement('div')
   view.className = 'html-view'
 
-  let toolbar = document.createElement('div')
-  toolbar.className = 'csv-toolbar'
-
-  let modeToggle = document.createElement('div')
-  modeToggle.className = 'csv-mode-toggle'
-  modeToggle.setAttribute('role', 'group')
-  modeToggle.setAttribute('aria-label', 'HTML view mode')
-
-  let previewBtn = document.createElement('button')
-  previewBtn.type = 'button'
-  previewBtn.className = 'csv-mode-btn'
-  previewBtn.textContent = 'Preview'
-  let sourceBtn = document.createElement('button')
-  sourceBtn.type = 'button'
-  sourceBtn.className = 'csv-mode-btn'
-  sourceBtn.textContent = 'Source'
+  let viewMode: FileViewMode = 'preview'
+  let toggle = createFileViewToggle({
+    format: 'html',
+    ariaLabel: 'HTML view mode',
+    onChange: mode => {
+      viewMode = mode
+      renderView()
+    },
+  })
+  viewMode = toggle.getMode()
 
   let body = document.createElement('div')
   body.className = 'html-view-body'
 
-  modeToggle.append(previewBtn, sourceBtn)
-  toolbar.append(modeToggle)
-  view.append(toolbar, body)
+  view.append(toggle.toolbar, body)
   container.replaceChildren(view)
 
-  let showPreview = true
   let displayName = filePath.slice(filePath.lastIndexOf('/') + 1) || filePath
 
-  let syncModeButtons = () => {
-    previewBtn.setAttribute('aria-pressed', String(showPreview))
-    sourceBtn.setAttribute('aria-pressed', String(!showPreview))
-  }
-
   let renderView = () => {
-    syncModeButtons()
-    if (!showPreview) {
+    if (viewMode !== 'preview') {
       renderPlainTextInto(body, filePath, text)
       return
     }
@@ -1479,15 +1563,6 @@ function renderHtmlViewInto(
     }
     body.replaceChildren(frame)
   }
-
-  let setPreviewMode = (next: boolean) => {
-    if (showPreview === next) return
-    showPreview = next
-    renderView()
-  }
-
-  previewBtn.addEventListener('click', () => setPreviewMode(true))
-  sourceBtn.addEventListener('click', () => setPreviewMode(false))
 
   renderView()
 }

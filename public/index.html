@@ -1107,18 +1107,18 @@
       #content th:not([align]) {
         text-align: start;
       }
-      /* CSV/TSV table view; the Raw toggle swaps back to pre.plain-text. */
-      #content .csv-toolbar {
+      /* Shared Preview | Source toolbar for markdown, HTML and CSV/TSV. */
+      #content .file-toolbar {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         gap: 0.5rem 0.75rem;
         margin-bottom: 0.6rem;
       }
-      #content .csv-mode-toggle {
+      #content .file-mode-toggle {
         display: inline-flex;
       }
-      #content .csv-mode-btn {
+      #content .file-mode-btn {
         padding: 0.25rem 0.65rem;
         border: 1px solid var(--border);
         border-radius: 0;
@@ -1128,18 +1128,18 @@
         font-size: 0.8rem;
         cursor: pointer;
       }
-      #content .csv-mode-btn:first-child {
+      #content .file-mode-btn:first-child {
         border-top-left-radius: 0.35rem;
         border-bottom-left-radius: 0.35rem;
       }
-      #content .csv-mode-btn:last-child {
+      #content .file-mode-btn:last-child {
         border-top-right-radius: 0.35rem;
         border-bottom-right-radius: 0.35rem;
       }
-      #content .csv-mode-btn + .csv-mode-btn {
+      #content .file-mode-btn + .file-mode-btn {
         border-left: 0;
       }
-      #content .csv-mode-btn[aria-pressed='true'] {
+      #content .file-mode-btn[aria-pressed='true'] {
         background: var(--accent-soft);
         border-color: var(--accent);
         color: var(--accent);
@@ -1796,7 +1796,8 @@
         #toast,
         #dropOverlay,
         #palette,
-        .code-copy {
+        .code-copy,
+        .file-toolbar {
           display: none !important;
         }
         body {
