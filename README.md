@@ -71,12 +71,13 @@ Cursor's markdown preview does not always pick up changes written by an external
 - **GitHub Flavored Markdown** — tables, task lists and strikethrough, via `micromark`.
 - **Math, Mermaid and syntax highlighting** — `$inline$` / `$$block$$` via KaTeX (currency-safe, so `HK$528K` is not math), ` ```mermaid ` blocks to SVG, and fenced code via [Prism](https://prismjs.com/) (JS/TS/JSX/TSX, JSON, YAML, bash, Python, Markdown, SQL, Go, Rust, CSS, diff) with light/dark themes.
 - **Relative images and links** — resolved against the file's folder and served through the viewer.
+- **Preview / Source** — switch between the rendered document and the raw Markdown; Preview is the default and the choice is remembered per format (`md-live-viewer:file-view-md`).
 
 **Other file types** (list them with `--all`)
 
 - **Images, audio, video and PDF** open with a built-in viewer; clicking a downscaled image enlarges it.
 - **Text and code** are shown verbatim (never parsed as Markdown) and highlighted by extension, with a **Wrap** toggle.
-- **CSV and TSV** render as a table with a **Table / Raw** toggle and a "first row is header" option.
+- **CSV, TSV and HTML** use the same **Preview | Source** toggle (Preview default, remembered per format): CSV/TSV Preview renders the table with a "first row is header" option, and HTML Preview is a sandboxed iframe with an **Open page ↗** link that opens the rendered page in a new tab.
 - **Zip archives** open as a listing (folder paths, sizes) with a **Preview** dialog for text, markdown, images, PDF, audio and video entries, and a per-entry **Download**.
 - **Other binaries** (pptx/docx/xlsx/…) show a card with the size and a **Download** action, instead of garbled text.
 
