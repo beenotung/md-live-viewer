@@ -38,6 +38,11 @@ import {
   directoryRawUrl,
   resolveDirectoryPath,
 } from '../shared/directory-paths.ts'
+import {
+  HTML_PREVIEW_MAX_BYTES,
+  injectBaseHref,
+  isHtmlPath,
+} from '../shared/html-preview.ts'
 
 mermaid.initialize({ startOnLoad: false, theme: 'default' })
 
@@ -1394,6 +1399,99 @@ function renderCsvViewInto(
   renderView()
 }
 
+function htmlPreviewBaseHref(filePath: string): string {
+  let raw = rawUrl(filePath)
+  return raw.slice(0, raw.lastIndexOf('/') + 1)
+}
+
+function renderHtmlViewInto(
+  container: HTMLElement,
+  filePath: string,
+  text: string,
+) {
+  let view = document.createElement('div')
+  view.className = 'html-view'
+
+  let toolbar = document.createElement('div')
+  toolbar.className = 'csv-toolbar'
+
+  let modeToggle = document.createElement('div')
+  modeToggle.className = 'csv-mode-toggle'
+  modeToggle.setAttribute('role', 'group')
+  modeToggle.setAttribute('aria-label', 'HTML view mode')
+
+  let previewBtn = document.createElement('button')
+  previewBtn.type = 'button'
+  previewBtn.className = 'csv-mode-btn'
+  previewBtn.textContent = 'Preview'
+  let sourceBtn = document.createElement('button')
+  sourceBtn.type = 'button'
+  sourceBtn.className = 'csv-mode-btn'
+  sourceBtn.textContent = 'Source'
+
+  let body = document.createElement('div')
+  body.className = 'html-view-body'
+
+  modeToggle.append(previewBtn, sourceBtn)
+  toolbar.append(modeToggle)
+  view.append(toolbar, body)
+  container.replaceChildren(view)
+
+  let showPreview = true
+  let displayName = filePath.slice(filePath.lastIndexOf('/') + 1) || filePath
+
+  let syncModeButtons = () => {
+    previewBtn.setAttribute('aria-pressed', String(showPreview))
+    sourceBtn.setAttribute('aria-pressed', String(!showPreview))
+  }
+
+  let renderView = () => {
+    syncModeButtons()
+    if (!showPreview) {
+      renderPlainTextInto(body, filePath, text)
+      return
+    }
+    if (text.length > HTML_PREVIEW_MAX_BYTES) {
+      let note = document.createElement('p')
+      note.className = 'csv-note'
+      note.textContent = 'Too large to preview — see Source'
+      body.replaceChildren(note)
+      return
+    }
+    let frame = document.createElement('iframe')
+    frame.className = 'html-preview-frame'
+    frame.title = displayName
+    // sandbox="allow-same-origin" (and never allow-scripts): the page still
+    // cannot execute scripts, submit forms, open popups or navigate us, so it
+    // cannot read our cookies/storage/API. A bare sandbox="" (opaque origin)
+    // makes Chrome's device emulation lay the frame out at half its width
+    // (innerWidth 173 for a 348px frame at DPR 2), so the page is unusable on
+    // a phone; allow-same-origin avoids that without re-enabling scripts.
+    frame.setAttribute('sandbox', 'allow-same-origin')
+    if (pageMode === 'files') {
+      // Shared /raw is text/plain + attachment for html, so feed the already
+      // loaded text through srcdoc with a <base> for relative assets.
+      frame.srcdoc = injectBaseHref(text, htmlPreviewBaseHref(filePath))
+    } else {
+      // The folder viewer's /raw serves html as text/html, so relative assets
+      // resolve against the file's own URL.
+      frame.src = rawUrl(filePath)
+    }
+    body.replaceChildren(frame)
+  }
+
+  let setPreviewMode = (next: boolean) => {
+    if (showPreview === next) return
+    showPreview = next
+    renderView()
+  }
+
+  previewBtn.addEventListener('click', () => setPreviewMode(true))
+  sourceBtn.addEventListener('click', () => setPreviewMode(false))
+
+  renderView()
+}
+
 function renderFileTextInto(
   container: HTMLElement,
   filePath: string,
@@ -1401,6 +1499,10 @@ function renderFileTextInto(
 ) {
   if (isCsvPath(filePath)) {
     renderCsvViewInto(container, filePath, text)
+    return
+  }
+  if (isHtmlPath(filePath)) {
+    renderHtmlViewInto(container, filePath, text)
     return
   }
   renderPlainTextInto(container, filePath, text)

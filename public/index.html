@@ -90,8 +90,17 @@
       }
       @media (max-width: 32rem) {
         header {
+          flex-wrap: wrap;
+          row-gap: 0.3rem;
           gap: 0.4rem;
           padding: 0.5rem;
+        }
+      }
+      /* Html preview on a phone: give the embedded page the full width instead
+         of the 2.5rem content padding, so its own layout has room. */
+      @media (max-width: 40rem) {
+        #content:has(iframe.html-preview-frame) {
+          padding: 1rem 0.75rem 4rem;
         }
       }
       header .brand {
@@ -744,6 +753,25 @@
         padding: 2rem 2.5rem 6rem;
         line-height: 1.6;
       }
+      /* Html preview: let the frame grow to fill the window height (toolbar on
+         top, iframe below) instead of a fixed 75dvh box. */
+      #content:has(iframe.html-preview-frame) {
+        min-height: 100%;
+        padding-bottom: 1.5rem;
+        display: flex;
+        flex-direction: column;
+      }
+      #content:has(iframe.html-preview-frame) .html-view,
+      #content .html-view-body {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        min-height: 0;
+      }
+      #content:has(iframe.html-preview-frame) iframe.html-preview-frame {
+        flex: 1;
+        height: auto;
+      }
       #content img {
         max-width: 100%;
       }
@@ -1132,6 +1160,16 @@
       #content .csv-empty {
         margin: 0;
         color: var(--muted);
+      }
+      #content iframe.html-preview-frame {
+        display: block;
+        width: 100%;
+        height: 75vh;
+        height: 75dvh;
+        min-height: 24rem;
+        border: 1px solid var(--border);
+        border-radius: 0.4rem;
+        background: #fff;
       }
       #content .csv-table-wrap {
         max-width: 100%;

@@ -1439,6 +1439,30 @@ test('share recognises media by extension when the upload declares no usable typ
     assert.equal(rawHtml.headers.get('content-type'), 'text/plain; charset=utf-8')
     assert.match(rawHtml.headers.get('content-disposition') ?? '', /^attachment;/)
 
+    // readable HTML still opens as text for Source/Preview, while its raw
+    // bytes stay a text/plain attachment
+    let htmlText = await upload(
+      'report.html',
+      'text/html',
+      'mime-html-text',
+      Buffer.from('<!doctype html><html><body><h1>Report</h1></body></html>'),
+    )
+    assert.equal(htmlText.viewer, 'text')
+    let htmlTextFile = (await (
+      await fetch(`${base}/api/files/mime-html-text`, { headers: { cookie } })
+    ).json()) as { viewer: string; content?: string }
+    assert.equal(htmlTextFile.viewer, 'text')
+    assert.equal(
+      htmlTextFile.content,
+      '<!doctype html><html><body><h1>Report</h1></body></html>',
+    )
+    let rawHtmlText = await fetch(`${base}/raw/mime-html-text`, {
+      headers: { cookie },
+    })
+    assert.equal(rawHtmlText.status, 200)
+    assert.equal(rawHtmlText.headers.get('content-type'), 'text/plain; charset=utf-8')
+    assert.match(rawHtmlText.headers.get('content-disposition') ?? '', /^attachment;/)
+
     let svg = await upload(
       'icon.svg',
       octets,

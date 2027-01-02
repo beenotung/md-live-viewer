@@ -5252,12 +5252,7 @@ export function createShareServer(
     response.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      'Set-Cookie': directoryCookie(
-        directory.id,
-        key_hash,
-        secrets,
-        isSecure(request),
-      ),
+      'Set-Cookie': directoryCookie(directory.id, key_hash, secrets, isSecure(request)),
     })
     response.end(renderDirectoryShare(request, directory, pagePath))
   }
@@ -5273,12 +5268,7 @@ export function createShareServer(
     response.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      'Set-Cookie': directoryCookie(
-        directory.id,
-        key_hash,
-        secrets,
-        isSecure(request),
-      ),
+      'Set-Cookie': directoryCookie(directory.id, key_hash, secrets, isSecure(request)),
     })
     response.end(renderMemberShare(request, directory, file, pagePath))
   }
@@ -5544,12 +5534,7 @@ export function createShareServer(
         response.writeHead(200, {
           'Content-Type': 'application/json; charset=utf-8',
           'Cache-Control': 'no-store',
-          'Set-Cookie': directoryCookie(
-            directory.id,
-            key,
-            secrets,
-            isSecure(request),
-          ),
+          'Set-Cookie': directoryCookie(directory.id, key, secrets, isSecure(request)),
         })
         response.end(
           JSON.stringify({
